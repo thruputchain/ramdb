@@ -1,5 +1,7 @@
 # ramdb
 
+> **Status:** Experimental / pre-1.0. APIs and the v1 on-disk format are open for design review before freezing 1.0. MSRV: Rust 1.96.
+
 Embedded, persistent, RAM-resident hash key-value store in Rust with batched durable WAL writes, consistent committed-version reads, and online full snapshots.
 
 - **Minimal dependencies:** the `ramdb` library crate depends only on `libc` (zero transitive dependencies). Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with software fallback), framing, and threading use `std` only.
@@ -7,6 +9,17 @@ Embedded, persistent, RAM-resident hash key-value store in Rust with batched dur
 - **Single-coordinator epochs with parallel workers:** `Epoch<'_>` borrows `&mut Database` and spawns per-worker `Writer` handles (`Send`, `!Sync`). Consuming the epoch with `sync()` or `sync_and_snapshot()` statically guarantees all worker writes finish before WAL heads drain.
 - **Consistent committed reads:** `Reader` serves concurrent single-key reads without a global mutex at the latest durable LSN. `ReadView` pins an exact committed LSN for multi-key atomic reads and scans, isolated from ongoing epochs and subsequent `sync()` calls.
 - **Unified online snapshots:** `sync_and_snapshot()` pins a `ReadView` at the new committed LSN, stages each shard under a short read lock (dropping the lock before CRC or disk I/O), releases the view before `fdatasync` + atomic `rename` + `sync_dir`, and cleans up obsolete WAL and snapshot files only after the new snapshot is durable.
+
+## Origin & Lineage
+
+`ramdb` builds on the RAM-resident persistent storage architecture originally designed in C++ by [Ryan Stutsman](https://rstutsman.github.io/) for **Thruput** (`hogd`), drawing directly from his work on Stanford's **RAMCloud** (*The RAMCloud Storage System*, Ousterhout et al., ACM TOCS 2015, [DOI 10.1145/2806887](https://doi.org/10.1145/2806887); *Durability and Crash Recovery in Distributed In-Memory Storage Systems*, Stanford Ph.D. dissertation, 2013).
+
+Thruput needed a deterministic state engine capable of sustaining millions of durable point updates per second without LSM-tree compaction stalls. Extracting that core into a standalone Rust library revealed a broadly useful primitive beyond blockchain execution — any RAM-resident state machine, order book, ledger, or sharded service that wants fast batched durability, consistent point-in-time reads (`ReadView`), and simple crash recovery without dragging in a large dependency tree.
+
+## Documentation
+
+- [docs/DESIGN.md](docs/DESIGN.md) — architecture, lock hierarchy, MVCC visibility and GC proof, unified snapshot lifecycle, zero-2PC sharded rollback, and `unsafe` audit.
+- [docs/FORMAT.md](docs/FORMAT.md) — versioned v1 on-disk binary format specification, CRC32C framing, and torn-tail vs corruption recovery rules.
 
 ## Quick Start
 
@@ -161,6 +174,26 @@ Caveats:
 - **Dataset fits in RAM:** all live keys and values live in memory.
 - **No built-in interactive transaction manager:** writes are batch-oriented (`Epoch` + `sync()`). For concurrent interactive client writes, layer a thin group-commit coordinator on top (see [`examples/group_commit.rs`](examples/group_commit.rs)).
 - **No empty keys:** empty keys are rejected on write and during recovery.
+
+## Dependency Footprint & `unsafe` Audit
+
+```text
+$ cargo tree -p ramdb
+ramdb v0.1.0
+└── libc v0.2.191
+```
+
+All `unsafe` code in the library crate is confined to two small leaf modules (see [docs/DESIGN.md](docs/DESIGN.md#unsafe-audit)):
+- `src/os.rs`: POSIX `fdatasync` / `fsync` / `fcntl(F_FULLFSYNC)`, `flock`, `writev`, and OS entropy (`arc4random_buf` / `getrandom`).
+- `src/crc32c.rs`: runtime-detected ARMv8 / x86_64 SSE4.2 CRC32C intrinsics with a pure-safe software fallback.
+- **0 lines of `unsafe`** in the hash map, MVCC tracker, WAL writer, snapshot writer, framing codec, and recovery engine.
+
+## Verification & Crash Safety
+
+Every commit runs in CI across x86_64 Linux, ARM64 Linux, and macOS (Rust 1.96 MSRV):
+- **Unit & integration suite (`tests/integration.rs`):** read-your-own-writes vs committed `Reader` isolation, concurrent multi-account balance conservation under `ReadView`, non-oldest-pin MVCC GC, `open_at_lsn`, `open_truncate`, `min_retained_lsn` zero-2PC multi-shard rollback, and corruption rejection (missing middle WAL, duplicate commits, non-canonical filenames, interior zeros, length bitflips).
+- **Deterministic I/O & crash-edge tests (`tests/io_faults.rs`):** snapshot open/rename failures, poisoned WAL rollover, exhaustive byte-by-byte truncation of WAL frame headers and rollover file headers (plus zero-filled trailing rollover files), spilled `> 8 MiB` single-epoch replay, `chdir` isolation across rollover/snapshot, and 128 KiB small-stack drop of a 6,000-node MVCC chain.
+- **Multi-process `SIGKILL` crash oracle (`tools/src/bin/crash_test.rs`):** continuously commits batches with WAL rollovers and online snapshots, kills the child with `SIGKILL` at random intervals, and verifies `recovered_lsn >= acked_lsn` and exact deterministic state on every restart.
 
 ## Development & Verification
 
