@@ -954,3 +954,195 @@ fn concurrent_ledger_transfers_never_observe_torn_epoch() {
     }
     assert_eq!(sum, TOTAL_SUM);
 }
+
+#[test]
+fn min_retained_lsn_preserves_rollback_across_snapshots_and_reclaims_when_raised() {
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("min_retained");
+    let mut cfg = test_cfg();
+    cfg.wal_file_threshold = 512; // force WAL rollover on every block
+    cfg.min_retained_lsn = Some(0);
+
+    let big = vec![0x5Au8; 600];
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert_eq!(db.min_retained_lsn(), Some(0));
+    assert_eq!(db.stats().min_retained_lsn, Some(0));
+
+    // Block 1 & 2 (with snapshot at 2): WAL rolls over, but pin at 0 must keep 0.log & 1.log.
+    db.put(b"k", b"v1").unwrap();
+    db.put(b"pad1", &big).unwrap();
+    assert_eq!(db.sync().unwrap(), 1);
+
+    db.put(b"k", b"v2").unwrap();
+    db.put(b"pad2", &big).unwrap();
+    let (lsn2, snap2) = db.sync_and_snapshot().unwrap();
+    assert_eq!(lsn2, 2);
+    snap2.wait().unwrap();
+
+    assert!(dir.path().join("0.log").is_file());
+    assert!(dir.path().join("2.snap").is_file());
+    assert_eq!(db.stats().oldest_recoverable_lsn, 0);
+
+    // Raising min_retained_lsn to Some(2) should asynchronously reclaim 0.log and 1.log.
+    db.set_min_retained_lsn(Some(2));
+    assert_eq!(db.min_retained_lsn(), Some(2));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.stats().oldest_recoverable_lsn < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(db.stats().oldest_recoverable_lsn, 2);
+    assert!(!dir.path().join("0.log").exists());
+    assert!(dir.path().join("2.snap").is_file());
+
+    // Blocks 3..=5 with snapshot at 5 while min_retained_lsn stays pinned at Some(2)
+    // (simulating shard 0 completing snapshot 5 before peer shards confirm block 5).
+    for lsn in 3..=4u64 {
+        db.put(b"k", format!("v{lsn}").as_bytes()).unwrap();
+        db.put(format!("pad{lsn}").as_bytes(), &big).unwrap();
+        assert_eq!(db.sync().unwrap(), lsn);
+    }
+    db.put(b"k", b"v5").unwrap();
+    db.put(b"pad5", &big).unwrap();
+    let (lsn5, snap5) = db.sync_and_snapshot().unwrap();
+    assert_eq!(lsn5, 5);
+    snap5.wait().unwrap();
+
+    // Both 2.snap and 5.snap must remain on disk, and oldest_recoverable_lsn stays at 2.
+    assert!(dir.path().join("2.snap").is_file());
+    assert!(dir.path().join("5.snap").is_file());
+    assert_eq!(db.stats().oldest_recoverable_lsn, 2);
+    assert_eq!(db.stats().max_snapshot_end_lsn, 5);
+    drop(db);
+
+    // Roll back to LSN 4 via open_truncate (even though 5.snap already finished!).
+    let mut rolled = Database::open_truncate(dir.path(), 4, cfg.clone()).unwrap();
+    assert_eq!(rolled.stats().current_lsn, 4);
+    assert_eq!(rolled.get(b"k").as_deref(), Some(b"v4".as_slice()));
+    assert!(!dir.path().join("5.snap").exists());
+
+    // Re-commit block 5 with snapshot at 5, then clear pin (`None`) -> reclaims 2.snap & old WALs.
+    rolled.put(b"k", b"v5_retry").unwrap();
+    rolled.put(b"pad5r", &big).unwrap();
+    let (lsn5r, snap5r) = rolled.sync_and_snapshot().unwrap();
+    assert_eq!(lsn5r, 5);
+    snap5r.wait().unwrap();
+    assert!(dir.path().join("2.snap").is_file());
+
+    // Lowering the floor after raising it serializes against any in-flight cleanup; once
+    // `set_min_retained_lsn(Some(2))` returns, `oldest_recoverable_lsn` accurately reports
+    // whether LSN 2 survived or was already reclaimed before lowering.
+    rolled.set_min_retained_lsn(None);
+    assert_eq!(rolled.stats().min_retained_lsn, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rolled.stats().oldest_recoverable_lsn < 5 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rolled.stats().oldest_recoverable_lsn, 5);
+    assert!(!dir.path().join("2.snap").exists());
+    assert!(dir.path().join("5.snap").is_file());
+
+    // Lowering the floor to Some(0) after LSN 0..4 expired does not resurrect deleted files,
+    // but blocks future snapshots from advancing oldest_recoverable_lsn past 5.
+    rolled.set_min_retained_lsn(Some(0));
+    assert_eq!(rolled.stats().oldest_recoverable_lsn, 5);
+    rolled.put(b"k", b"v6").unwrap();
+    rolled.put(b"pad6", &big).unwrap();
+    let (lsn6, snap6) = rolled.sync_and_snapshot().unwrap();
+    assert_eq!(lsn6, 6);
+    snap6.wait().unwrap();
+    assert!(dir.path().join("5.snap").is_file());
+    assert!(dir.path().join("6.snap").is_file());
+    assert_eq!(rolled.stats().oldest_recoverable_lsn, 5);
+}
+
+#[test]
+fn sharded_zero_2pc_partial_commit_with_snapshot_recovers_to_common_lsn() {
+    let root = TempDir::new("sharded_no_2pc");
+    let shard_dirs: Vec<PathBuf> = (0..3)
+        .map(|i| root.path().join(format!("shard-{i}")))
+        .collect();
+
+    let mut cfg = test_cfg();
+    cfg.wal_file_threshold = 512;
+    cfg.min_retained_lsn = Some(0);
+    let pad = vec![0x77u8; 600];
+
+    let mut shards: Vec<Database> = shard_dirs
+        .iter()
+        .map(|d| Database::open(d, cfg.clone()).unwrap())
+        .collect();
+
+    // Commit blocks 1..=4 across all 3 shards, advancing min_retained_lsn only AFTER all
+    // shards durably commit each block (zero 2PC).
+    for block in 1..=4u64 {
+        for (sid, db) in shards.iter_mut().enumerate() {
+            db.put(b"val", format!("s{sid}:b{block}").as_bytes())
+                .unwrap();
+            db.put(format!("p{block}").as_bytes(), &pad).unwrap();
+            assert_eq!(db.sync().unwrap(), block);
+        }
+        for db in &shards {
+            db.set_min_retained_lsn(Some(block));
+        }
+    }
+
+    // Block 5 partial crash:
+    // - shard 0 commits AND completes a full snapshot at LSN 5 (running post-snapshot cleanup!)
+    // - shard 1 commits block 5
+    // - shard 2 crashes BEFORE committing block 5 (stays at LSN 4)
+    shards[0].put(b"val", b"s0:b5").unwrap();
+    shards[0].put(b"p5", &pad).unwrap();
+    let (lsn0, snap0) = shards[0].sync_and_snapshot().unwrap();
+    assert_eq!(lsn0, 5);
+    snap0.wait().unwrap();
+
+    shards[1].put(b"val", b"s1:b5").unwrap();
+    shards[1].put(b"p5", &pad).unwrap();
+    assert_eq!(shards[1].sync().unwrap(), 5);
+
+    // Simulate process/node crash on all shards.
+    drop(shards);
+
+    // Recovery: inspect each shard's committed LSN, compute `common_lsn = min(lsns) == 4`,
+    // and roll back ahead shards via `open_truncate` (no 2PC coordinator log required).
+    let recovered_lsns: Vec<u64> = shard_dirs
+        .iter()
+        .map(|d| Database::verify_with_config(d, &cfg).unwrap())
+        .collect();
+    assert_eq!(recovered_lsns, vec![5, 5, 4]);
+    let common_lsn = *recovered_lsns.iter().min().unwrap();
+    assert_eq!(common_lsn, 4);
+
+    let mut reopen_cfg = cfg.clone();
+    reopen_cfg.min_retained_lsn = Some(common_lsn);
+    let mut aligned: Vec<Database> = shard_dirs
+        .iter()
+        .zip(recovered_lsns.iter())
+        .map(|(d, &lsn)| {
+            if lsn > common_lsn {
+                Database::open_truncate(d, common_lsn, reopen_cfg.clone()).unwrap()
+            } else {
+                Database::open(d, reopen_cfg.clone()).unwrap()
+            }
+        })
+        .collect();
+
+    for (sid, db) in aligned.iter().enumerate() {
+        assert_eq!(db.stats().current_lsn, 4);
+        assert_eq!(
+            db.get(b"val").as_deref(),
+            Some(format!("s{sid}:b4").as_bytes())
+        );
+    }
+
+    // Deterministically replay block 5 across all 3 shards and advance retention floor to 5.
+    for (sid, db) in aligned.iter_mut().enumerate() {
+        db.put(b"val", format!("s{sid}:b5").as_bytes()).unwrap();
+        assert_eq!(db.sync().unwrap(), 5);
+    }
+    for db in &aligned {
+        db.set_min_retained_lsn(Some(5));
+        assert_eq!(db.stats().current_lsn, 5);
+    }
+}

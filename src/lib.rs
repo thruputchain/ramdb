@@ -69,6 +69,9 @@ pub struct Config {
     pub full_fsync: bool,
     /// Logical maximum item size enforced by `item_fits` (`24 + key_len + val_len <= max_item_bytes`).
     pub max_item_bytes: usize,
+    /// Optional minimum LSN that background and post-snapshot cleanup must keep recoverable
+    /// via [`Database::open_at_lsn`] or [`Database::open_truncate`] (`None` disables the floor).
+    pub min_retained_lsn: Option<u64>,
 }
 
 impl Default for Config {
@@ -90,6 +93,7 @@ impl Default for Config {
             huge_pages: true,
             full_fsync: false,
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
+            min_retained_lsn: None,
         }
     }
 }
@@ -131,6 +135,9 @@ pub struct DbStats {
     pub max_snapshot_end_lsn: u64,
     /// Lowest LSN still recoverable via [`Database::open_at_lsn`] or [`Database::open_truncate`].
     pub oldest_recoverable_lsn: u64,
+    /// Minimum LSN currently pinned against cleanup via [`Config::min_retained_lsn`] or
+    /// [`Database::set_min_retained_lsn`], if any.
+    pub min_retained_lsn: Option<u64>,
     /// Total payload bytes written to WAL files since this database handle was opened.
     pub wal_bytes_written: u64,
     /// Payload bytes currently queued for the background WAL writer thread.
@@ -149,8 +156,24 @@ pub struct DbStats {
 
 struct BgState {
     cleanup_requested: bool,
+    force_cleanup_requested: bool,
     gc_requested: bool,
     stop: bool,
+}
+
+struct RetentionState {
+    max_snapshot_end_lsn: u64,
+    min_retained_lsn: Option<u64>,
+}
+
+impl RetentionState {
+    #[inline]
+    fn effective_cleanup_bound(&self) -> u64 {
+        match self.min_retained_lsn {
+            Some(pin) => self.max_snapshot_end_lsn.min(pin),
+            None => self.max_snapshot_end_lsn,
+        }
+    }
 }
 
 struct Inner {
@@ -161,7 +184,7 @@ struct Inner {
     wal: WalWriter,
 
     snapshot_running: AtomicBool,
-    max_snapshot_end_lsn: AtomicU64,
+    retention: Mutex<RetentionState>,
     oldest_recoverable_lsn: AtomicU64,
     wal_bytes_at_open: u64,
     covered_wal_bytes: AtomicU64,
@@ -185,13 +208,20 @@ impl Inner {
         cv.notify_one();
     }
 
-    fn cleanup_and_refresh_oldest(&self, durable_snap_end: u64) {
+    fn request_force_cleanup(&self) {
+        let (mu, cv) = &*self.bg_wakeup;
+        let mut st = mu.lock().unwrap();
+        st.force_cleanup_requested = true;
+        cv.notify_one();
+    }
+
+    fn cleanup_and_refresh_oldest(&self) {
         let _guard = self.cleanup_mu.lock().unwrap();
-        let snap_end = self
-            .max_snapshot_end_lsn
-            .load(Ordering::Acquire)
-            .max(durable_snap_end);
-        if recovery::cleanup(&self.dir, snap_end, self.cfg.full_fsync).is_ok()
+        let (snap_end, cleanup_bound) = {
+            let r = self.retention.lock().unwrap();
+            (r.max_snapshot_end_lsn, r.effective_cleanup_bound())
+        };
+        if recovery::cleanup(&self.dir, cleanup_bound, self.cfg.full_fsync).is_ok()
             && let Ok((snaps, wals)) = recovery::list_db_files(&self.dir)
         {
             let oldest =
@@ -652,6 +682,7 @@ impl Database {
         let bg_wakeup: Arc<(Mutex<BgState>, Condvar)> = Arc::new((
             Mutex::new(BgState {
                 cleanup_requested: false,
+                force_cleanup_requested: false,
                 gc_requested: false,
                 stop: false,
             }),
@@ -687,6 +718,7 @@ impl Database {
             Some(wal_grew_cb),
         )?;
 
+        let min_retained_lsn = cfg.min_retained_lsn;
         let inner = Arc::new(Inner {
             dir,
             cfg,
@@ -694,7 +726,10 @@ impl Database {
             tracker,
             wal,
             snapshot_running: AtomicBool::new(false),
-            max_snapshot_end_lsn: AtomicU64::new(info.max_snapshot_end_lsn),
+            retention: Mutex::new(RetentionState {
+                max_snapshot_end_lsn: info.max_snapshot_end_lsn,
+                min_retained_lsn,
+            }),
             oldest_recoverable_lsn: AtomicU64::new(info.oldest_recoverable_lsn),
             wal_bytes_at_open,
             covered_wal_bytes: AtomicU64::new(0),
@@ -848,10 +883,10 @@ impl Database {
                         thread_inner
                             .snap_bytes_out
                             .fetch_add(stats.bytes_written, Ordering::Relaxed);
-                        let durable_snap_end = thread_inner
-                            .max_snapshot_end_lsn
-                            .fetch_max(end_lsn, Ordering::AcqRel)
-                            .max(end_lsn);
+                        {
+                            let mut r = thread_inner.retention.lock().unwrap();
+                            r.max_snapshot_end_lsn = r.max_snapshot_end_lsn.max(end_lsn);
+                        }
                         thread_inner
                             .covered_wal_bytes
                             .store(wal_bytes_at_sync, Ordering::Relaxed);
@@ -859,7 +894,7 @@ impl Database {
                             .last_snapshot_bytes
                             .store(stats.bytes_written, Ordering::Relaxed);
 
-                        thread_inner.cleanup_and_refresh_oldest(durable_snap_end);
+                        thread_inner.cleanup_and_refresh_oldest();
                         Ok(stats)
                     }
                     Err(e) => Err(e),
@@ -912,11 +947,16 @@ impl Database {
     /// Return a point-in-time snapshot of runtime metrics.
     pub fn stats(&self) -> DbStats {
         let (active_read_views, oldest_active_view_lsn) = self.inner.tracker.stats();
+        let (max_snapshot_end_lsn, min_retained_lsn) = {
+            let r = self.inner.retention.lock().unwrap();
+            (r.max_snapshot_end_lsn, r.min_retained_lsn)
+        };
         DbStats {
             items: self.inner.map.len(),
             current_lsn: self.inner.wal.current_lsn(),
-            max_snapshot_end_lsn: self.inner.max_snapshot_end_lsn.load(Ordering::Relaxed),
+            max_snapshot_end_lsn,
             oldest_recoverable_lsn: self.inner.oldest_recoverable_lsn.load(Ordering::Relaxed),
+            min_retained_lsn,
             wal_bytes_written: self.inner.wal.bytes_out(),
             wal_bytes_queued: self.inner.wal.bytes_queued(),
             snapshot_bytes_written: self.inner.snap_bytes_out.load(Ordering::Relaxed),
@@ -932,6 +972,51 @@ impl Database {
         let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
         let (gc_committed, active_views) = self.inner.tracker.gc_watermark();
         self.inner.map.gc_dirty_shards(gc_committed, &active_views)
+    }
+
+    /// Set or clear the minimum LSN that background and post-snapshot cleanup must keep
+    /// recoverable via [`Database::open_at_lsn`] or [`Database::open_truncate`].
+    ///
+    /// Passing `Some(lsn)` bounds future cleanup by `min(max_snapshot_end_lsn, lsn)`, preventing
+    /// obsolete-file deletion from advancing `oldest_recoverable_lsn` past `lsn`. This allows
+    /// multi-shard or multi-host deployments to snapshot independently without two-phase commit
+    /// while guaranteeing ahead shards can always roll back to the last cluster-confirmed height.
+    /// Passing `None` removes the retention floor.
+    ///
+    /// Lowering the floor (including transitioning from `None` to `Some(lsn)`) serializes against
+    /// any in-flight cleanup before returning, so callers can immediately inspect
+    /// `self.stats().oldest_recoverable_lsn <= lsn` to verify that `lsn` has not already expired.
+    /// Lowering the floor cannot restore history that was already deleted prior to the call.
+    ///
+    /// Raising (or clearing) the floor asynchronously schedules cleanup if a completed snapshot
+    /// was previously held back by the old floor.
+    pub fn set_min_retained_lsn(&self, floor: Option<u64>) {
+        let new_bound = floor.unwrap_or(u64::MAX);
+        let mut cleanup_guard = None;
+
+        let should_cleanup = loop {
+            let mut r = self.inner.retention.lock().unwrap();
+            let old_bound = r.min_retained_lsn.unwrap_or(u64::MAX);
+            if new_bound < old_bound && cleanup_guard.is_none() {
+                // Release `retention` before acquiring `cleanup_mu` to preserve lock order
+                // (`cleanup_mu` -> `retention`) and serialize lowering against in-flight cleanup.
+                drop(r);
+                cleanup_guard = Some(self.inner.cleanup_mu.lock().unwrap());
+                continue;
+            }
+            r.min_retained_lsn = floor;
+            break new_bound > old_bound && r.max_snapshot_end_lsn > old_bound;
+        };
+        drop(cleanup_guard);
+
+        if should_cleanup {
+            self.inner.request_force_cleanup();
+        }
+    }
+
+    /// Return the currently configured minimum retained LSN floor, if any.
+    pub fn min_retained_lsn(&self) -> Option<u64> {
+        self.inner.retention.lock().unwrap().min_retained_lsn
     }
 
     /// Request an asynchronous background cleanup of obsolete WAL and snapshot files.
@@ -965,16 +1050,18 @@ impl Drop for Database {
 fn background_loop(inner: Arc<Inner>) {
     let (mu, cv) = &*inner.bg_wakeup;
     loop {
-        let (should_cleanup, should_gc);
+        let (should_cleanup, force_cleanup, should_gc);
         {
             let mut st = mu.lock().unwrap();
-            while !st.cleanup_requested && !st.gc_requested && !st.stop {
+            while !st.cleanup_requested && !st.force_cleanup_requested && !st.gc_requested && !st.stop
+            {
                 st = cv.wait(st).unwrap();
             }
             if st.stop {
                 return;
             }
             should_cleanup = std::mem::replace(&mut st.cleanup_requested, false);
+            force_cleanup = std::mem::replace(&mut st.force_cleanup_requested, false);
             should_gc = std::mem::replace(&mut st.gc_requested, false);
         }
 
@@ -984,11 +1071,12 @@ fn background_loop(inner: Arc<Inner>) {
             let _ = inner.map.gc_dirty_shards(gc_committed, &active_views);
         }
 
-        if should_cleanup {
+        if force_cleanup {
+            inner.cleanup_and_refresh_oldest();
+        } else if should_cleanup {
             let log_bytes = recovery::total_wal_bytes(&inner.dir);
             if log_bytes >= WAL_CLEANUP_RATIO.saturating_mul(inner.wal.file_size_threshold()) {
-                let durable_snap_end = inner.max_snapshot_end_lsn.load(Ordering::Acquire);
-                inner.cleanup_and_refresh_oldest(durable_snap_end);
+                inner.cleanup_and_refresh_oldest();
             }
         }
     }

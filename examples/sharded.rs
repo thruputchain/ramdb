@@ -1,11 +1,13 @@
-//! Sharded multi-instance `ramdb` example.
+//! Sharded multi-instance `ramdb` example (zero-2PC block commit + height alignment).
 //!
 //! Runs N independent `ramdb` instances (one directory per shard) with tuned per-shard
 //! `lock_shards` and `write_heads`, demonstrating:
 //! - Deterministic key routing across shards
-//! - Parallel per-shard epoch commits (independent WALs + concurrent `fdatasync`)
+//! - Parallel per-shard epoch commits (1 local `fdatasync` per shard, no two-phase commit)
+//! - Cluster-wide `min_retained_lsn` floor so independent shard snapshots never delete
+//!   history needed to roll back an incomplete in-flight block
 //! - Coordinated block-height reads via per-shard `ReadView`s
-//! - Parallel recovery across all shards on restart
+//! - Parallel crash recovery aligning ahead shards to `min(shard_lsns)` via `open_truncate`
 //!
 //! Run with: `cargo run --example sharded`
 
@@ -27,13 +29,14 @@ fn shard_for(key: u64) -> usize {
     (x as usize) % NUM_SHARDS
 }
 
-fn shard_cfg() -> Config {
+fn shard_cfg(min_retained_lsn: Option<u64>) -> Config {
     // Keep per-shard thread/shard footprint lean when running many instances in one process.
     Config {
         initial_buckets: 4096,
         lock_shards: 64,
         write_heads: 2,
         wal_write_ahead_bytes: 16 * 1024,
+        min_retained_lsn,
         ..Config::default()
     }
 }
@@ -43,7 +46,8 @@ struct ShardedStore {
 }
 
 impl ShardedStore {
-    /// Open or recover all shards in parallel.
+    /// Open or recover all shards in parallel, aligning any shard left 1 block ahead
+    /// after a partial crash to `common_lsn = min(shard_lsns)` via `open_truncate`.
     fn open(root: &Path) -> ramdb::Result<Self> {
         let mut results: Vec<Option<ramdb::Result<Database>>> =
             (0..NUM_SHARDS).map(|_| None).collect();
@@ -52,7 +56,7 @@ impl ShardedStore {
             for (idx, slot) in results.iter_mut().enumerate() {
                 s.spawn(move || {
                     let shard_dir = root.join(format!("shard-{idx:02}"));
-                    *slot = Some(Database::open(&shard_dir, shard_cfg()));
+                    *slot = Some(Database::open(&shard_dir, shard_cfg(Some(0))));
                 });
             }
         });
@@ -61,15 +65,52 @@ impl ShardedStore {
         for res in results {
             shards.push(res.unwrap()?);
         }
-        Ok(Self { shards })
+
+        let common_lsn = shards
+            .iter()
+            .map(|db| db.stats().current_lsn)
+            .min()
+            .unwrap_or(0);
+        let max_lsn = shards
+            .iter()
+            .map(|db| db.stats().current_lsn)
+            .max()
+            .unwrap_or(0);
+
+        // With one in-flight block at a time, a partial crash can skew shard heights by at
+        // most 1 block. Reject larger gaps (e.g. a missing or wiped shard directory) rather
+        // than truncating healthy shards.
+        if max_lsn - common_lsn > 1 {
+            return Err(ramdb::Error::corruption(format!(
+                "shard height skew exceeds 1 block (min={common_lsn}, max={max_lsn}); refusing to truncate"
+            )));
+        }
+
+        // If any shard committed a block that another shard crashed before syncing,
+        // drop its handle first (releasing `LOCK`), roll it back to `common_lsn`,
+        // and replay from the block log.
+        let mut aligned = Vec::with_capacity(NUM_SHARDS);
+        for (idx, db) in shards.into_iter().enumerate() {
+            if db.stats().current_lsn > common_lsn {
+                drop(db);
+                let shard_dir = root.join(format!("shard-{idx:02}"));
+                aligned.push(Database::open_truncate(
+                    &shard_dir,
+                    common_lsn,
+                    shard_cfg(Some(common_lsn)),
+                )?);
+            } else {
+                db.set_min_retained_lsn(Some(common_lsn));
+                aligned.push(db);
+            }
+        }
+        Ok(Self { shards: aligned })
     }
 
-    /// Commit one logical block across all shards in parallel.
+    /// Commit one logical block across all shards in parallel (zero 2PC).
     ///
-    /// Note: per-shard `sync()` calls are independent — if one shard fails or the process crashes
-    /// mid-commit, shards may recover at `H` vs `H - 1`. Production callers should compute the
-    /// minimum committed LSN across all shards on startup and align ahead shards using
-    /// `Database::open_truncate`.
+    /// Advances `min_retained_lsn` across all shards only after every shard confirms `lsn`,
+    /// guaranteeing ahead shards remain truncatable to `lsn - 1` if a crash hits mid-block.
     fn commit_block(&mut self, writes_by_shard: &[Vec<(u64, Vec<u8>)>]) -> ramdb::Result<u64> {
         assert_eq!(writes_by_shard.len(), self.shards.len());
         let mut lsns = vec![0u64; self.shards.len()];
@@ -102,9 +143,12 @@ impl ShardedStore {
             return Err(err);
         }
 
-        // Every shard committed the exact same logical block LSN.
+        // Every shard committed the exact same logical block LSN; safe to advance retention floor.
         let lsn = lsns[0];
         assert!(lsns.iter().all(|&x| x == lsn));
+        for db in &self.shards {
+            db.set_min_retained_lsn(Some(lsn));
+        }
         Ok(lsn)
     }
 

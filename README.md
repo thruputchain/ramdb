@@ -80,12 +80,13 @@ println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, s
 - **Exclusive lock:** `Database::open` holds a non-blocking `flock` on `LOCK`. Surviving `Reader` and `ReadView` handles hold only in-memory references and never delay WAL shutdown or `LOCK` release when `Database` drops.
 - **macOS sync mode:** `Config::full_fsync` defaults to `false` (`fsync(2)`). Set `full_fsync: true` on macOS for strict power-loss durability (`fcntl(F_FULLFSYNC)`).
 
-## Sharded Multi-Instance Usage
+## Sharded Multi-Instance / Multi-Host Usage
 
-`ramdb` has low per-instance overhead (two background threads per open `Database`: `ramdb-wal` and `ramdb-bg`). When running many independent shards in one process (see [`examples/sharded.rs`](examples/sharded.rs)):
+`ramdb` has low per-instance overhead (two background threads per open `Database`: `ramdb-wal` and `ramdb-bg`). When running many independent shards in one process or across multiple hosts (see [`examples/sharded.rs`](examples/sharded.rs)):
 
 - Lower per-shard `lock_shards` (for example `64` or `128`) and `write_heads` (for example `2` or `4`) so shard tables and write-head buffers scale cleanly with shard count.
-- Commit and recover shards in parallel across threads — each shard owns an independent WAL, snapshot stream, and lock domain.
+- Commit and recover shards in parallel across threads or machines — each shard owns an independent WAL, snapshot stream, and lock domain.
+- **Zero-2PC cross-shard recovery:** Set `Config::min_retained_lsn` and advance `Database::set_min_retained_lsn(Some(H))` only *after* all shards confirm block `H`. This lets each shard snapshot and clean up independently without deleting the history needed to roll ahead shards back to `min(shard_lsns)` via `Database::open_truncate` after a partial crash (assuming all expected shards are present, writers are quiesced, height skew is bounded to `<= 1` block so missing storage never truncates healthy shards, and replay uses a common deterministic block stream).
 
 ## Allocator Recommendation
 

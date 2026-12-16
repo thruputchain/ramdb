@@ -891,16 +891,19 @@ fn bytes_below_lsn(path: &Path, target_lsn: u64) -> Result<u64> {
 }
 
 /// Remove obsolete snapshots and WAL files that are no longer needed for recovery,
-/// strictly bounded by `durable_snapshot_end_lsn` (which is only advanced after both
-/// atomic rename and `sync_dir` succeed).
-pub(crate) fn cleanup(dir: &Path, durable_snapshot_end_lsn: u64, full_fsync: bool) -> Result<usize> {
+/// strictly bounded by `cleanup_upper_bound_lsn` (`min(durable_snapshot_end_lsn, min_retained_lsn)`).
+///
+/// Never deletes snapshots strictly above `cleanup_upper_bound_lsn` (preserving newer durable
+/// snapshots for fast latest recovery) and keeps the newest snapshot `<= cleanup_upper_bound_lsn`
+/// plus all WALs required to recover every LSN from that snapshot (or LSN 0 if none) onward.
+pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool) -> Result<usize> {
     let (snaps, wals) = list_db_files(dir)?;
     let mut removed = 0usize;
 
-    // Only consider snapshots at or below the durably published boundary.
+    // Only consider snapshots at or below the effective cleanup boundary.
     let durable_snaps: Vec<&SnapshotFile> = snaps
         .iter()
-        .filter(|s| s.end_lsn <= durable_snapshot_end_lsn)
+        .filter(|s| s.end_lsn <= cleanup_upper_bound_lsn)
         .collect();
     let retained_snap_end = durable_snaps.last().map(|s| s.end_lsn).unwrap_or(0);
 
