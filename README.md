@@ -102,6 +102,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 On high-core-count Linux hosts (64–128 threads), tuning `MALLOC_CONF` (for example `narenas:32,dirty_decay_ms:500,muzzy_decay_ms:0`) keeps peak RSS lower while preserving full jemalloc write throughput.
 
+For pre-1.100 MSRV compatibility, `ramdb` allocates through `Global` today. Parameterizing `Database<A: Allocator = Global>` on Rust 1.100's stabilized `std::alloc::Allocator` (for per-instance/per-shard arenas or enforced `heap_bytes` limits) is a clean future option once target toolchains require 1.100+.
+
 ## Benchmarks
 
 Benchmarks live in the `ramdb-tools` workspace member (`tools/src/bin/`).
