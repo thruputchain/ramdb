@@ -1,0 +1,995 @@
+//! `ramdb`: Embedded, persistent, RAM-resident hash key-value store with batched
+//! durable WAL writes, consistent committed-version reads, and online full snapshots.
+//!
+//! # Concurrency Model
+//! - Single write coordinator owning `&mut Database`.
+//! - Parallel writes inside a scoped [`Epoch`] via per-worker [`Writer`] handles (`Send`, `!Sync`).
+//! - Concurrent reads without a global mutex via [`Reader`] (latest committed state) or pinned
+//!   [`ReadView`] (consistent multi-key point-in-time snapshot at an exact committed LSN).
+//! - Online full snapshots via [`Database::sync_and_snapshot`] backed directly by [`ReadView`].
+
+#![warn(missing_docs)]
+
+pub mod crc32c;
+pub mod error;
+pub mod format;
+pub(crate) mod map;
+pub(crate) mod os;
+pub mod recovery;
+pub(crate) mod siphash;
+pub(crate) mod snapshot;
+pub(crate) mod version;
+pub(crate) mod wal;
+
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+pub use error::{Error, Result};
+pub use format::DEFAULT_MAX_ITEM_BYTES;
+pub use snapshot::SnapshotStats;
+pub use wal::SyncStats;
+
+use format::RecordKind;
+use map::ShardedMap;
+use os::{DirLock, create_dir_all_durable};
+use snapshot::write_snapshot_from_view;
+use version::VersionTracker;
+use wal::WalWriter;
+
+const DEFAULT_WAL_FILE_THRESHOLD: u64 = 128 * 1024 * 1024;
+const WAL_CLEANUP_RATIO: u64 = 4;
+
+/// Configuration for opening a `Database`.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Target heap budget in bytes (informational in v1 safe map backend).
+    pub heap_bytes: usize,
+    /// Initial bucket capacity hint (rounded up to a power of 2).
+    pub initial_buckets: usize,
+    /// Number of lock shards (must be a power of 2; default scales with parallelism, capped at 4096).
+    pub lock_shards: usize,
+    /// Number of WAL write heads (must be a power of 2; default 8..=64).
+    pub write_heads: usize,
+    /// Reserved for future background compaction/slab backends (unused in v1).
+    pub compaction_threads: usize,
+    /// Roll over to a new `.log` file after reaching this many bytes.
+    pub wal_file_threshold: u64,
+    /// Flush a write head's records to the WAL thread once it accumulates this many bytes
+    /// (0 disables write-ahead and buffers up to the default chunk size or `sync()`).
+    pub wal_write_ahead_bytes: usize,
+    /// Collect detailed per-phase timing breakdown in `SyncStats`.
+    pub collect_sync_stats: bool,
+    /// Best-effort huge pages on Linux (reserved for future slab backend).
+    pub huge_pages: bool,
+    /// On macOS: `false` uses `fsync(2)` (matching C++ ramdb / RocksDB benchmark parity),
+    /// `true` uses `fcntl(F_FULLFSYNC)` for strict power-loss durability.
+    pub full_fsync: bool,
+    /// Logical maximum item size enforced by `item_fits` (`24 + key_len + val_len <= max_item_bytes`).
+    pub max_item_bytes: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let cores = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let lock_shards = (cores * 256).next_power_of_two().clamp(256, 4096);
+        let write_heads = (cores * 2).next_power_of_two().clamp(8, 64);
+        Self {
+            heap_bytes: 256 * 1024 * 1024,
+            initial_buckets: 1 << 16,
+            lock_shards,
+            write_heads,
+            compaction_threads: cores.clamp(1, 16),
+            wal_file_threshold: DEFAULT_WAL_FILE_THRESHOLD,
+            wal_write_ahead_bytes: 16 * 1024,
+            collect_sync_stats: false,
+            huge_pages: true,
+            full_fsync: false,
+            max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
+        }
+    }
+}
+
+impl Config {
+    fn validate(&self) -> Result<()> {
+        if self.lock_shards == 0 || !self.lock_shards.is_power_of_two() {
+            return Err(Error::invalid("lock_shards must be a non-zero power of 2"));
+        }
+        if self.write_heads == 0 || !self.write_heads.is_power_of_two() {
+            return Err(Error::invalid("write_heads must be a non-zero power of 2"));
+        }
+        if self.wal_file_threshold == 0 {
+            return Err(Error::invalid("wal_file_threshold must be > 0"));
+        }
+        if self.initial_buckets > (1usize << 32) {
+            return Err(Error::invalid(
+                "initial_buckets exceeds supported limit (2^32)",
+            ));
+        }
+        if self.max_item_bytes <= 24 || self.max_item_bytes > format::MAX_CHUNK_BYTES {
+            return Err(Error::invalid(format!(
+                "max_item_bytes must be in 25..={}",
+                format::MAX_CHUNK_BYTES
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot of runtime statistics exposed by [`Database::stats`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DbStats {
+    /// Number of currently live key-value items (including uncommitted epoch writes).
+    pub items: usize,
+    /// Latest durably committed exclusive LSN.
+    pub current_lsn: u64,
+    /// Highest exclusive LSN durably covered by a completed full snapshot (`0` if none).
+    pub max_snapshot_end_lsn: u64,
+    /// Lowest LSN still recoverable via [`Database::open_at_lsn`] or [`Database::open_truncate`].
+    pub oldest_recoverable_lsn: u64,
+    /// Total payload bytes written to WAL files since this database handle was opened.
+    pub wal_bytes_written: u64,
+    /// Payload bytes currently queued for the background WAL writer thread.
+    pub wal_bytes_queued: usize,
+    /// Total bytes written across completed snapshots since open.
+    pub snapshot_bytes_written: u64,
+    /// Whether an asynchronous full snapshot is currently running.
+    pub snapshot_in_progress: bool,
+    /// Number of active pinned [`ReadView`] handles (including an in-flight snapshot view).
+    pub active_read_views: usize,
+    /// Lowest committed LSN pinned by any active [`ReadView`], if any.
+    pub oldest_active_view_lsn: Option<u64>,
+    /// Number of historical MVCC version nodes currently retained in memory.
+    pub retained_old_versions: usize,
+}
+
+struct BgState {
+    cleanup_requested: bool,
+    gc_requested: bool,
+    stop: bool,
+}
+
+struct Inner {
+    dir: PathBuf,
+    cfg: Config,
+    map: Arc<ShardedMap>,
+    tracker: Arc<VersionTracker>,
+    wal: WalWriter,
+
+    snapshot_running: AtomicBool,
+    max_snapshot_end_lsn: AtomicU64,
+    oldest_recoverable_lsn: AtomicU64,
+    wal_bytes_at_open: u64,
+    covered_wal_bytes: AtomicU64,
+    last_snapshot_bytes: AtomicU64,
+    snap_bytes_out: AtomicU64,
+
+    bg_wakeup: Arc<(Mutex<BgState>, Condvar)>,
+    /// Serializes GC sweeps between `ramdb-bg` and manual `Database::collect_garbage()` so a
+    /// stale watermark sweep cannot race a fresh unpin notification and swallow a dirty bit.
+    gc_sweep_mu: Mutex<()>,
+    /// Serializes obsolete WAL/snapshot cleanup and `oldest_recoverable_lsn` updates between
+    /// the snapshot thread and `ramdb-bg`.
+    cleanup_mu: Mutex<()>,
+}
+
+impl Inner {
+    fn request_cleanup(&self) {
+        let (mu, cv) = &*self.bg_wakeup;
+        let mut st = mu.lock().unwrap();
+        st.cleanup_requested = true;
+        cv.notify_one();
+    }
+
+    fn cleanup_and_refresh_oldest(&self, durable_snap_end: u64) {
+        let _guard = self.cleanup_mu.lock().unwrap();
+        let snap_end = self
+            .max_snapshot_end_lsn
+            .load(Ordering::Acquire)
+            .max(durable_snap_end);
+        if recovery::cleanup(&self.dir, snap_end, self.cfg.full_fsync).is_ok()
+            && let Ok((snaps, wals)) = recovery::list_db_files(&self.dir)
+        {
+            let oldest =
+                recovery::compute_oldest_recoverable_lsn(&snaps, &wals, Some(snap_end));
+            self.oldest_recoverable_lsn
+                .fetch_max(oldest, Ordering::AcqRel);
+        }
+    }
+
+    fn validate_key_val(&self, key: &[u8], val: &[u8]) -> Result<()> {
+        if key.is_empty() {
+            return Err(Error::invalid("key must not be empty"));
+        }
+        if !format::item_fits(key.len(), val.len(), self.cfg.max_item_bytes) {
+            return Err(Error::TooBig {
+                key_len: key.len(),
+                val_len: val.len(),
+                max_bytes: self.cfg.max_item_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_key(&self, key: &[u8]) -> Result<()> {
+        if key.is_empty() {
+            return Err(Error::invalid("key must not be empty"));
+        }
+        if !format::item_fits(key.len(), 0, self.cfg.max_item_bytes) {
+            return Err(Error::TooBig {
+                key_len: key.len(),
+                val_len: 0,
+                max_bytes: self.cfg.max_item_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn put_internal(&self, key: &[u8], val: &[u8]) -> Result<()> {
+        self.validate_key_val(key, val)?;
+        let hash = self.map.hash_key(key);
+
+        // Lock handoff: WriteHead -> ShardWriteLock (drop WriteHead before mutating shard).
+        let mut head = self.wal.lock_head(hash);
+        head.append_put(0, key, val)?;
+        let write_lsn = self.wal.current_lsn();
+        let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
+        let mut shard = self.map.lock_shard_write(hash);
+        drop(head);
+
+        shard.put(0, key, val, write_lsn, fast_gc_safe);
+        Ok(())
+    }
+
+    fn remove_internal(&self, key: &[u8]) -> Result<()> {
+        self.validate_key(key)?;
+        let hash = self.map.hash_key(key);
+
+        let mut head = self.wal.lock_head(hash);
+        head.append_remove(key)?;
+        let write_lsn = self.wal.current_lsn();
+        let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
+        let mut shard = self.map.lock_shard_write(hash);
+        drop(head);
+
+        shard.remove(key, write_lsn, fast_gc_safe);
+        Ok(())
+    }
+}
+
+/// Primary handle owning the write/coordinator lifecycle of a `ramdb` instance.
+///
+/// Direct read methods on `Database` (`get`, `get_into`, `get_with`, `get_size`, `for_each`)
+/// return the **latest state including uncommitted writes** in the current epoch (read-your-own-writes).
+/// Use [`Database::snapshot`] or a [`Reader`] for strictly committed, non-torn reads.
+pub struct Database {
+    inner: Arc<Inner>,
+    _lock: DirLock,
+    bg_thread: Option<JoinHandle<()>>,
+    snapshot_thread: Option<JoinHandle<()>>,
+}
+
+/// Read-only handle returned by `Database::open_at_lsn`. Cannot mutate state or files.
+pub struct ReadOnlyDatabase {
+    map: ShardedMap,
+    loaded_lsn: u64,
+}
+
+impl ReadOnlyDatabase {
+    /// Exclusive LSN loaded into this read-only handle.
+    pub fn loaded_lsn(&self) -> u64 {
+        self.loaded_lsn
+    }
+
+    /// Number of live items loaded.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Returns `true` if the loaded state contains no live items.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Return a copy of the value for `key`, if present.
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.map.get_latest(key)
+    }
+
+    /// Copy the value for `key` into `out`, returning `true` if found.
+    pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
+        self.map.get_latest_into(key, out)
+    }
+
+    /// Calls `f` with a shared borrow of the value while holding the shard read lock.
+    /// The callback must not re-enter the database.
+    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.map.get_latest_with(key, f)
+    }
+
+    /// Return the value byte length for `key`, if present.
+    pub fn get_size(&self, key: &[u8]) -> Option<usize> {
+        self.map.get_latest_size(key)
+    }
+
+    /// Visits every live item. The callback runs under each shard read lock and must not
+    /// re-enter the database.
+    pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
+        self.map.for_each_latest(f);
+    }
+}
+
+/// Pinned, consistent point-in-time read view at an exact committed LSN (`Clone + Send + Sync`).
+///
+/// Every lookup and `for_each` on a `ReadView` sees the exact committed state as of [`ReadView::lsn`],
+/// completely isolated from concurrent epoch writes and subsequent `sync()` calls.
+///
+/// Holds only references to the in-memory map and version tracker (not `WalWriter` or `LOCK`),
+/// so a surviving `ReadView` never delays WAL shutdown or `LOCK` release when `Database` is dropped.
+pub struct ReadView {
+    map: Arc<ShardedMap>,
+    tracker: Arc<VersionTracker>,
+    view_lsn: u64,
+}
+
+impl Clone for ReadView {
+    fn clone(&self) -> Self {
+        self.tracker.clone_pin(self.view_lsn);
+        Self {
+            map: Arc::clone(&self.map),
+            tracker: Arc::clone(&self.tracker),
+            view_lsn: self.view_lsn,
+        }
+    }
+}
+
+impl Drop for ReadView {
+    fn drop(&mut self) {
+        self.tracker.unpin_view(self.view_lsn);
+    }
+}
+
+impl ReadView {
+    /// The exclusive committed LSN this view is pinned to.
+    #[inline]
+    pub fn lsn(&self) -> u64 {
+        self.view_lsn
+    }
+
+    /// Return a copy of the value for `key` as of [`ReadView::lsn`], if present.
+    #[inline]
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.map.get_at(key, self.view_lsn)
+    }
+
+    /// Copy the value for `key` as of [`ReadView::lsn`] into `out`, returning `true` if found.
+    #[inline]
+    pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
+        self.map.get_at_into(key, self.view_lsn, out)
+    }
+
+    /// Calls `f` while holding the shard read lock. Callback must not re-enter the database.
+    #[inline]
+    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.map.get_at_with(key, self.view_lsn, f)
+    }
+
+    /// Return the byte length of the value for `key` as of [`ReadView::lsn`], if present.
+    #[inline]
+    pub fn get_size(&self, key: &[u8]) -> Option<usize> {
+        self.map.get_at_size(key, self.view_lsn)
+    }
+
+    /// Visits every item live at [`ReadView::lsn`]. Callback runs under each shard read lock
+    /// and must not re-enter the database.
+    pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
+        self.map.for_each_at(self.view_lsn, f);
+    }
+}
+
+/// Cloneable, thread-safe read handle (`Send + Sync`) usable concurrently with writes and `sync()`.
+///
+/// Single-key reads (`get`, `get_into`, `get_with`, `get_size`) always observe the latest
+/// **durable committed** state without touching any global mutex. For multi-key atomic
+/// consistency across calls, pin a [`ReadView`] via [`Reader::snapshot`].
+///
+/// Holds only references to the in-memory map and version tracker (not `WalWriter` or `LOCK`),
+/// so a surviving `Reader` never delays WAL shutdown or `LOCK` release when `Database` is dropped.
+#[derive(Clone)]
+pub struct Reader {
+    map: Arc<ShardedMap>,
+    tracker: Arc<VersionTracker>,
+}
+
+impl Reader {
+    /// Pin a consistent multi-key [`ReadView`] at the current committed LSN.
+    pub fn snapshot(&self) -> ReadView {
+        let view_lsn = self.tracker.pin_view();
+        ReadView {
+            map: Arc::clone(&self.map),
+            tracker: Arc::clone(&self.tracker),
+            view_lsn,
+        }
+    }
+
+    /// Committed single-key read at the latest durable LSN.
+    #[inline]
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.map.get_committed(key, &self.tracker)
+    }
+
+    /// Committed single-key read into `out` at the latest durable LSN.
+    #[inline]
+    pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
+        self.map.get_committed_into(key, &self.tracker, out)
+    }
+
+    /// Committed single-key read calling `f` under the shard read lock.
+    /// Callback must not re-enter the database.
+    #[inline]
+    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.map.get_committed_with(key, &self.tracker, f)
+    }
+
+    /// Committed single-key value size at the latest durable LSN.
+    #[inline]
+    pub fn get_size(&self, key: &[u8]) -> Option<usize> {
+        self.map.get_committed_size(key, &self.tracker)
+    }
+
+    /// Consistent committed scan across all shards (internally pins a [`ReadView`]).
+    /// Callback runs under each shard read lock and must not re-enter the database.
+    pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
+        let view = self.snapshot();
+        view.for_each(f);
+    }
+}
+
+/// Scoped write epoch borrowing `&mut Database`.
+///
+/// Spawn one `Writer` per worker thread via [`Epoch::writer`]. Consuming the `Epoch`
+/// with [`Epoch::sync`] or [`Epoch::sync_and_snapshot`] statically guarantees that all
+/// worker borrows have ended before the WAL heads are drained.
+///
+/// Note: Dropping an `Epoch` without calling `sync()` does NOT roll back writes already
+/// performed in that epoch; they remain invisible to `Reader`/`ReadView` and buffered for
+/// the next `sync()`.
+pub struct Epoch<'db> {
+    db: &'db mut Database,
+}
+
+impl<'db> Epoch<'db> {
+    /// Obtain a single-thread write handle (`Send`, `!Sync`) scoped to this epoch.
+    pub fn writer(&self) -> Writer<'_> {
+        Writer {
+            inner: &self.db.inner,
+            _not_sync: PhantomData,
+        }
+    }
+
+    /// Insert or overwrite `key` with `value` inside this epoch.
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.db.inner.put_internal(key, value)
+    }
+
+    /// Delete `key` inside this epoch.
+    pub fn remove(&self, key: &[u8]) -> Result<()> {
+        self.db.inner.remove_internal(key)
+    }
+
+    /// Durably commit all pending writes in this epoch and return the new exclusive LSN.
+    pub fn sync(self) -> Result<u64> {
+        self.db.sync()
+    }
+
+    /// Durably commit this epoch and launch an asynchronous full snapshot up to the
+    /// returned exclusive LSN.
+    pub fn sync_and_snapshot(self) -> Result<(u64, SnapshotHandle)> {
+        self.db.sync_and_snapshot()
+    }
+}
+
+/// Per-worker write handle (`Send`, `!Sync`) scoped to an [`Epoch`].
+pub struct Writer<'epoch> {
+    inner: &'epoch Inner,
+    _not_sync: PhantomData<std::cell::Cell<()>>,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Writer<'_>>();
+};
+
+impl<'epoch> Writer<'epoch> {
+    /// Insert or overwrite `key` with `value` inside the parent [`Epoch`].
+    #[inline]
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.inner.put_internal(key, value)
+    }
+
+    /// Delete `key` inside the parent [`Epoch`].
+    #[inline]
+    pub fn remove(&mut self, key: &[u8]) -> Result<()> {
+        self.inner.remove_internal(key)
+    }
+}
+
+struct SnapshotResultSlot {
+    result: Mutex<Option<Result<SnapshotStats>>>,
+    cv: Condvar,
+}
+
+/// Handle returned by `sync_and_snapshot()` to await snapshot completion and inspect stats.
+pub struct SnapshotHandle {
+    slot: Arc<SnapshotResultSlot>,
+}
+
+impl SnapshotHandle {
+    /// Block until the background snapshot finishes and return its result.
+    pub fn wait(self) -> Result<SnapshotStats> {
+        let mut guard = self.slot.result.lock().unwrap();
+        while guard.is_none() {
+            guard = self.slot.cv.wait(guard).unwrap();
+        }
+        guard.take().unwrap()
+    }
+
+    fn ready(res: Result<SnapshotStats>) -> Self {
+        Self {
+            slot: Arc::new(SnapshotResultSlot {
+                result: Mutex::new(Some(res)),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+}
+
+impl Database {
+    /// Open or create a database in `dir`, recovering up to the latest committed LSN.
+    pub fn open(dir: impl AsRef<Path>, cfg: Config) -> Result<Self> {
+        Self::open_internal(dir.as_ref(), None, false, cfg)
+    }
+
+    /// Open a database read-only at an exact historical LSN without modifying files on disk.
+    ///
+    /// Does not acquire the directory `LOCK`; callers should ensure no concurrent writer or
+    /// `open_truncate` is actively modifying or cleaning up files in `dir`.
+    pub fn open_at_lsn(
+        dir: impl AsRef<Path>,
+        lsn: u64,
+        cfg: Config,
+    ) -> Result<ReadOnlyDatabase> {
+        cfg.validate()?;
+        let dir = dir.as_ref();
+        let mut map = ShardedMap::new(cfg.lock_shards, cfg.initial_buckets)?;
+        let info = recovery::recover(
+            dir,
+            Some(lsn),
+            false,
+            false,
+            cfg.max_item_bytes,
+            cfg.full_fsync,
+            |rec, rec_lsn| {
+                match rec.kind {
+                    RecordKind::Put => map.apply_put_mut(rec.tag, rec.key, rec.value, rec_lsn),
+                    RecordKind::Remove => map.apply_remove_mut(rec.key),
+                }
+                Ok(())
+            },
+        )?;
+        Ok(ReadOnlyDatabase {
+            map,
+            loaded_lsn: info.loaded_lsn,
+        })
+    }
+
+    /// Recover the database up to `lsn` and durably delete every later commit from disk
+    /// before accepting new writes.
+    pub fn open_truncate(dir: impl AsRef<Path>, lsn: u64, cfg: Config) -> Result<Self> {
+        Self::open_internal(dir.as_ref(), Some(lsn), true, cfg)
+    }
+
+    /// Verify the integrity of all database files on disk without mutating or truncating them.
+    /// Returns the highest valid committed LSN.
+    pub fn verify(dir: impl AsRef<Path>) -> Result<u64> {
+        Self::verify_with_config(dir, &Config::default())
+    }
+
+    /// Verify the integrity of all database files using `cfg.max_item_bytes`.
+    pub fn verify_with_config(dir: impl AsRef<Path>, cfg: &Config) -> Result<u64> {
+        cfg.validate()?;
+        let info = recovery::recover(
+            dir.as_ref(),
+            None,
+            false,
+            true,
+            cfg.max_item_bytes,
+            false,
+            |_, _| Ok(()),
+        )?;
+        Ok(info.loaded_lsn)
+    }
+
+    fn open_internal(
+        dir: &Path,
+        target_lsn: Option<u64>,
+        truncate: bool,
+        cfg: Config,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let dir = create_dir_all_durable(dir, cfg.full_fsync)?;
+        let lock = DirLock::acquire(&dir)?;
+
+        let mut map = ShardedMap::new(cfg.lock_shards, cfg.initial_buckets)?;
+        let info = recovery::recover(
+            &dir,
+            target_lsn,
+            !truncate,
+            false,
+            cfg.max_item_bytes,
+            cfg.full_fsync,
+            |rec, rec_lsn| {
+                match rec.kind {
+                    RecordKind::Put => map.apply_put_mut(rec.tag, rec.key, rec.value, rec_lsn),
+                    RecordKind::Remove => map.apply_remove_mut(rec.key),
+                }
+                Ok(())
+            },
+        )?;
+        let map = Arc::new(map);
+
+        if truncate {
+            let lsn = target_lsn.expect("truncate requires target_lsn");
+            recovery::discard_from(&dir, lsn, cfg.full_fsync)?;
+        }
+
+        let wal_bytes_at_open = recovery::total_wal_bytes(&dir);
+
+        let bg_wakeup: Arc<(Mutex<BgState>, Condvar)> = Arc::new((
+            Mutex::new(BgState {
+                cleanup_requested: false,
+                gc_requested: false,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let wakeup_wal = Arc::clone(&bg_wakeup);
+        let wal_grew_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let (mu, cv) = &*wakeup_wal;
+            let mut st = mu.lock().unwrap();
+            st.cleanup_requested = true;
+            cv.notify_one();
+        });
+
+        let wakeup_gc = Arc::clone(&bg_wakeup);
+        let gc_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let (mu, cv) = &*wakeup_gc;
+            let mut st = mu.lock().unwrap();
+            st.gc_requested = true;
+            cv.notify_one();
+        });
+
+        let tracker = Arc::new(VersionTracker::new(info.loaded_lsn, Some(gc_cb)));
+
+        let wal = WalWriter::start(
+            &dir,
+            info.loaded_lsn,
+            cfg.write_heads,
+            cfg.wal_file_threshold,
+            cfg.wal_write_ahead_bytes,
+            cfg.collect_sync_stats,
+            cfg.full_fsync,
+            Some(wal_grew_cb),
+        )?;
+
+        let inner = Arc::new(Inner {
+            dir,
+            cfg,
+            map,
+            tracker,
+            wal,
+            snapshot_running: AtomicBool::new(false),
+            max_snapshot_end_lsn: AtomicU64::new(info.max_snapshot_end_lsn),
+            oldest_recoverable_lsn: AtomicU64::new(info.oldest_recoverable_lsn),
+            wal_bytes_at_open,
+            covered_wal_bytes: AtomicU64::new(0),
+            last_snapshot_bytes: AtomicU64::new(0),
+            snap_bytes_out: AtomicU64::new(0),
+            bg_wakeup: Arc::clone(&bg_wakeup),
+            gc_sweep_mu: Mutex::new(()),
+            cleanup_mu: Mutex::new(()),
+        });
+
+        let bg_inner = Arc::clone(&inner);
+        let bg_thread = thread::Builder::new()
+            .name("ramdb-bg".into())
+            .spawn(move || background_loop(bg_inner))
+            .map_err(Error::Io)?;
+
+        Ok(Self {
+            inner,
+            _lock: lock,
+            bg_thread: Some(bg_thread),
+            snapshot_thread: None,
+        })
+    }
+
+    /// Returns `true` if a key/value pair fits within [`DEFAULT_MAX_ITEM_BYTES`].
+    pub const fn item_fits(key_len: usize, val_len: usize) -> bool {
+        format::item_fits(key_len, val_len, DEFAULT_MAX_ITEM_BYTES)
+    }
+
+    /// Create a cloneable [`Reader`] that observes strictly committed state.
+    pub fn reader(&self) -> Reader {
+        Reader {
+            map: Arc::clone(&self.inner.map),
+            tracker: Arc::clone(&self.inner.tracker),
+        }
+    }
+
+    /// Pin a consistent multi-key [`ReadView`] at the current durable committed LSN.
+    pub fn snapshot(&self) -> ReadView {
+        let view_lsn = self.inner.tracker.pin_view();
+        ReadView {
+            map: Arc::clone(&self.inner.map),
+            tracker: Arc::clone(&self.inner.tracker),
+            view_lsn,
+        }
+    }
+
+    /// Begin a scoped write epoch that can spawn parallel per-worker [`Writer`] handles.
+    pub fn begin_epoch(&mut self) -> Epoch<'_> {
+        Epoch { db: self }
+    }
+
+    /// Read latest value (including uncommitted writes in the current epoch).
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.inner.map.get_latest(key)
+    }
+
+    /// Read latest value into `out` (including uncommitted writes in the current epoch).
+    pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
+        self.inner.map.get_latest_into(key, out)
+    }
+
+    /// Read latest value via callback (including uncommitted writes). Callback must not re-enter.
+    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.inner.map.get_latest_with(key, f)
+    }
+
+    /// Read latest value size (including uncommitted writes).
+    pub fn get_size(&self, key: &[u8]) -> Option<usize> {
+        self.inner.map.get_latest_size(key)
+    }
+
+    /// Visit all latest live items (including uncommitted writes). Callback must not re-enter.
+    pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
+        self.inner.map.for_each_latest(f);
+    }
+
+    /// Insert or overwrite `key` with `value` in the current uncommitted epoch.
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.inner.put_internal(key, value)
+    }
+
+    /// Delete `key` in the current uncommitted epoch.
+    pub fn remove(&mut self, key: &[u8]) -> Result<()> {
+        self.inner.remove_internal(key)
+    }
+
+    /// Durably flush all pending writes to the WAL, atomically publish them to committed
+    /// readers, and return the new exclusive LSN.
+    pub fn sync(&mut self) -> Result<u64> {
+        let new_lsn = self.inner.wal.sync()?;
+        self.inner.tracker.advance_committed(new_lsn);
+        Ok(new_lsn)
+    }
+
+    /// Durably sync the current epoch and launch a background full snapshot up to `end_lsn`.
+    ///
+    /// Returns `Err(Error::Busy)` without syncing if another snapshot is already running.
+    /// Once `sync()` succeeds, any post-commit snapshot spawn failure is reported via the
+    /// returned `SnapshotHandle` so the caller never loses the durable `end_lsn`.
+    pub fn sync_and_snapshot(&mut self) -> Result<(u64, SnapshotHandle)> {
+        if self
+            .inner
+            .snapshot_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::Busy);
+        }
+
+        // Join any previous finished snapshot thread cleanly.
+        if let Some(prev) = self.snapshot_thread.take() {
+            let _ = prev.join();
+        }
+
+        let end_lsn = match self.inner.wal.sync() {
+            Ok(lsn) => lsn,
+            Err(e) => {
+                self.inner.snapshot_running.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+
+        // Publish durable commit and pin our MVCC ReadView at `end_lsn` while `&mut self`
+        // prevents any newer epoch from committing in between.
+        self.inner.tracker.advance_committed(end_lsn);
+        let view = self.snapshot();
+        debug_assert_eq!(view.lsn(), end_lsn);
+
+        let wal_bytes_at_sync = self.inner.wal_bytes_at_open + self.inner.wal.bytes_out();
+
+        let slot = Arc::new(SnapshotResultSlot {
+            result: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        let thread_slot = Arc::clone(&slot);
+        let thread_inner = Arc::clone(&self.inner);
+
+        let scan_handle = match thread::Builder::new()
+            .name("ramdb-snap".into())
+            .spawn(move || {
+                let res = write_snapshot_from_view(
+                    &thread_inner.dir,
+                    &thread_inner.map,
+                    view,
+                    thread_inner.cfg.full_fsync,
+                );
+
+                let final_res = match res {
+                    Ok(stats) => {
+                        thread_inner
+                            .snap_bytes_out
+                            .fetch_add(stats.bytes_written, Ordering::Relaxed);
+                        let durable_snap_end = thread_inner
+                            .max_snapshot_end_lsn
+                            .fetch_max(end_lsn, Ordering::AcqRel)
+                            .max(end_lsn);
+                        thread_inner
+                            .covered_wal_bytes
+                            .store(wal_bytes_at_sync, Ordering::Relaxed);
+                        thread_inner
+                            .last_snapshot_bytes
+                            .store(stats.bytes_written, Ordering::Relaxed);
+
+                        thread_inner.cleanup_and_refresh_oldest(durable_snap_end);
+                        Ok(stats)
+                    }
+                    Err(e) => Err(e),
+                };
+
+                // Clear flag BEFORE publishing result so callers waking from `wait()` can
+                // immediately start the next snapshot.
+                thread_inner
+                    .snapshot_running
+                    .store(false, Ordering::Release);
+                {
+                    let mut g = thread_slot.result.lock().unwrap();
+                    *g = Some(final_res);
+                    thread_slot.cv.notify_all();
+                }
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                // `sync()` already succeeded durably; report the thread-spawn failure via
+                // `SnapshotHandle` so the caller still receives `end_lsn`.
+                self.inner.snapshot_running.store(false, Ordering::Release);
+                return Ok((end_lsn, SnapshotHandle::ready(Err(Error::Io(e)))));
+            }
+        };
+
+        self.snapshot_thread = Some(scan_handle);
+        Ok((end_lsn, SnapshotHandle { slot }))
+    }
+
+    /// Returns `true` when uncovered WAL bytes have grown large enough to recommend a full snapshot.
+    pub fn snapshot_recommended(&self) -> bool {
+        if self.inner.snapshot_running.load(Ordering::Acquire) {
+            return false;
+        }
+        let total = self.inner.wal_bytes_at_open + self.inner.wal.bytes_out();
+        let covered = self.inner.covered_wal_bytes.load(Ordering::Relaxed);
+        let uncovered = total.saturating_sub(covered);
+        let threshold = WAL_CLEANUP_RATIO
+            .saturating_mul(self.inner.wal.file_size_threshold())
+            .max(self.inner.last_snapshot_bytes.load(Ordering::Relaxed));
+        uncovered >= threshold
+    }
+
+    /// Return the timing and byte breakdown of the last [`Database::sync`] when
+    /// [`Config::collect_sync_stats`] is enabled.
+    pub fn last_sync_stats(&self) -> Option<SyncStats> {
+        self.inner.wal.last_sync_stats()
+    }
+
+    /// Return a point-in-time snapshot of runtime metrics.
+    pub fn stats(&self) -> DbStats {
+        let (active_read_views, oldest_active_view_lsn) = self.inner.tracker.stats();
+        DbStats {
+            items: self.inner.map.len(),
+            current_lsn: self.inner.wal.current_lsn(),
+            max_snapshot_end_lsn: self.inner.max_snapshot_end_lsn.load(Ordering::Relaxed),
+            oldest_recoverable_lsn: self.inner.oldest_recoverable_lsn.load(Ordering::Relaxed),
+            wal_bytes_written: self.inner.wal.bytes_out(),
+            wal_bytes_queued: self.inner.wal.bytes_queued(),
+            snapshot_bytes_written: self.inner.snap_bytes_out.load(Ordering::Relaxed),
+            snapshot_in_progress: self.inner.snapshot_running.load(Ordering::Acquire),
+            active_read_views,
+            oldest_active_view_lsn,
+            retained_old_versions: self.inner.map.retained_old_versions(),
+        }
+    }
+
+    /// Synchronously run one serialized MVCC version-GC sweep and return reclaimed version count.
+    pub fn collect_garbage(&self) -> usize {
+        let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
+        let (gc_committed, active_views) = self.inner.tracker.gc_watermark();
+        self.inner.map.gc_dirty_shards(gc_committed, &active_views)
+    }
+
+    /// Request an asynchronous background cleanup of obsolete WAL and snapshot files.
+    pub fn trigger_cleanup(&self) {
+        self.inner.request_cleanup();
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        // 1. Await any in-flight snapshot while all modules are alive.
+        if let Some(h) = self.snapshot_thread.take() {
+            let _ = h.join();
+        }
+        // 2. Stop background maintenance thread.
+        {
+            let (mu, cv) = &*self.inner.bg_wakeup;
+            let mut st = mu.lock().unwrap();
+            st.stop = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.bg_thread.take() {
+            let _ = h.join();
+        }
+        // 3. Synchronously shut down and join the WAL worker BEFORE releasing `DirLock`
+        //    (even if detached `Reader` or `ReadView` handles survive).
+        self.inner.wal.shutdown();
+    }
+}
+
+fn background_loop(inner: Arc<Inner>) {
+    let (mu, cv) = &*inner.bg_wakeup;
+    loop {
+        let (should_cleanup, should_gc);
+        {
+            let mut st = mu.lock().unwrap();
+            while !st.cleanup_requested && !st.gc_requested && !st.stop {
+                st = cv.wait(st).unwrap();
+            }
+            if st.stop {
+                return;
+            }
+            should_cleanup = std::mem::replace(&mut st.cleanup_requested, false);
+            should_gc = std::mem::replace(&mut st.gc_requested, false);
+        }
+
+        if should_gc {
+            let _sweep = inner.gc_sweep_mu.lock().unwrap();
+            let (gc_committed, active_views) = inner.tracker.gc_watermark();
+            let _ = inner.map.gc_dirty_shards(gc_committed, &active_views);
+        }
+
+        if should_cleanup {
+            let log_bytes = recovery::total_wal_bytes(&inner.dir);
+            if log_bytes >= WAL_CLEANUP_RATIO.saturating_mul(inner.wal.file_size_threshold()) {
+                let durable_snap_end = inner.max_snapshot_end_lsn.load(Ordering::Acquire);
+                inner.cleanup_and_refresh_oldest(durable_snap_end);
+            }
+        }
+    }
+}

@@ -1,0 +1,933 @@
+//! Recovery, verification, rollback truncation, and WAL/snapshot cleanup.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::crc32c::crc32c;
+use crate::error::{Error, Result};
+use crate::format::{
+    COMMIT_PAYLOAD_SIZE, CommitPayload, DbFileName, DecodedRecord, FILE_HEADER_SIZE,
+    FRAME_HEADER_SIZE, FileHeader, FileKind, FrameHeader, FrameKind, MAX_CHUNK_BYTES,
+    decode_chunk_records,
+};
+use crate::os::{sync_dir, sync_file};
+
+/// Metadata for a canonical snapshot file (`{end_lsn}.snap`).
+#[derive(Clone, Debug)]
+pub struct SnapshotFile {
+    /// Exclusive LSN represented by this snapshot.
+    pub end_lsn: u64,
+    /// Canonical filename inside the database directory.
+    pub name: String,
+    /// File length in bytes.
+    pub bytes: u64,
+}
+
+/// Metadata for a canonical WAL file (`{begin_lsn}.log`).
+#[derive(Clone, Debug)]
+pub struct WalFile {
+    /// First LSN recorded in this WAL file.
+    pub begin_lsn: u64,
+    /// Canonical filename inside the database directory.
+    pub name: String,
+    /// File length in bytes.
+    pub bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RecoveryInfo {
+    pub loaded_lsn: u64,
+    pub max_snapshot_end_lsn: u64,
+    pub oldest_recoverable_lsn: u64,
+}
+
+/// List all canonical snapshot and WAL files in `dir`, sorted ascending by LSN.
+pub fn list_db_files(dir: &Path) -> Result<(Vec<SnapshotFile>, Vec<WalFile>)> {
+    let mut snaps = Vec::new();
+    let mut wals = Vec::new();
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(parsed) = DbFileName::parse(&name) else {
+            continue;
+        };
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            continue;
+        }
+        let bytes = meta.len();
+        match parsed {
+            DbFileName::Snapshot { end_lsn, name } => {
+                snaps.push(SnapshotFile {
+                    end_lsn,
+                    name,
+                    bytes,
+                });
+            }
+            DbFileName::Wal { begin_lsn, name } => {
+                wals.push(WalFile {
+                    begin_lsn,
+                    name,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    snaps.sort_by_key(|s| s.end_lsn);
+    wals.sort_by_key(|w| w.begin_lsn);
+    Ok((snaps, wals))
+}
+
+pub(crate) fn total_wal_bytes(dir: &Path) -> u64 {
+    match list_db_files(dir) {
+        Ok((_, wals)) => wals.iter().map(|w| w.bytes).sum(),
+        Err(_) => 0,
+    }
+}
+
+/// Compute the lowest LSN still recoverable from the current snapshots and WALs.
+///
+/// If a WAL starting at LSN 0 is present, recovery from LSN 0 onward is possible.
+/// Otherwise, recovery starts from the earliest surviving snapshot (bounded by
+/// `durable_snap_end` when supplied), or the first WAL if no snapshot exists.
+pub(crate) fn compute_oldest_recoverable_lsn(
+    snaps: &[SnapshotFile],
+    wals: &[WalFile],
+    durable_snap_end: Option<u64>,
+) -> u64 {
+    if wals.first().is_some_and(|w| w.begin_lsn == 0) {
+        0
+    } else if let Some(s) = snaps
+        .iter()
+        .find(|s| durable_snap_end.is_none_or(|d| s.end_lsn <= d))
+    {
+        s.end_lsn
+    } else {
+        wals.first().map_or(0, |w| w.begin_lsn)
+    }
+}
+
+/// Returns `true` if `prefix` (`0 < prefix.len() < FILE_HEADER_SIZE`) is a structurally valid
+/// torn write of the expected WAL file header (either all-zero or an exact prefix).
+fn is_valid_partial_wal_file_header(prefix: &[u8], begin_lsn: u64) -> bool {
+    if prefix.iter().all(|&b| b == 0) {
+        return true;
+    }
+    let expected = FileHeader {
+        kind: FileKind::Wal,
+        begin_lsn,
+    }
+    .encode();
+    prefix == &expected[..prefix.len()]
+}
+
+/// Returns `true` if `prefix` (`0 < prefix.len() < FRAME_HEADER_SIZE`) is a structurally
+/// plausible torn write of a WAL frame header at EOF (either all-zero or matching valid
+/// frame kind, zero reserved bytes, in-range payload length, and matching header CRC prefix).
+fn is_valid_partial_frame_header(prefix: &[u8]) -> bool {
+    debug_assert!(!prefix.is_empty() && prefix.len() < FRAME_HEADER_SIZE);
+    if prefix.iter().all(|&b| b == 0) {
+        return true;
+    }
+    let Some(kind) = FrameKind::from_u8(prefix[0]) else {
+        return false;
+    };
+    let reserved_end = prefix.len().min(4);
+    if prefix[1..reserved_end].iter().any(|&b| b != 0) {
+        return false;
+    }
+    if prefix.len() > 4 {
+        match kind {
+            FrameKind::Commit => {
+                // Commit payload_len is always exact COMMIT_PAYLOAD_SIZE (16 LE).
+                let want = (COMMIT_PAYLOAD_SIZE as u32).to_le_bytes();
+                let len_end = prefix.len().min(8);
+                if prefix[4..len_end] != want[..len_end - 4] {
+                    return false;
+                }
+            }
+            FrameKind::DataChunk => {
+                // MAX_CHUNK_BYTES = 4 MiB = 0x0040_0000: byte 6 must be <= 0x40 and byte 7 == 0.
+                if prefix.len() == 7 && prefix[6] > 0x40 {
+                    return false;
+                }
+                if prefix.len() >= 8 {
+                    let payload_len = u32::from_le_bytes(prefix[4..8].try_into().unwrap());
+                    if payload_len == 0 || (payload_len as usize) > MAX_CHUNK_BYTES {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if prefix.len() > 12 {
+        let expected_hcrc = crc32c(&prefix[0..12]).to_le_bytes();
+        let crc_bytes = prefix.len() - 12;
+        if prefix[12..] != expected_hcrc[..crc_bytes] {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+fn rest_is_zero<R: Read>(r: &mut R) -> std::io::Result<bool> {
+    let mut buf = [0u8; 4096];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Recover or verify the database in `dir`.
+///
+/// - `target_lsn`: if `Some(t)`, stop cleanly once `cur_lsn == t` (failing with `Error::NotFound`
+///   if the files on disk cannot reach `t`).
+/// - `truncate_tail`: if `true`, truncates and syncs any valid uncommitted tail on the last WAL file,
+///   and syncs the last recovered WAL file to guarantee prior commits are durable.
+///   If `false` (`verify` / `open_at_lsn`), opens every file read-only and leaves tails untouched.
+/// - `verify_all`: if `true`, validates every snapshot and WAL file in `dir`, not just the active
+///   recovery suffix.
+pub(crate) fn recover<F>(
+    dir: &Path,
+    target_lsn: Option<u64>,
+    truncate_tail: bool,
+    verify_all: bool,
+    max_item_bytes: usize,
+    full_fsync: bool,
+    mut apply: F,
+) -> Result<RecoveryInfo>
+where
+    F: FnMut(DecodedRecord<'_>, u64) -> Result<()>,
+{
+    let (snaps, wals) = list_db_files(dir)?;
+
+    let mut cur_lsn = 0u64;
+    let mut max_snapshot_end_lsn = 0u64;
+
+    if verify_all {
+        // Validate every snapshot file present in the directory.
+        for snap in &snaps {
+            load_snapshot_file(dir, snap, max_item_bytes, &mut |_, _| Ok(()))?;
+        }
+    }
+
+    // Step 1: Pick the newest full snapshot whose end_lsn <= target_lsn (if any).
+    let chosen_snap = snaps
+        .iter()
+        .rev()
+        .find(|s| target_lsn.is_none_or(|t| s.end_lsn <= t));
+
+    if let Some(snap) = chosen_snap {
+        load_snapshot_file(dir, snap, max_item_bytes, &mut apply)?;
+        cur_lsn = snap.end_lsn;
+        max_snapshot_end_lsn = snap.end_lsn;
+    }
+
+    let oldest_recoverable_lsn = compute_oldest_recoverable_lsn(&snaps, &wals, None);
+
+    // If the caller asked for a historical LSN older than our earliest remaining snapshot
+    // (because older WALs were legitimately compacted away), report NotFound rather than
+    // mistaking expired history for missing WAL corruption.
+    if let Some(target) = target_lsn
+        && chosen_snap.is_none()
+        && !snaps.is_empty()
+        && target < oldest_recoverable_lsn
+    {
+        return Err(Error::NotFound);
+    }
+
+    // Step 2: Determine which WAL files are needed to advance from cur_lsn.
+    let first_wal_idx = if verify_all {
+        0
+    } else {
+        let mut idx = 0usize;
+        while idx + 1 < wals.len() && wals[idx + 1].begin_lsn <= cur_lsn {
+            idx += 1;
+        }
+        idx
+    };
+
+    let wal_slice = if first_wal_idx < wals.len() {
+        &wals[first_wal_idx..]
+    } else {
+        &[]
+    };
+
+    for (i, wal) in wal_slice.iter().enumerate() {
+        if target_lsn.is_some_and(|t| cur_lsn >= t) {
+            break;
+        }
+        // Every WAL file in the recovery chain must start at or before cur_lsn (no missing middle WAL).
+        if wal.begin_lsn > cur_lsn {
+            return Err(Error::corruption(format!(
+                "missing WAL coverage between LSN {cur_lsn} and {}",
+                wal.name
+            )));
+        }
+        let is_last_file = i + 1 == wal_slice.len();
+        load_wal_file(
+            dir,
+            wal,
+            &mut cur_lsn,
+            max_snapshot_end_lsn,
+            target_lsn,
+            is_last_file,
+            truncate_tail,
+            verify_all,
+            max_item_bytes,
+            full_fsync,
+            &mut apply,
+        )?;
+    }
+
+    if let Some(target) = target_lsn
+        && cur_lsn != target
+    {
+        return Err(Error::NotFound);
+    }
+
+    Ok(RecoveryInfo {
+        loaded_lsn: cur_lsn,
+        max_snapshot_end_lsn,
+        oldest_recoverable_lsn,
+    })
+}
+
+fn load_snapshot_file<F>(
+    dir: &Path,
+    snap: &SnapshotFile,
+    max_item_bytes: usize,
+    apply: &mut F,
+) -> Result<()>
+where
+    F: FnMut(DecodedRecord<'_>, u64) -> Result<()>,
+{
+    if snap.end_lsn == 0 {
+        return Err(Error::corruption(format!(
+            "zero-ended snapshot file {}",
+            snap.name
+        )));
+    }
+    let path = dir.join(&snap.name);
+    let file = File::open(&path)?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+
+    let mut fhdr_raw = [0u8; FILE_HEADER_SIZE];
+    let got = read_exact_or_eof(&mut reader, &mut fhdr_raw)?;
+    if got != FILE_HEADER_SIZE {
+        return Err(Error::corruption(format!(
+            "truncated snapshot file header in {}",
+            snap.name
+        )));
+    }
+    let fhdr = FileHeader::decode(&fhdr_raw)?;
+    if fhdr.kind != FileKind::Snapshot || fhdr.begin_lsn != 0 {
+        return Err(Error::corruption(format!(
+            "invalid snapshot file header in {}",
+            snap.name
+        )));
+    }
+
+    let mut chunk_crcs: Vec<u32> = Vec::new();
+    let mut saw_commit = false;
+    let mut payload_buf = Vec::new();
+    let item_lsn = snap.end_lsn.saturating_sub(1);
+
+    loop {
+        let mut raw_hdr = [0u8; FRAME_HEADER_SIZE];
+        let got = read_exact_or_eof(&mut reader, &mut raw_hdr)?;
+        if got == 0 {
+            break;
+        }
+        if got != FRAME_HEADER_SIZE {
+            return Err(Error::corruption(format!(
+                "truncated frame header in snapshot {}",
+                snap.name
+            )));
+        }
+        if saw_commit {
+            return Err(Error::corruption(format!(
+                "trailing bytes after Commit frame in snapshot {}",
+                snap.name
+            )));
+        }
+
+        let fhdr = FrameHeader::decode(&raw_hdr)?;
+        payload_buf.resize(fhdr.payload_len as usize, 0);
+        let pgot = read_exact_or_eof(&mut reader, &mut payload_buf)?;
+        if pgot != payload_buf.len() {
+            return Err(Error::corruption(format!(
+                "truncated frame payload in snapshot {}",
+                snap.name
+            )));
+        }
+        let actual_crc = crc32c(&payload_buf);
+        if actual_crc != fhdr.payload_crc {
+            return Err(Error::corruption(format!(
+                "payload CRC mismatch in snapshot {}",
+                snap.name
+            )));
+        }
+
+        match fhdr.kind {
+            FrameKind::DataChunk => {
+                chunk_crcs.push(fhdr.payload_crc);
+                decode_chunk_records(&payload_buf, max_item_bytes, false, |rec| {
+                    apply(rec, item_lsn)
+                })?;
+            }
+            FrameKind::Commit => {
+                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] = payload_buf[..COMMIT_PAYLOAD_SIZE]
+                    .try_into()
+                    .unwrap();
+                let commit = CommitPayload::decode(&raw_commit);
+                if commit.lsn != snap.end_lsn {
+                    return Err(Error::corruption(format!(
+                        "snapshot {} commit LSN {} does not match filename {}",
+                        snap.name, commit.lsn, snap.end_lsn
+                    )));
+                }
+                if commit.chunk_count as usize != chunk_crcs.len() {
+                    return Err(Error::corruption(format!(
+                        "snapshot {} chunk count mismatch: commit {}, saw {}",
+                        snap.name,
+                        commit.chunk_count,
+                        chunk_crcs.len()
+                    )));
+                }
+                let mut crc_bytes = Vec::with_capacity(chunk_crcs.len() * 4);
+                for &c in &chunk_crcs {
+                    crc_bytes.extend_from_slice(&c.to_le_bytes());
+                }
+                let expected_chunks_crc = crc32c(&crc_bytes);
+                if commit.chunks_crc != expected_chunks_crc {
+                    return Err(Error::corruption(format!(
+                        "snapshot {} chunks_crc mismatch",
+                        snap.name
+                    )));
+                }
+                saw_commit = true;
+            }
+        }
+    }
+
+    if !saw_commit {
+        return Err(Error::corruption(format!(
+            "snapshot {} missing Commit frame",
+            snap.name
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_wal_file<F>(
+    dir: &Path,
+    wal: &WalFile,
+    cur_lsn: &mut u64,
+    snap_end_lsn: u64,
+    target_lsn: Option<u64>,
+    is_last_file: bool,
+    truncate_tail: bool,
+    verify_all: bool,
+    max_item_bytes: usize,
+    full_fsync: bool,
+    apply: &mut F,
+) -> Result<()>
+where
+    F: FnMut(DecodedRecord<'_>, u64) -> Result<()>,
+{
+    let path = dir.join(&wal.name);
+    let file = if is_last_file && truncate_tail {
+        OpenOptions::new().read(true).write(true).open(&path)?
+    } else {
+        File::open(&path)?
+    };
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+
+    let mut fhdr_raw = [0u8; FILE_HEADER_SIZE];
+    let got = read_exact_or_eof(&mut reader, &mut fhdr_raw)?;
+    if got < FILE_HEADER_SIZE {
+        // A freshly created/rolled last WAL file interrupted mid-header write.
+        if is_last_file
+            && wal.begin_lsn == *cur_lsn
+            && (got == 0 || is_valid_partial_wal_file_header(&fhdr_raw[..got], wal.begin_lsn))
+        {
+            if truncate_tail && got > 0 {
+                let f = reader.into_inner();
+                f.set_len(0)?;
+                sync_file(&f, full_fsync)?;
+            }
+            return Ok(());
+        }
+        return Err(Error::corruption(format!(
+            "truncated WAL file header in {}",
+            wal.name
+        )));
+    }
+    if is_last_file
+        && wal.begin_lsn == *cur_lsn
+        && fhdr_raw.iter().all(|&b| b == 0)
+        && rest_is_zero(&mut reader)?
+    {
+        if truncate_tail {
+            let f = reader.into_inner();
+            f.set_len(0)?;
+            sync_file(&f, full_fsync)?;
+        }
+        return Ok(());
+    }
+    let fhdr = FileHeader::decode(&fhdr_raw)?;
+    if fhdr.kind != FileKind::Wal || fhdr.begin_lsn != wal.begin_lsn {
+        return Err(Error::corruption(format!(
+            "WAL header mismatch in {}: got kind={:?}, begin_lsn={}",
+            wal.name, fhdr.kind, fhdr.begin_lsn
+        )));
+    }
+
+    /// Maximum in-memory payload bytes buffered per uncommitted WAL batch before spilling
+    /// to two-pass offset-based replay on Commit (bounds recovery RAM on huge single epochs).
+    const MAX_BUFFERED_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+    struct PendingChunkMeta {
+        payload_offset: u64,
+        payload_len: usize,
+        payload_crc: u32,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_pending_chunks<F>(
+        reader: &mut BufReader<File>,
+        pending_meta: &[PendingChunkMeta],
+        cached_chunks: &[Vec<u8>],
+        spilled: bool,
+        scratch: &mut Vec<u8>,
+        resume_pos: u64,
+        wal_name: &str,
+        max_item_bytes: usize,
+        mut on_record: F,
+    ) -> Result<()>
+    where
+        F: FnMut(DecodedRecord<'_>) -> Result<()>,
+    {
+        if !spilled {
+            for chunk in cached_chunks {
+                decode_chunk_records(chunk, max_item_bytes, true, &mut on_record)?;
+            }
+            return Ok(());
+        }
+        for meta in pending_meta {
+            reader.seek(SeekFrom::Start(meta.payload_offset))?;
+            scratch.resize(meta.payload_len, 0);
+            reader.read_exact(scratch)?;
+            if crc32c(scratch) != meta.payload_crc {
+                return Err(Error::corruption(format!(
+                    "WAL {wal_name} chunk CRC changed on replay at offset {}",
+                    meta.payload_offset
+                )));
+            }
+            decode_chunk_records(scratch, max_item_bytes, true, &mut on_record)?;
+        }
+        reader.seek(SeekFrom::Start(resume_pos))?;
+        Ok(())
+    }
+
+    let mut pos: u64 = FILE_HEADER_SIZE as u64;
+    let mut last_commit_off: u64 = FILE_HEADER_SIZE as u64;
+    let mut expected_file_lsn: u64 = wal.begin_lsn;
+    let mut applied_commits = false;
+    let mut uncommitted = false;
+    let mut pending_meta: Vec<PendingChunkMeta> = Vec::new();
+    let mut cached_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut spare_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut scratch_buf: Vec<u8> = Vec::new();
+    let mut buffered_bytes: usize = 0;
+    let mut spilled = false;
+
+    while target_lsn.is_none_or(|t| *cur_lsn < t) {
+        let mut raw_hdr = [0u8; FRAME_HEADER_SIZE];
+        let got = read_exact_or_eof(&mut reader, &mut raw_hdr)?;
+        if got == 0 {
+            break;
+        }
+        if got < FRAME_HEADER_SIZE {
+            if is_last_file && is_valid_partial_frame_header(&raw_hdr[..got]) {
+                uncommitted = true;
+                break;
+            }
+            return Err(Error::corruption(format!(
+                "truncated frame header at offset {pos} in {}",
+                wal.name
+            )));
+        }
+
+        // All-zero frame header: torn tail ONLY if last file and rest is all-zero.
+        if raw_hdr.iter().all(|&b| b == 0) {
+            if is_last_file && rest_is_zero(&mut reader)? {
+                uncommitted = true;
+                break;
+            }
+            return Err(Error::corruption(format!(
+                "interior zero bytes at offset {pos} in {}",
+                wal.name
+            )));
+        }
+
+        let frame_hdr = FrameHeader::decode(&raw_hdr)?;
+        let payload_offset = pos + FRAME_HEADER_SIZE as u64;
+        let mut payload = spare_chunks.pop().unwrap_or_default();
+        payload.resize(frame_hdr.payload_len as usize, 0);
+        let pgot = read_exact_or_eof(&mut reader, &mut payload)?;
+        if pgot < payload.len() {
+            if is_last_file {
+                uncommitted = true;
+                break;
+            }
+            return Err(Error::corruption(format!(
+                "truncated frame payload at offset {pos} in {}",
+                wal.name
+            )));
+        }
+
+        let actual_crc = crc32c(&payload);
+        if actual_crc != frame_hdr.payload_crc {
+            return Err(Error::corruption(format!(
+                "payload CRC mismatch at offset {pos} in {}",
+                wal.name
+            )));
+        }
+
+        pos += (FRAME_HEADER_SIZE + payload.len()) as u64;
+        uncommitted = true;
+
+        match frame_hdr.kind {
+            FrameKind::DataChunk => {
+                pending_meta.push(PendingChunkMeta {
+                    payload_offset,
+                    payload_len: payload.len(),
+                    payload_crc: frame_hdr.payload_crc,
+                });
+                if !spilled && buffered_bytes.saturating_add(payload.len()) <= MAX_BUFFERED_BATCH_BYTES
+                {
+                    buffered_bytes += payload.len();
+                    cached_chunks.push(payload);
+                } else {
+                    if !spilled {
+                        spilled = true;
+                        cached_chunks.clear();
+                        buffered_bytes = 0;
+                    }
+                    if spare_chunks.len() < 2 {
+                        spare_chunks.push(payload);
+                    }
+                }
+            }
+            FrameKind::Commit => {
+                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] = payload[..COMMIT_PAYLOAD_SIZE]
+                    .try_into()
+                    .unwrap();
+                let commit = CommitPayload::decode(&raw_commit);
+
+                if commit.chunk_count as usize != pending_meta.len() {
+                    return Err(Error::corruption(format!(
+                        "WAL {} commit LSN {} chunk count mismatch: expected {}, saw {}",
+                        wal.name,
+                        commit.lsn,
+                        commit.chunk_count,
+                        pending_meta.len()
+                    )));
+                }
+                let mut crc_bytes = Vec::with_capacity(pending_meta.len() * 4);
+                for m in &pending_meta {
+                    crc_bytes.extend_from_slice(&m.payload_crc.to_le_bytes());
+                }
+                let expected_chunks_crc = crc32c(&crc_bytes);
+                if commit.chunks_crc != expected_chunks_crc {
+                    return Err(Error::corruption(format!(
+                        "WAL {} commit LSN {} chunks_crc mismatch",
+                        wal.name, commit.lsn
+                    )));
+                }
+
+                // Every commit in a WAL file must strictly advance expected_file_lsn
+                // (catches duplicate, regressing, or skipped commits even below cur_lsn).
+                if commit.lsn != expected_file_lsn {
+                    return Err(Error::corruption(format!(
+                        "WAL {} non-contiguous commit LSN: expected {}, saw {}",
+                        wal.name, expected_file_lsn, commit.lsn
+                    )));
+                }
+                expected_file_lsn = expected_file_lsn
+                    .checked_add(1)
+                    .ok_or_else(|| Error::corruption("LSN overflow"))?;
+
+                if commit.lsn < *cur_lsn {
+                    // Only commits covered by a loaded snapshot may be skipped; an overlapping
+                    // WAL file repeating a commit already applied from an earlier WAL is corrupt.
+                    if commit.lsn >= snap_end_lsn {
+                        return Err(Error::corruption(format!(
+                            "WAL {} overlaps earlier WAL at commit LSN {} (snap_end={snap_end_lsn}, cur_lsn={})",
+                            wal.name, commit.lsn, *cur_lsn
+                        )));
+                    }
+                    if verify_all {
+                        replay_pending_chunks(
+                            &mut reader,
+                            &pending_meta,
+                            &cached_chunks,
+                            spilled,
+                            &mut scratch_buf,
+                            pos,
+                            &wal.name,
+                            max_item_bytes,
+                            |_| Ok(()),
+                        )?;
+                    }
+                    for buf in cached_chunks.drain(..) {
+                        if spare_chunks.len() < 4 {
+                            spare_chunks.push(buf);
+                        }
+                    }
+                    if spare_chunks.len() < 4 {
+                        spare_chunks.push(payload);
+                    }
+                    pending_meta.clear();
+                    buffered_bytes = 0;
+                    spilled = false;
+                    uncommitted = false;
+                    last_commit_off = pos;
+                    continue;
+                }
+
+                if target_lsn.is_some_and(|t| commit.lsn >= t) {
+                    // Reached point-in-time limit; do not apply or truncate here.
+                    cached_chunks.clear();
+                    pending_meta.clear();
+                    uncommitted = false;
+                    break;
+                }
+
+                if commit.lsn != *cur_lsn {
+                    return Err(Error::corruption(format!(
+                        "WAL {} commit LSN {} out of sync with cur_lsn {}",
+                        wal.name, commit.lsn, *cur_lsn
+                    )));
+                }
+
+                replay_pending_chunks(
+                    &mut reader,
+                    &pending_meta,
+                    &cached_chunks,
+                    spilled,
+                    &mut scratch_buf,
+                    pos,
+                    &wal.name,
+                    max_item_bytes,
+                    |rec| apply(rec, commit.lsn),
+                )?;
+
+                for buf in cached_chunks.drain(..) {
+                    if spare_chunks.len() < 4 {
+                        spare_chunks.push(buf);
+                    }
+                }
+                if spare_chunks.len() < 4 {
+                    spare_chunks.push(payload);
+                }
+                pending_meta.clear();
+                buffered_bytes = 0;
+                spilled = false;
+                *cur_lsn = commit.lsn + 1;
+                applied_commits = true;
+                uncommitted = false;
+                last_commit_off = pos;
+            }
+        }
+    }
+
+    if uncommitted {
+        if !is_last_file {
+            return Err(Error::corruption(format!(
+                "uncommitted trailing records in non-last WAL file {}",
+                wal.name
+            )));
+        }
+        if truncate_tail {
+            let f = reader.into_inner();
+            f.set_len(last_commit_off)?;
+            sync_file(&f, full_fsync)?;
+        }
+    } else if is_last_file && truncate_tail && applied_commits {
+        // Ensure any complete commit accepted at clean EOF (e.g., crash after write
+        // before fdatasync) is durable before a new WAL file is started.
+        let f = reader.into_inner();
+        sync_file(&f, full_fsync)?;
+    }
+
+    Ok(())
+}
+
+/// Durably discard every commit at or after `target_lsn` from `dir` (for `open_truncate`).
+///
+/// Validates all truncation offsets on remaining WAL files FIRST before mutating or
+/// deleting any files, then deletes snapshots with `end_lsn > target_lsn` and WAL files
+/// with `begin_lsn >= target_lsn` newest-first (syncing the directory after each unlink),
+/// and truncates remaining WAL files immediately after their last commit `< target_lsn`.
+pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Result<()> {
+    let (snaps, wals) = list_db_files(dir)?;
+
+    // Phase 1 (read-only): compute and validate truncation points before deleting anything.
+    let mut kept_wals: Vec<(std::path::PathBuf, u64, bool)> = Vec::new();
+    for wal in &wals {
+        if wal.begin_lsn >= target_lsn {
+            continue;
+        }
+        let path = dir.join(&wal.name);
+        let keep_bytes = bytes_below_lsn(&path, target_lsn)?;
+        kept_wals.push((path, keep_bytes, keep_bytes < wal.bytes));
+    }
+
+    // Phase 2: delete snapshots ending past target_lsn (newest first).
+    for snap in snaps.iter().rev() {
+        if snap.end_lsn > target_lsn {
+            fs::remove_file(dir.join(&snap.name))?;
+            sync_dir(dir, full_fsync)?;
+        }
+    }
+
+    // Phase 3: delete WAL files starting at or after target_lsn (newest first).
+    for wal in wals.iter().rev() {
+        if wal.begin_lsn >= target_lsn {
+            fs::remove_file(dir.join(&wal.name))?;
+            sync_dir(dir, full_fsync)?;
+        }
+    }
+
+    // Phase 4: truncate (if needed) and sync every kept WAL file so any commit recovered
+    // before an earlier process's fdatasync is durable before new commits are accepted.
+    for (path, keep_bytes, needs_truncate) in kept_wals {
+        let f = OpenOptions::new().read(true).write(true).open(&path)?;
+        if needs_truncate {
+            f.set_len(keep_bytes)?;
+        }
+        sync_file(&f, full_fsync)?;
+    }
+
+    Ok(())
+}
+
+fn bytes_below_lsn(path: &Path, target_lsn: u64) -> Result<u64> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+
+    let mut fhdr_raw = [0u8; FILE_HEADER_SIZE];
+    let got = read_exact_or_eof(&mut reader, &mut fhdr_raw)?;
+    if got < FILE_HEADER_SIZE {
+        return Ok(0);
+    }
+    let _ = FileHeader::decode(&fhdr_raw)?;
+
+    let mut pos: u64 = FILE_HEADER_SIZE as u64;
+    let mut keep_off: u64 = FILE_HEADER_SIZE as u64;
+    let mut payload = Vec::new();
+
+    loop {
+        let mut raw_hdr = [0u8; FRAME_HEADER_SIZE];
+        let got = read_exact_or_eof(&mut reader, &mut raw_hdr)?;
+        if got < FRAME_HEADER_SIZE {
+            return Ok(keep_off);
+        }
+        if raw_hdr.iter().all(|&b| b == 0) {
+            return Ok(keep_off);
+        }
+        let frame_hdr = FrameHeader::decode(&raw_hdr)?;
+        payload.resize(frame_hdr.payload_len as usize, 0);
+        let pgot = read_exact_or_eof(&mut reader, &mut payload)?;
+        if pgot < payload.len() {
+            return Ok(keep_off);
+        }
+        if crc32c(&payload) != frame_hdr.payload_crc {
+            return Err(Error::corruption("CRC mismatch during open_truncate scan"));
+        }
+        pos += (FRAME_HEADER_SIZE + payload.len()) as u64;
+
+        if frame_hdr.kind == FrameKind::Commit {
+            let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] = payload[..COMMIT_PAYLOAD_SIZE]
+                .try_into()
+                .unwrap();
+            let commit = CommitPayload::decode(&raw_commit);
+            if commit.lsn >= target_lsn {
+                return Ok(keep_off);
+            }
+            keep_off = pos;
+        }
+    }
+}
+
+/// Remove obsolete snapshots and WAL files that are no longer needed for recovery,
+/// strictly bounded by `durable_snapshot_end_lsn` (which is only advanced after both
+/// atomic rename and `sync_dir` succeed).
+pub(crate) fn cleanup(dir: &Path, durable_snapshot_end_lsn: u64, full_fsync: bool) -> Result<usize> {
+    let (snaps, wals) = list_db_files(dir)?;
+    let mut removed = 0usize;
+
+    // Only consider snapshots at or below the durably published boundary.
+    let durable_snaps: Vec<&SnapshotFile> = snaps
+        .iter()
+        .filter(|s| s.end_lsn <= durable_snapshot_end_lsn)
+        .collect();
+    let retained_snap_end = durable_snaps.last().map(|s| s.end_lsn).unwrap_or(0);
+
+    // Delete older durable snapshots strictly below retained_snap_end.
+    if durable_snaps.len() > 1 {
+        for snap in &durable_snaps[..durable_snaps.len() - 1] {
+            if fs::remove_file(dir.join(&snap.name)).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+
+    // Delete WAL files completely superseded by a newer WAL file starting at or before retained_snap_end.
+    if wals.len() > 1 {
+        let mut keep_from = 0usize;
+        while keep_from + 1 < wals.len() && wals[keep_from + 1].begin_lsn <= retained_snap_end {
+            keep_from += 1;
+        }
+        for wal in &wals[..keep_from] {
+            if fs::remove_file(dir.join(&wal.name)).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+
+    if removed > 0 {
+        sync_dir(dir, full_fsync)?;
+    }
+    Ok(removed)
+}

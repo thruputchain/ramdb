@@ -1,0 +1,678 @@
+//! Chunked, producer-CRC Write-Ahead Log writer with sharded write heads and
+//! optional write-ahead streaming.
+
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::crc32c::crc32c;
+use crate::error::{Error, Result};
+use crate::format::{
+    CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FileKind,
+    FrameHeader, FrameKind, MAX_CHUNK_BYTES, encode_put, encode_remove,
+};
+use crate::os::{sync_dir, sync_file, write_all_vectored};
+
+const DEFAULT_HEAD_CHUNK_CAP: usize = 256 * 1024;
+const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Timing and byte breakdown of a completed [`crate::Database::sync`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncStats {
+    /// New exclusive committed LSN produced by this sync.
+    pub lsn: u64,
+    /// Number of write heads that contained pending records at `sync()`.
+    pub dirty_heads: usize,
+    /// Payload bytes drained from write heads at `sync()`.
+    pub bytes_drained: usize,
+    /// Payload bytes already streamed to disk before `sync()` via write-ahead.
+    pub bytes_early: usize,
+    /// Payload bytes written during `sync()`.
+    pub bytes_synced: usize,
+    /// Number of data chunks written during `sync()`.
+    pub chunks_synced: usize,
+    /// Time spent draining write heads and computing their CRCs.
+    pub drain: Duration,
+    /// Time waiting for an already in-flight write-ahead write to finish.
+    pub inflight: Duration,
+    /// Time spent computing CRC32C checksums on the sync thread.
+    pub crc: Duration,
+    /// Time spent in vectored `writev` calls during `sync()`.
+    pub write: Duration,
+    /// Time spent in `fdatasync` / `fsync` / `F_FULLFSYNC`.
+    pub fdatasync: Duration,
+    /// End-to-end wall-clock duration of `sync()`.
+    pub total: Duration,
+}
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+struct WriteHead {
+    buf: Vec<u8>,
+}
+
+struct SealedChunk {
+    data: Vec<u8>,
+    payload_crc: u32,
+}
+
+enum WorkItem {
+    Chunk(SealedChunk),
+    Commit { lsn: u64 },
+    Shutdown,
+}
+
+struct QueueState {
+    queue: VecDeque<WorkItem>,
+    queued_bytes: usize,
+    io_error: Option<String>,
+    synced_lsn: u64,
+    writer_stats: SyncStats,
+    last_sync_stats: Option<SyncStats>,
+}
+
+struct Shared {
+    dir: PathBuf,
+    file_size_threshold: u64,
+    full_fsync: bool,
+    collect_sync_stats: bool,
+    chunk_seal_bytes: usize,
+
+    queue_mu: Mutex<QueueState>,
+    worker_cv: Condvar,
+    commit_cv: Condvar,
+    space_cv: Condvar,
+
+    free_bufs: Mutex<Vec<Vec<u8>>>,
+    max_free_bufs: usize,
+
+    bytes_out: AtomicU64,
+    poisoned: AtomicBool,
+    sync_begin_ns: AtomicU64,
+    epoch_origin: Instant,
+
+    wal_grew_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Shared {
+    fn take_buf(&self) -> Vec<u8> {
+        let mut pool = self.free_bufs.lock().unwrap();
+        if let Some(mut v) = pool.pop() {
+            v.clear();
+            v
+        } else {
+            Vec::with_capacity(self.chunk_seal_bytes.max(16 * 1024))
+        }
+    }
+
+    fn return_buf(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > MAX_CHUNK_BYTES {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.free_bufs.lock().unwrap();
+        if pool.len() < self.max_free_bufs {
+            pool.push(buf);
+        }
+    }
+
+    fn enqueue_chunk(&self, chunk: SealedChunk) -> Result<()> {
+        let n = chunk.data.len();
+        let mut st = self.queue_mu.lock().unwrap();
+        while st.queued_bytes >= MAX_QUEUED_BYTES && st.io_error.is_none() {
+            st = self.space_cv.wait(st).unwrap();
+        }
+        if let Some(ref msg) = st.io_error {
+            return Err(Error::Io(std::io::Error::other(msg.clone())));
+        }
+        let was_empty = st.queue.is_empty();
+        st.queued_bytes += n;
+        st.queue.push_back(WorkItem::Chunk(chunk));
+        if was_empty {
+            self.worker_cv.notify_one();
+        }
+        Ok(())
+    }
+
+    fn signal_io_error(&self, err: &std::io::Error) {
+        self.poisoned.store(true, Ordering::Release);
+        let mut st = self.queue_mu.lock().unwrap();
+        if st.io_error.is_none() {
+            st.io_error = Some(err.to_string());
+        }
+        self.commit_cv.notify_all();
+        self.space_cv.notify_all();
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.epoch_origin.elapsed().as_nanos() as u64
+    }
+}
+
+pub struct WalWriter {
+    shared: Arc<Shared>,
+    heads: Vec<CachePadded<Mutex<WriteHead>>>,
+    cur_lsn: AtomicU64,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Guard holding one write head lock while appending a record and handing off
+/// to the map shard lock.
+pub struct WalHeadGuard<'a> {
+    wal: &'a WalWriter,
+    guard: std::sync::MutexGuard<'a, WriteHead>,
+}
+
+impl<'a> WalHeadGuard<'a> {
+    pub fn append_put(&mut self, tag: u8, key: &[u8], val: &[u8]) -> Result<()> {
+        if self.wal.shared.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Io(std::io::Error::other("WAL writer poisoned by earlier I/O error")));
+        }
+        let record_len = crate::format::RECORD_HEADER_SIZE + key.len() + val.len();
+        if !self.guard.buf.is_empty()
+            && self.guard.buf.len() + record_len > MAX_CHUNK_BYTES
+        {
+            self.flush_head()?;
+        }
+        encode_put(&mut self.guard.buf, tag, key, val);
+        if self.guard.buf.len() >= self.wal.shared.chunk_seal_bytes {
+            self.flush_head()?;
+        }
+        Ok(())
+    }
+
+    pub fn append_remove(&mut self, key: &[u8]) -> Result<()> {
+        if self.wal.shared.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Io(std::io::Error::other("WAL writer poisoned by earlier I/O error")));
+        }
+        let record_len = crate::format::RECORD_HEADER_SIZE + key.len();
+        if !self.guard.buf.is_empty()
+            && self.guard.buf.len() + record_len > MAX_CHUNK_BYTES
+        {
+            self.flush_head()?;
+        }
+        encode_remove(&mut self.guard.buf, key);
+        if self.guard.buf.len() >= self.wal.shared.chunk_seal_bytes {
+            self.flush_head()?;
+        }
+        Ok(())
+    }
+
+    fn flush_head(&mut self) -> Result<()> {
+        if self.guard.buf.is_empty() {
+            return Ok(());
+        }
+        let replacement = self.wal.shared.take_buf();
+        let data = std::mem::replace(&mut self.guard.buf, replacement);
+        let payload_crc = crc32c(&data);
+        self.wal.shared.enqueue_chunk(SealedChunk { data, payload_crc })
+    }
+}
+
+impl WalWriter {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        dir: &Path,
+        start_lsn: u64,
+        write_heads: usize,
+        file_size_threshold: u64,
+        write_ahead_bytes: usize,
+        collect_sync_stats: bool,
+        full_fsync: bool,
+        wal_grew_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self> {
+        assert!(write_heads.is_power_of_two() && write_heads > 0);
+        let chunk_seal_bytes = if write_ahead_bytes > 0 {
+            write_ahead_bytes.min(MAX_CHUNK_BYTES)
+        } else {
+            DEFAULT_HEAD_CHUNK_CAP
+        };
+
+        // Synchronously create & sync the initial WAL file so open-time disk errors surface immediately.
+        let initial_file = create_wal_file(dir, start_lsn, full_fsync)?;
+
+        let shared = Arc::new(Shared {
+            dir: dir.to_path_buf(),
+            file_size_threshold,
+            full_fsync,
+            collect_sync_stats,
+            chunk_seal_bytes,
+            queue_mu: Mutex::new(QueueState {
+                queue: VecDeque::with_capacity(write_heads * 2 + 4),
+                queued_bytes: 0,
+                io_error: None,
+                synced_lsn: start_lsn,
+                writer_stats: SyncStats::default(),
+                last_sync_stats: None,
+            }),
+            worker_cv: Condvar::new(),
+            commit_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+            free_bufs: Mutex::new(Vec::with_capacity(write_heads * 2)),
+            max_free_bufs: write_heads * 2 + 16,
+            bytes_out: AtomicU64::new(0),
+            poisoned: AtomicBool::new(false),
+            sync_begin_ns: AtomicU64::new(0),
+            epoch_origin: Instant::now(),
+            wal_grew_cb,
+        });
+
+        let mut heads = Vec::with_capacity(write_heads);
+        for _ in 0..write_heads {
+            heads.push(CachePadded(Mutex::new(WriteHead {
+                buf: Vec::with_capacity(chunk_seal_bytes.min(64 * 1024)),
+            })));
+        }
+
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("ramdb-wal".into())
+            .spawn(move || write_worker(worker_shared, initial_file))
+            .map_err(Error::Io)?;
+
+        Ok(Self {
+            shared,
+            heads,
+            cur_lsn: AtomicU64::new(start_lsn),
+            worker: Mutex::new(Some(worker)),
+        })
+    }
+
+    #[inline]
+    pub fn current_lsn(&self) -> u64 {
+        self.cur_lsn.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn bytes_out(&self) -> u64 {
+        self.shared.bytes_out.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn file_size_threshold(&self) -> u64 {
+        self.shared.file_size_threshold
+    }
+
+    pub fn bytes_queued(&self) -> usize {
+        self.shared.queue_mu.lock().unwrap().queued_bytes
+    }
+
+    pub fn last_sync_stats(&self) -> Option<SyncStats> {
+        self.shared.queue_mu.lock().unwrap().last_sync_stats
+    }
+
+    #[inline]
+    pub fn lock_head(&self, hash: u64) -> WalHeadGuard<'_> {
+        let idx = (hash as usize) & (self.heads.len() - 1);
+        let guard = self.heads[idx].0.lock().unwrap();
+        WalHeadGuard { wal: self, guard }
+    }
+
+    /// Drain all dirty write heads, append a Commit frame for `cur_lsn`, wait until durable,
+    /// and return the new exclusive LSN (`cur_lsn + 1`).
+    ///
+    /// Caller must ensure no concurrent `lock_head` writers are active (enforced by `Epoch`/`&mut Database`).
+    pub fn sync(&self) -> Result<u64> {
+        if self.shared.poisoned.load(Ordering::Acquire) {
+            let st = self.shared.queue_mu.lock().unwrap();
+            let msg = st
+                .io_error
+                .clone()
+                .unwrap_or_else(|| "WAL writer poisoned".into());
+            return Err(Error::Io(std::io::Error::other(msg)));
+        }
+
+        let collect = self.shared.collect_sync_stats;
+        let t_start = if collect { Some(Instant::now()) } else { None };
+        if collect {
+            self.shared
+                .sync_begin_ns
+                .store(self.shared.now_ns(), Ordering::Relaxed);
+        }
+
+        let mut dirty_heads = 0usize;
+        let mut bytes_drained = 0usize;
+        let mut drained_chunks = Vec::with_capacity(self.heads.len());
+        let mut crc_dur = Duration::ZERO;
+
+        for padded in &self.heads {
+            let mut h = padded.0.lock().unwrap();
+            if h.buf.is_empty() {
+                continue;
+            }
+            dirty_heads += 1;
+            bytes_drained += h.buf.len();
+            let replacement = self.shared.take_buf();
+            let data = std::mem::replace(&mut h.buf, replacement);
+            drop(h);
+
+            let c0 = if collect { Some(Instant::now()) } else { None };
+            let payload_crc = crc32c(&data);
+            if let Some(c0) = c0 {
+                crc_dur += c0.elapsed();
+            }
+            drained_chunks.push(SealedChunk { data, payload_crc });
+        }
+
+        let commit_lsn = self.cur_lsn.load(Ordering::Relaxed);
+        let target_lsn = commit_lsn + 1;
+
+        let mut st = self.shared.queue_mu.lock().unwrap();
+        if let Some(ref msg) = st.io_error {
+            self.shared.sync_begin_ns.store(0, Ordering::Relaxed);
+            return Err(Error::Io(std::io::Error::other(msg.clone())));
+        }
+
+        for chunk in drained_chunks {
+            st.queued_bytes += chunk.data.len();
+            st.queue.push_back(WorkItem::Chunk(chunk));
+        }
+        st.queue.push_back(WorkItem::Commit { lsn: commit_lsn });
+        self.shared.worker_cv.notify_one();
+
+        let drain_dur = t_start.map(|t| t.elapsed()).unwrap_or_default();
+
+        while st.synced_lsn < target_lsn && st.io_error.is_none() {
+            st = self.shared.commit_cv.wait(st).unwrap();
+        }
+        self.shared.sync_begin_ns.store(0, Ordering::Relaxed);
+
+        // If this commit already completed durably before a subsequent rollover failed,
+        // still acknowledge this commit (future operations will see the poisoned error).
+        if st.synced_lsn < target_lsn {
+            let msg = st
+                .io_error
+                .clone()
+                .unwrap_or_else(|| "WAL writer stopped before commit".into());
+            return Err(Error::Io(std::io::Error::other(msg)));
+        }
+
+        self.cur_lsn.store(target_lsn, Ordering::Release);
+
+        if collect {
+            let mut stats = st.writer_stats;
+            stats.lsn = target_lsn;
+            stats.dirty_heads = dirty_heads;
+            stats.bytes_drained = bytes_drained;
+            stats.crc += crc_dur;
+            stats.drain = drain_dur;
+            stats.total = t_start.unwrap().elapsed();
+            st.last_sync_stats = Some(stats);
+        }
+
+        Ok(target_lsn)
+    }
+    /// Synchronously stop and join the WAL worker thread. Safe to call multiple times.
+    pub fn shutdown(&self) {
+        let handle = {
+            let mut st = self.shared.queue_mu.lock().unwrap();
+            st.queue.push_back(WorkItem::Shutdown);
+            self.shared.worker_cv.notify_one();
+            self.worker.lock().unwrap().take()
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WalWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File> {
+    let path = dir.join(DbFileName::wal_name(begin_lsn));
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)?;
+    let hdr = FileHeader {
+        kind: FileKind::Wal,
+        begin_lsn,
+    }
+    .encode();
+    write_all_vectored(&file, &[&hdr])?;
+    sync_file(&file, full_fsync)?;
+    sync_dir(dir, full_fsync)?;
+    Ok(file)
+}
+
+fn write_worker(shared: Arc<Shared>, mut file: File) {
+    let mut file_bytes: u64 = FILE_HEADER_SIZE as u64;
+    let mut batch_chunk_crcs: Vec<u32> = Vec::with_capacity(64);
+    let mut local_q: VecDeque<WorkItem> = VecDeque::with_capacity(128);
+    let mut pending_chunks: Vec<SealedChunk> = Vec::with_capacity(64);
+    let mut pending_headers: Vec<[u8; FRAME_HEADER_SIZE]> = Vec::with_capacity(64);
+    let mut st_stats = SyncStats::default();
+
+    loop {
+        {
+            let mut st = shared.queue_mu.lock().unwrap();
+            while st.queue.is_empty() {
+                st = shared.worker_cv.wait(st).unwrap();
+            }
+            std::mem::swap(&mut st.queue, &mut local_q);
+        }
+
+        let mut shutdown = false;
+
+        while let Some(item) = local_q.pop_front() {
+            match item {
+                WorkItem::Chunk(chunk) => {
+                    pending_chunks.push(chunk);
+                    // Flush pending chunks when we hit the end of local_q (so write-ahead writes eagerly)
+                    // or when pending batch gets large.
+                    let should_flush = local_q.is_empty() || pending_chunks.len() >= 31;
+                    if should_flush
+                        && let Err(err) = flush_chunks(
+                            &shared,
+                            &file,
+                            &mut pending_chunks,
+                            &mut pending_headers,
+                            &mut batch_chunk_crcs,
+                            None,
+                            &mut file_bytes,
+                            &mut st_stats,
+                        )
+                    {
+                        shared.signal_io_error(&err);
+                        return;
+                    }
+                }
+                WorkItem::Commit { lsn } => {
+                    // Build commit frame combining all batch chunk CRCs so far (including pending_chunks).
+                    for c in &pending_chunks {
+                        batch_chunk_crcs.push(c.payload_crc);
+                    }
+                    let Ok(chunk_count) = u32::try_from(batch_chunk_crcs.len()) else {
+                        shared.signal_io_error(&std::io::Error::other(
+                            "WAL batch chunk count exceeds u32::MAX",
+                        ));
+                        return;
+                    };
+                    let mut crc_bytes = Vec::with_capacity(batch_chunk_crcs.len() * 4);
+                    for &c in &batch_chunk_crcs {
+                        crc_bytes.extend_from_slice(&c.to_le_bytes());
+                    }
+                    let commit_frame = CommitPayload {
+                        lsn,
+                        chunk_count,
+                        chunks_crc: crc32c(&crc_bytes),
+                    }
+                    .encode_frame();
+
+                    // Already pushed pending_chunks' CRCs above, so pass empty dummy vec for extra CRCs.
+                    let mut dummy_crcs = Vec::new();
+                    if let Err(err) = flush_chunks(
+                        &shared,
+                        &file,
+                        &mut pending_chunks,
+                        &mut pending_headers,
+                        &mut dummy_crcs,
+                        Some(&commit_frame),
+                        &mut file_bytes,
+                        &mut st_stats,
+                    ) {
+                        shared.signal_io_error(&err);
+                        return;
+                    }
+                    batch_chunk_crcs.clear();
+
+                    let s0 = if shared.collect_sync_stats {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    if let Err(err) = sync_file(&file, shared.full_fsync) {
+                        shared.signal_io_error(&err);
+                        return;
+                    }
+                    if let Some(s0) = s0 {
+                        st_stats.fdatasync = s0.elapsed();
+                    }
+
+                    let synced_lsn = lsn + 1;
+                    {
+                        let mut st = shared.queue_mu.lock().unwrap();
+                        st.synced_lsn = synced_lsn;
+                        if shared.collect_sync_stats {
+                            st.writer_stats = st_stats;
+                            st_stats = SyncStats::default();
+                        }
+                        shared.commit_cv.notify_all();
+                    }
+
+                    // Roll over WAL file if threshold exceeded.
+                    if file_bytes >= shared.file_size_threshold {
+                        match create_wal_file(&shared.dir, synced_lsn, shared.full_fsync) {
+                            Ok(next_file) => {
+                                file = next_file;
+                                file_bytes = FILE_HEADER_SIZE as u64;
+                                if let Some(ref cb) = shared.wal_grew_cb {
+                                    cb();
+                                }
+                            }
+                            Err(Error::Io(err)) => {
+                                shared.signal_io_error(&err);
+                                return;
+                            }
+                            Err(other) => {
+                                shared.signal_io_error(&std::io::Error::other(other.to_string()));
+                                return;
+                            }
+                        }
+                    }
+                }
+                WorkItem::Shutdown => {
+                    shutdown = true;
+                    break;
+                }
+            }
+        }
+
+        if shutdown {
+            // Discard any uncommitted trailing chunks cleanly.
+            for c in pending_chunks.drain(..) {
+                shared.return_buf(c.data);
+            }
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_chunks(
+    shared: &Shared,
+    file: &File,
+    pending_chunks: &mut Vec<SealedChunk>,
+    pending_headers: &mut Vec<[u8; FRAME_HEADER_SIZE]>,
+    batch_chunk_crcs: &mut Vec<u32>,
+    commit_frame: Option<&[u8; FRAME_HEADER_SIZE + crate::format::COMMIT_PAYLOAD_SIZE]>,
+    file_bytes: &mut u64,
+    st_stats: &mut SyncStats,
+) -> std::io::Result<()> {
+    if pending_chunks.is_empty() && commit_frame.is_none() {
+        return Ok(());
+    }
+
+    let collect = shared.collect_sync_stats;
+    let t0_ns = if collect { shared.now_ns() } else { 0 };
+    let t0 = if collect { Some(Instant::now()) } else { None };
+
+    pending_headers.clear();
+    let mut payload_bytes = 0usize;
+    let mut total_wire_bytes = 0usize;
+
+    for chunk in pending_chunks.iter() {
+        batch_chunk_crcs.push(chunk.payload_crc);
+        payload_bytes += chunk.data.len();
+        total_wire_bytes += FRAME_HEADER_SIZE + chunk.data.len();
+        pending_headers.push(
+            FrameHeader {
+                kind: FrameKind::DataChunk,
+                payload_len: chunk.data.len() as u32,
+                payload_crc: chunk.payload_crc,
+            }
+            .encode(),
+        );
+    }
+
+    let mut slices: Vec<&[u8]> =
+        Vec::with_capacity(pending_chunks.len() * 2 + usize::from(commit_frame.is_some()));
+    for (hdr, chunk) in pending_headers.iter().zip(pending_chunks.iter()) {
+        slices.push(hdr.as_slice());
+        slices.push(chunk.data.as_slice());
+    }
+    if let Some(cf) = commit_frame {
+        slices.push(cf.as_slice());
+        total_wire_bytes += cf.len();
+    }
+
+    write_all_vectored(file, &slices)?;
+    *file_bytes += total_wire_bytes as u64;
+
+    if collect {
+        let t1_ns = shared.now_ns();
+        let dur = t0.unwrap().elapsed();
+        let begin_ns = shared.sync_begin_ns.load(Ordering::Relaxed);
+        if payload_bytes > 0 {
+            if begin_ns == 0 || t1_ns <= begin_ns {
+                st_stats.bytes_early += payload_bytes;
+            } else if t0_ns < begin_ns {
+                st_stats.bytes_early += payload_bytes;
+                st_stats.inflight += Duration::from_nanos(t1_ns - begin_ns);
+            } else {
+                st_stats.bytes_synced += payload_bytes;
+                st_stats.chunks_synced += pending_chunks.len();
+                st_stats.write += dur;
+            }
+        } else {
+            st_stats.write += dur;
+        }
+    }
+
+    // Release chunk buffers back to pool and unblock any backpressured producers.
+    if payload_bytes > 0 {
+        shared
+            .bytes_out
+            .fetch_add(payload_bytes as u64, Ordering::Release);
+        {
+            let mut st = shared.queue_mu.lock().unwrap();
+            st.queued_bytes = st.queued_bytes.saturating_sub(payload_bytes);
+            shared.space_cv.notify_all();
+        }
+    }
+    for chunk in pending_chunks.drain(..) {
+        shared.return_buf(chunk.data);
+    }
+
+    Ok(())
+}

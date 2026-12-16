@@ -1,0 +1,956 @@
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+
+use ramdb::format::{
+    CommitPayload, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FileKind, FrameHeader,
+    FrameKind,
+};
+use ramdb::{Config, Database, Error};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("ramdb-test-{label}-{pid}-{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn test_cfg() -> Config {
+    Config {
+        initial_buckets: 1024,
+        lock_shards: 64,
+        write_heads: 8,
+        wal_file_threshold: 128 * 1024 * 1024,
+        wal_write_ahead_bytes: 0,
+        collect_sync_stats: true,
+        full_fsync: false,
+        ..Config::default()
+    }
+}
+
+fn key_bytes(k: u64) -> [u8; 8] {
+    k.to_le_bytes()
+}
+
+fn val_bytes(seed: u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((seed.wrapping_mul(31).wrapping_add(i as u64)) & 0xFF) as u8)
+        .collect()
+}
+
+#[test]
+fn simple_insertions_and_read_apis() {
+    let dir = TempDir::new("simple");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+
+    for i in 0..500u64 {
+        db.put(&key_bytes(i), &val_bytes(i, 64)).unwrap();
+    }
+    let lsn = db.sync().unwrap();
+    assert_eq!(lsn, 1);
+
+    let mut scratch = Vec::new();
+    for i in 0..500u64 {
+        let want = val_bytes(i, 64);
+        assert_eq!(db.get(&key_bytes(i)).as_deref(), Some(want.as_slice()));
+        assert!(db.get_into(&key_bytes(i), &mut scratch));
+        assert_eq!(scratch, want);
+        assert_eq!(db.get_size(&key_bytes(i)), Some(64));
+        let sum = db
+            .get_with(&key_bytes(i), |v| v.iter().map(|&b| b as u64).sum::<u64>())
+            .unwrap();
+        assert_eq!(sum, want.iter().map(|&b| b as u64).sum::<u64>());
+    }
+    assert_eq!(db.get(b"missing"), None);
+    assert!(!db.get_into(b"missing", &mut scratch));
+
+    let mut count = 0usize;
+    db.for_each(|_, _| count += 1);
+    assert_eq!(count, 500);
+
+    // Reopen and verify persistence.
+    drop(db);
+    let db = Database::open(dir.path(), test_cfg()).unwrap();
+    for i in 0..500u64 {
+        assert_eq!(db.get(&key_bytes(i)).unwrap(), val_bytes(i, 64));
+    }
+    assert_eq!(db.stats().current_lsn, 1);
+}
+
+#[test]
+fn empty_key_and_oversized_item_rejected() {
+    let dir = TempDir::new("validation");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+
+    assert!(matches!(
+        db.put(b"", b"val"),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(db.remove(b""), Err(Error::InvalidArgument(_))));
+
+    let big = vec![0xAB; 64 * 1024];
+    assert!(matches!(db.put(b"k", &big), Err(Error::TooBig { .. })));
+
+    db.put(b"good", b"ok").unwrap();
+    db.sync().unwrap();
+    drop(db);
+
+    // Database reopens cleanly (hogd#5140 regression check).
+    let db = Database::open(dir.path(), test_cfg()).unwrap();
+    assert_eq!(db.get(b"good").as_deref(), Some(b"ok".as_slice()));
+}
+
+#[test]
+fn exclusive_dir_lock() {
+    let dir = TempDir::new("lock");
+    let db1 = Database::open(dir.path(), test_cfg()).unwrap();
+    assert!(matches!(
+        Database::open(dir.path(), test_cfg()),
+        Err(Error::Locked)
+    ));
+    drop(db1);
+    assert!(Database::open(dir.path(), test_cfg()).is_ok());
+}
+
+#[test]
+fn concurrent_epoch_writers_and_readers_during_sync() {
+    let dir = TempDir::new("concurrent");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+    let reader = db.reader();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
+    let reader_thread = thread::spawn(move || {
+        let mut reads = 0u64;
+        while !reader_stop.load(Ordering::Relaxed) {
+            let k = reads % 4096;
+            if let Some(v) = reader.get(&key_bytes(k)) {
+                assert_eq!(v.len(), 32);
+            }
+            reads += 1;
+        }
+        reads
+    });
+
+    for pass in 0..4u64 {
+        let epoch = db.begin_epoch();
+        thread::scope(|s| {
+            for w in 0..8u64 {
+                let mut writer = epoch.writer();
+                s.spawn(move || {
+                    for i in 0..512u64 {
+                        let k = w * 512 + i;
+                        writer.put(&key_bytes(k), &val_bytes(k + pass, 32)).unwrap();
+                    }
+                });
+            }
+        });
+        let lsn = epoch.sync().unwrap();
+        assert_eq!(lsn, pass + 1);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    assert!(reader_thread.join().unwrap() > 0);
+    drop(db);
+
+    let db = Database::open(dir.path(), test_cfg()).unwrap();
+    for k in 0..4096u64 {
+        assert_eq!(db.get(&key_bytes(k)).unwrap(), val_bytes(k + 3, 32));
+    }
+}
+
+#[test]
+fn write_ahead_stats_rollover_and_uncommitted_tail() {
+    let dir = TempDir::new("write_ahead");
+    let mut cfg = test_cfg();
+    cfg.wal_file_threshold = 32 * 1024;
+    cfg.wal_write_ahead_bytes = 2048;
+
+    let mut oracle = HashMap::new();
+    {
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        for batch in 0..3u64 {
+            for i in 0..300u64 {
+                let k = batch * 100 + i;
+                let v = val_bytes(k + batch, 200);
+                db.put(&key_bytes(k), &v).unwrap();
+                oracle.insert(k, v);
+            }
+            for i in (0..300u64).step_by(5) {
+                db.remove(&key_bytes(i)).unwrap();
+                oracle.remove(&i);
+            }
+            db.sync().unwrap();
+            let st = db.last_sync_stats().unwrap();
+            assert_eq!(st.lsn, batch + 1);
+            assert!(st.bytes_early + st.bytes_synced > 0);
+        }
+
+        // Write uncommitted records that flush via write-ahead, then close without sync().
+        for i in 0..200u64 {
+            db.put(&key_bytes(90_000 + i), &val_bytes(i, 200)).unwrap();
+        }
+    }
+
+    // Verify leaves uncommitted tail in place; open truncates it cleanly.
+    assert_eq!(Database::verify(dir.path()).unwrap(), 3);
+    let db = Database::open(dir.path(), test_cfg()).unwrap();
+    assert_eq!(db.stats().current_lsn, 3);
+    assert_eq!(db.stats().items, oracle.len());
+    for (k, v) in &oracle {
+        assert_eq!(db.get(&key_bytes(*k)).as_ref(), Some(v));
+    }
+    assert_eq!(db.get(&key_bytes(90_000)), None);
+}
+
+#[test]
+fn recovery_zero_tail_vs_interior_zeros_vs_garbage_vs_length_bitflip() {
+    // Helper: create a DB with 2 commits.
+    let make_db = |label: &str| {
+        let dir = TempDir::new(label);
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        db.put(b"k1", &val_bytes(1, 128)).unwrap();
+        db.sync().unwrap();
+        db.put(b"k2", &val_bytes(2, 128)).unwrap();
+        db.sync().unwrap();
+        drop(db);
+        dir
+    };
+
+    // 1. Zero-filled tail in last file -> truncated cleanly.
+    {
+        let dir = make_db("zero_tail");
+        let log = dir.path().join("0.log");
+        let orig_len = fs::metadata(&log).unwrap().len();
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&[0u8; 64]).unwrap();
+        drop(f);
+
+        // verify() must NOT truncate.
+        assert_eq!(Database::verify(dir.path()).unwrap(), 2);
+        assert_eq!(fs::metadata(&log).unwrap().len(), orig_len + 64);
+
+        // open() truncates cleanly.
+        let db = Database::open(dir.path(), test_cfg()).unwrap();
+        assert_eq!(db.stats().current_lsn, 2);
+        assert_eq!(fs::metadata(&log).unwrap().len(), orig_len);
+        assert_eq!(db.get(b"k2").unwrap(), val_bytes(2, 128));
+    }
+
+    // 2. Interior zeros (zeros followed by non-zero) -> Corruption.
+    {
+        let dir = make_db("interior_zero");
+        let log = dir.path().join("0.log");
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&[0u8; 32]).unwrap();
+        f.write_all(&[0x42u8; 16]).unwrap();
+        drop(f);
+        assert!(matches!(
+            Database::open(dir.path(), test_cfg()),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 3. Garbage tail -> Corruption.
+    {
+        let dir = make_db("garbage_tail");
+        let log = dir.path().join("0.log");
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&[0x5Au8; 64]).unwrap();
+        drop(f);
+        assert!(matches!(
+            Database::open(dir.path(), test_cfg()),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 4. Single bit flip in committed frame's payload_len -> Corruption (NOT silent EOF truncation!).
+    {
+        let dir = make_db("len_bitflip");
+        let log = dir.path().join("0.log");
+        let mut bytes = fs::read(&log).unwrap();
+        // First DataChunk frame header starts at offset FILE_HEADER_SIZE (24).
+        // payload_len is bytes [4..8] of the frame header -> offset 28..32.
+        bytes[FILE_HEADER_SIZE + 5] ^= 0x01;
+        fs::write(&log, &bytes).unwrap();
+        assert!(matches!(
+            Database::open(dir.path(), test_cfg()),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 5. Partial valid DataChunk tail in last file -> truncated cleanly.
+    {
+        let dir = make_db("partial_chunk");
+        let log = dir.path().join("0.log");
+        let orig_len = fs::metadata(&log).unwrap().len();
+        let hdr = FrameHeader {
+            kind: FrameKind::DataChunk,
+            payload_len: 100,
+            payload_crc: 0x1234_5678,
+        }
+        .encode();
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&hdr).unwrap();
+        f.write_all(&[0x11u8; 40]).unwrap(); // cut off mid-payload
+        drop(f);
+
+        let db = Database::open(dir.path(), test_cfg()).unwrap();
+        assert_eq!(db.stats().current_lsn, 2);
+        assert_eq!(fs::metadata(&log).unwrap().len(), orig_len);
+    }
+}
+
+#[test]
+fn recovery_rejects_bad_snapshot_commit_and_non_canonical_aliases() {
+    let dir = TempDir::new("snap_bad");
+    {
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        let (lsn, h) = db.sync_and_snapshot().unwrap();
+        assert_eq!(lsn, 1);
+        h.wait().unwrap();
+    }
+
+    // Add a non-canonical alias "01.snap" with garbage bytes -> must be ignored!
+    fs::write(dir.path().join("01.snap"), b"garbage").unwrap();
+    assert_eq!(Database::verify(dir.path()).unwrap(), 1);
+
+    // Zero-ended snapshot "0.snap" -> Corruption!
+    let zero_snap = dir.path().join("0.snap");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&zero_snap)
+        .unwrap();
+    f.write_all(
+        &FileHeader {
+            kind: FileKind::Snapshot,
+            begin_lsn: 0,
+        }
+        .encode(),
+    )
+    .unwrap();
+    f.write_all(
+        &CommitPayload {
+            lsn: 0,
+            chunk_count: 0,
+            chunks_crc: 0,
+        }
+        .encode_frame(),
+    )
+    .unwrap();
+    drop(f);
+    // Open at LSN 0 selects 0.snap and must reject it.
+    assert!(matches!(
+        Database::open_at_lsn(dir.path(), 0, test_cfg()),
+        Err(Error::Corruption(_))
+    ));
+    fs::remove_file(&zero_snap).unwrap();
+
+    // Corrupt commit LSN inside 1.snap (rewrite commit frame with lsn=99, valid CRCs).
+    let snap_path = dir.path().join("1.snap");
+    let mut data = fs::read(&snap_path).unwrap();
+    let commit_off = data.len() - (FRAME_HEADER_SIZE + 16);
+    let orig_commit = CommitPayload::decode(
+        data[commit_off + FRAME_HEADER_SIZE..]
+            .try_into()
+            .unwrap(),
+    );
+    let bad_commit = CommitPayload {
+        lsn: 99,
+        chunk_count: orig_commit.chunk_count,
+        chunks_crc: orig_commit.chunks_crc,
+    }
+    .encode_frame();
+    data[commit_off..].copy_from_slice(&bad_commit);
+    fs::write(&snap_path, &data).unwrap();
+
+    assert!(matches!(
+        Database::verify(dir.path()),
+        Err(Error::Corruption(_))
+    ));
+}
+
+#[test]
+fn open_at_lsn_and_open_truncate() {
+    let dir = TempDir::new("truncate");
+    let mut cfg = test_cfg();
+    cfg.wal_file_threshold = 4096; // force multiple WAL files
+
+    {
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        for lsn in 1..=6u64 {
+            for i in 0..40u64 {
+                db.put(&key_bytes(i), &val_bytes(i + lsn * 100, 64)).unwrap();
+            }
+            assert_eq!(db.sync().unwrap(), lsn);
+            if lsn == 4 {
+                let (slsn, h) = db.sync_and_snapshot().unwrap();
+                assert_eq!(slsn, 5);
+                h.wait().unwrap();
+                break;
+            }
+        }
+        // Add commits 6 and 7 after snapshot at 5.
+        db.put(&key_bytes(999), b"after_snap_6").unwrap();
+        assert_eq!(db.sync().unwrap(), 6);
+        db.put(&key_bytes(1000), b"after_snap_7").unwrap();
+        assert_eq!(db.sync().unwrap(), 7);
+    }
+
+    // Read-only open_at_lsn(6) sees commit 6, not 7, and leaves commit 7 intact on disk.
+    let ro = Database::open_at_lsn(dir.path(), 6, cfg.clone()).unwrap();
+    assert_eq!(ro.loaded_lsn(), 6);
+    assert_eq!(ro.get(&key_bytes(999)).as_deref(), Some(b"after_snap_6".as_slice()));
+    assert_eq!(ro.get(&key_bytes(1000)), None);
+    drop(ro);
+    assert_eq!(Database::verify(dir.path()).unwrap(), 7);
+
+    // Truncate back to LSN 6, write a new commit 7 with different data, reopen and verify.
+    {
+        let mut db = Database::open_truncate(dir.path(), 6, cfg.clone()).unwrap();
+        assert_eq!(db.stats().current_lsn, 6);
+        assert_eq!(db.get(&key_bytes(1000)), None);
+        db.put(&key_bytes(1000), b"new_branch_7").unwrap();
+        assert_eq!(db.sync().unwrap(), 7);
+    }
+    let db = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert_eq!(db.stats().current_lsn, 7);
+    assert_eq!(
+        db.get(&key_bytes(1000)).as_deref(),
+        Some(b"new_branch_7".as_slice())
+    );
+    drop(db);
+
+    // Truncate to missing future LSN fails without mutating disk.
+    assert!(matches!(
+        Database::open_truncate(dir.path(), 99, cfg),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(Database::verify(dir.path()).unwrap(), 7);
+}
+
+#[test]
+fn snapshot_ongoing_puts_removes_repeatable_and_drop_awaits() {
+    let dir = TempDir::new("snap_live");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+
+    // Seed 2000 keys at LSN 0 -> sync to LSN 1.
+    for k in 0..2000u64 {
+        db.put(&key_bytes(k), &val_bytes(k, 128)).unwrap();
+    }
+    db.sync().unwrap();
+
+    // Remove even keys in [0..500) -> sync to LSN 2.
+    for k in (0..500u64).step_by(2) {
+        db.remove(&key_bytes(k)).unwrap();
+    }
+    let (snap_lsn, handle) = db.sync_and_snapshot().unwrap();
+    assert_eq!(snap_lsn, 2);
+
+    // Overlapping snapshot rejected immediately with Busy (without advancing LSN!).
+    assert!(matches!(db.sync_and_snapshot(), Err(Error::Busy)));
+
+    // Mutate & remove keys WHILE the snapshot is in flight (hits pre-mutation hook).
+    for k in 0..2000u64 {
+        if k % 3 == 0 {
+            db.remove(&key_bytes(k)).unwrap();
+        } else {
+            db.put(&key_bytes(k), &val_bytes(k + 9999, 256)).unwrap();
+        }
+    }
+    let post_lsn = db.sync().unwrap();
+    assert_eq!(post_lsn, 3);
+
+    let stats = handle.wait().unwrap();
+    assert_eq!(stats.end_lsn, 2);
+    assert_eq!(stats.items, 1750); // 2000 - 250 removed before snap_lsn!
+
+    // Check read-only open_at_lsn(2) recovers exact snapshot state (before post_lsn mutations).
+    let ro = Database::open_at_lsn(dir.path(), 2, test_cfg()).unwrap();
+    assert_eq!(ro.len(), 1750);
+    for k in 0..2000u64 {
+        if k < 500 && k % 2 == 0 {
+            assert_eq!(ro.get(&key_bytes(k)), None, "removed key {k} resurrected!");
+        } else {
+            assert_eq!(ro.get(&key_bytes(k)).unwrap(), val_bytes(k, 128));
+        }
+    }
+    drop(ro);
+
+    // Second snapshot dropped without explicit wait -> Database::drop must await it cleanly.
+    let (snap2_lsn, _dropped_handle) = db.sync_and_snapshot().unwrap();
+    assert_eq!(snap2_lsn, 4);
+    drop(db);
+
+    // Full reopen recovers latest state (LSN 4) from snapshot 4.snap!
+    assert!(dir.path().join("4.snap").exists());
+    let db = Database::open(dir.path(), test_cfg()).unwrap();
+    assert_eq!(db.stats().current_lsn, 4);
+    for k in 0..2000u64 {
+        if k % 3 == 0 {
+            assert_eq!(db.get(&key_bytes(k)), None);
+        } else {
+            assert_eq!(db.get(&key_bytes(k)).unwrap(), val_bytes(k + 9999, 256));
+        }
+    }
+}
+
+#[test]
+fn snapshot_recommended_and_wal_cleanup() {
+    let dir = TempDir::new("cleanup");
+    let mut cfg = test_cfg();
+    cfg.wal_file_threshold = 4096; // 4x threshold = 16 KiB
+
+    let mut db = Database::open(dir.path(), cfg).unwrap();
+    assert!(!db.snapshot_recommended());
+
+    for round in 0..10u64 {
+        for i in 0..50u64 {
+            db.put(&key_bytes(i), &val_bytes(i + round, 128)).unwrap();
+        }
+        db.sync().unwrap();
+    }
+    assert!(db.snapshot_recommended());
+
+    let (_, h) = db.sync_and_snapshot().unwrap();
+    h.wait().unwrap();
+    assert!(!db.snapshot_recommended());
+
+    // Obsolete WAL files before the snapshot should have been cleaned up.
+    let (snaps, wals) = ramdb::recovery::list_db_files(dir.path()).unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert!(wals.len() <= 2, "expected old WALs cleaned, got {wals:?}");
+
+    // Ensure non-empty file integrity via read check.
+    let mut f = OpenOptions::new()
+        .read(true)
+        .open(dir.path().join(&snaps[0].name))
+        .unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).unwrap();
+    assert_eq!(magic, ramdb::format::FILE_MAGIC);
+}
+
+#[test]
+fn surviving_reader_allows_clean_reopen_without_racing_wal() {
+    let dir = TempDir::new("reader_survives");
+    let reader = {
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+        db.sync().unwrap();
+        db.reader()
+    };
+
+    // Original Database dropped (WAL stopped & LOCK released), Reader still works on old map.
+    assert_eq!(reader.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+
+    // New Database opens cleanly on the same directory and writes new commits.
+    let mut db2 = Database::open(dir.path(), test_cfg()).unwrap();
+    assert_eq!(db2.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+    db2.put(b"k2", b"v2").unwrap();
+    assert_eq!(db2.sync().unwrap(), 2);
+    drop(db2);
+    drop(reader);
+
+    let db3 = Database::open(dir.path(), test_cfg()).unwrap();
+    assert_eq!(db3.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(db3.get(b"k2").as_deref(), Some(b"v2".as_slice()));
+}
+
+#[test]
+fn recovery_rejects_missing_middle_wal_and_duplicate_commit() {
+    // 1. Missing middle WAL: 0.log (LSNs 0..2), 2.log (LSNs 2..4), 4.log (header only).
+    //    Deleting 2.log must fail both verify() and open() with Corruption.
+    {
+        let dir = TempDir::new("missing_middle");
+        let mut cfg = test_cfg();
+        cfg.wal_file_threshold = 256; // force rollover every commit
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        for i in 0..4u64 {
+            db.put(&key_bytes(i), &val_bytes(i, 300)).unwrap();
+            db.sync().unwrap();
+        }
+        drop(db);
+
+        let (_, wals) = ramdb::recovery::list_db_files(dir.path()).unwrap();
+        assert!(wals.len() >= 3, "expected >=3 WAL files, got {wals:?}");
+        // Remove the second WAL file (middle of chain).
+        fs::remove_file(dir.path().join(&wals[1].name)).unwrap();
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::open(dir.path(), cfg),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 2. Duplicate commit LSN in a WAL file must be rejected.
+    {
+        let dir = TempDir::new("dup_commit");
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        db.sync().unwrap();
+        drop(db);
+
+        // Append a second Commit frame with lsn = 0 (duplicate!).
+        let log = dir.path().join("0.log");
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(
+            &CommitPayload {
+                lsn: 0,
+                chunk_count: 0,
+                chunks_crc: 0,
+            }
+            .encode_frame(),
+        )
+        .unwrap();
+        drop(f);
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::open(dir.path(), test_cfg()),
+            Err(Error::Corruption(_))
+        ));
+    }
+}
+
+#[test]
+fn config_rejects_max_item_bytes_above_chunk_limit_and_dropped_epoch_commits_next_sync() {
+    let dir = TempDir::new("cfg_and_epoch");
+    let mut bad_cfg = test_cfg();
+    bad_cfg.max_item_bytes = ramdb::format::MAX_CHUNK_BYTES + 1;
+    assert!(matches!(
+        Database::open(dir.path(), bad_cfg),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Dropped unsynced epoch stays buffered and is committed by the next sync().
+    {
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        {
+            let epoch = db.begin_epoch();
+            epoch.put(b"dropped_epoch_key", b"persisted_later").unwrap();
+            // intentionally drop `epoch` without syncing
+        }
+        assert_eq!(
+            db.get(b"dropped_epoch_key").as_deref(),
+            Some(b"persisted_later".as_slice())
+        );
+        assert_eq!(db.sync().unwrap(), 1);
+    }
+
+    let db = Database::open(dir.path(), test_cfg()).unwrap();
+    assert_eq!(
+        db.get(b"dropped_epoch_key").as_deref(),
+        Some(b"persisted_later".as_slice())
+    );
+}
+
+#[test]
+fn reader_hides_uncommitted_writes_until_sync() {
+    let dir = TempDir::new("mvcc_uncommitted");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+    let reader = db.reader();
+
+    // Seed k1 at LSN 0 -> committed at LSN 1.
+    db.put(b"k1", b"v1").unwrap();
+    // Uncommitted: visible to Database::get, invisible to Reader and ReadView!
+    assert_eq!(db.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(reader.get(b"k1"), None);
+    let v0 = reader.snapshot();
+    assert_eq!(v0.lsn(), 0);
+    assert_eq!(v0.get(b"k1"), None);
+
+    assert_eq!(db.sync().unwrap(), 1);
+    assert_eq!(reader.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(v0.get(b"k1"), None); // pinned view stays at LSN 0
+
+    // Uncommitted overwrite + remove + new key in epoch 1 (including dropped epoch).
+    {
+        let ep = db.begin_epoch();
+        ep.put(b"k1", b"v2_bigger").unwrap();
+        ep.put(b"k2", b"new_uncommitted").unwrap();
+        // drop epoch without sync
+    }
+    assert_eq!(db.get(b"k1").as_deref(), Some(b"v2_bigger".as_slice()));
+    assert_eq!(db.get(b"k2").as_deref(), Some(b"new_uncommitted".as_slice()));
+    // Committed reader still sees exact LSN 1 state!
+    assert_eq!(reader.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(reader.get(b"k2"), None);
+
+    // Same-epoch put + remove of brand-new k3 erases cleanly.
+    db.put(b"k3", b"ephemeral").unwrap();
+    db.remove(b"k3").unwrap();
+    assert_eq!(db.get(b"k3"), None);
+    assert_eq!(reader.get(b"k3"), None);
+
+    // Uncommitted remove of committed k1 is hidden from reader until sync.
+    db.remove(b"k1").unwrap();
+    assert_eq!(db.get(b"k1"), None);
+    assert_eq!(reader.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+
+    // Commit epoch 1 -> reader atomically sees k1 removed and k2 present.
+    assert_eq!(db.sync().unwrap(), 2);
+    assert_eq!(reader.get(b"k1"), None);
+    assert_eq!(reader.get(b"k2").as_deref(), Some(b"new_uncommitted".as_slice()));
+    assert_eq!(v0.get(b"k1"), None);
+    assert_eq!(v0.get(b"k2"), None);
+    drop(v0);
+}
+
+#[test]
+fn read_view_multi_epoch_isolation_and_non_oldest_pin_gc() {
+    let dir = TempDir::new("mvcc_views_gc");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+    let reader = db.reader();
+
+    // Epoch 0: insert a, b
+    db.put(b"a", b"a0").unwrap();
+    db.put(b"b", b"b0").unwrap();
+    assert_eq!(db.sync().unwrap(), 1);
+    let v1 = reader.snapshot();
+    assert_eq!(v1.lsn(), 1);
+
+    // Epoch 1: update a (same size), remove b, insert c
+    db.put(b"a", b"a1").unwrap();
+    db.remove(b"b").unwrap();
+    db.put(b"c", b"c1").unwrap();
+    assert_eq!(db.sync().unwrap(), 2);
+    let v2 = reader.snapshot();
+    let v2_clone = v2.clone();
+    assert_eq!(v2.lsn(), 2);
+
+    // Epoch 2: resize a, re-insert b, update c
+    db.put(b"a", b"a2_resized").unwrap();
+    db.put(b"b", b"b2_reborn").unwrap();
+    db.put(b"c", b"c2").unwrap();
+    assert_eq!(db.sync().unwrap(), 3);
+    let v3 = reader.snapshot();
+    assert_eq!(v3.lsn(), 3);
+
+    // Epoch 3: remove a and c
+    db.remove(b"a").unwrap();
+    db.remove(b"c").unwrap();
+    assert_eq!(db.sync().unwrap(), 4);
+
+    // Verify all 4 snapshots simultaneously!
+    assert_eq!(v1.get(b"a").as_deref(), Some(b"a0".as_slice()));
+    assert_eq!(v1.get(b"b").as_deref(), Some(b"b0".as_slice()));
+    assert_eq!(v1.get(b"c"), None);
+
+    assert_eq!(v2.get(b"a").as_deref(), Some(b"a1".as_slice()));
+    assert_eq!(v2.get(b"b"), None);
+    assert_eq!(v2.get(b"c").as_deref(), Some(b"c1".as_slice()));
+
+    assert_eq!(v3.get(b"a").as_deref(), Some(b"a2_resized".as_slice()));
+    assert_eq!(v3.get(b"b").as_deref(), Some(b"b2_reborn".as_slice()));
+    assert_eq!(v3.get(b"c").as_deref(), Some(b"c2".as_slice()));
+
+    assert_eq!(reader.get(b"a"), None);
+    assert_eq!(reader.get(b"b").as_deref(), Some(b"b2_reborn".as_slice()));
+    assert_eq!(reader.get(b"c"), None);
+
+    assert_eq!(db.stats().active_read_views, 4); // v1, v2, v2_clone, v3
+    assert_eq!(db.stats().oldest_active_view_lsn, Some(1));
+    db.collect_garbage();
+    assert_eq!(db.stats().retained_old_versions, 9);
+
+    // Also cover direct committed Reader variants (`get_into`, `get_with`, `get_size`, `for_each`).
+    let mut scratch = Vec::new();
+    assert!(reader.get_into(b"b", &mut scratch));
+    assert_eq!(scratch, b"b2_reborn");
+    assert_eq!(reader.get_size(b"b"), Some(b"b2_reborn".len()));
+    assert_eq!(reader.get_with(b"b", |v| v.len()), Some(b"b2_reborn".len()));
+    let mut committed_keys = Vec::new();
+    reader.for_each(|k, _| committed_keys.push(k.to_vec()));
+    assert_eq!(committed_keys, vec![b"b".to_vec()]);
+
+    // Drop non-oldest pin v2 + v2_clone -> intermediate versions for LSN 2 become reclaimable!
+    drop(v2);
+    drop(v2_clone);
+    db.collect_garbage();
+    assert_eq!(db.stats().retained_old_versions, 6);
+
+    // v1 and v3 must remain 100% intact!
+    assert_eq!(v1.get(b"a").as_deref(), Some(b"a0".as_slice()));
+    assert_eq!(v1.get(b"b").as_deref(), Some(b"b0".as_slice()));
+    assert_eq!(v3.get(b"a").as_deref(), Some(b"a2_resized".as_slice()));
+    assert_eq!(v3.get(b"c").as_deref(), Some(b"c2".as_slice()));
+
+    // Drop remaining views -> GC reclaims everything down to 0 retained versions!
+    drop(v1);
+    drop(v3);
+    db.collect_garbage();
+    let st = db.stats();
+    assert_eq!(st.active_read_views, 0);
+    assert_eq!(st.oldest_active_view_lsn, None);
+    assert_eq!(st.retained_old_versions, 0);
+    assert_eq!(st.items, 1); // only `b` remains live
+}
+
+#[test]
+fn surviving_read_view_after_database_drop_and_reopen() {
+    let dir = TempDir::new("mvcc_surviving_view");
+    let view = {
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        db.put(b"k", b"committed_v1").unwrap();
+        db.sync().unwrap();
+        let v = db.snapshot();
+        db.put(b"k", b"uncommitted_v2").unwrap();
+        v
+    };
+
+    // Original DB dropped; surviving ReadView still reads exact v1 and does not hold LOCK.
+    assert_eq!(view.get(b"k").as_deref(), Some(b"committed_v1".as_slice()));
+    let mut db2 = Database::open(dir.path(), test_cfg()).unwrap();
+    assert_eq!(db2.get(b"k").as_deref(), Some(b"committed_v1".as_slice()));
+    db2.put(b"k", b"new_v2").unwrap();
+    db2.sync().unwrap();
+    assert_eq!(view.get(b"k").as_deref(), Some(b"committed_v1".as_slice()));
+}
+
+#[test]
+fn concurrent_ledger_transfers_never_observe_torn_epoch() {
+    let dir = TempDir::new("mvcc_ledger_invariant");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+
+    const ACCOUNTS: usize = 512;
+    const INITIAL_BAL: i64 = 1_000;
+    const TOTAL_SUM: i64 = (ACCOUNTS as i64) * INITIAL_BAL;
+
+    // Seed all accounts.
+    let mut balances = vec![INITIAL_BAL; ACCOUNTS];
+    for (id, &bal) in balances.iter().enumerate() {
+        db.put(&key_bytes(id as u64), &bal.to_le_bytes()).unwrap();
+    }
+    db.sync().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let views_checked = Arc::new(AtomicU64::new(0));
+    let mut readers = Vec::new();
+    for tid in 0..4usize {
+        let reader = db.reader();
+        let stop = Arc::clone(&stop);
+        let views_checked = Arc::clone(&views_checked);
+        readers.push(thread::spawn(move || {
+            let mut buf = Vec::with_capacity(8);
+            while !stop.load(Ordering::Relaxed) {
+                let view = reader.snapshot();
+                let mut sum = 0i64;
+                let mut count = 0usize;
+                if tid % 2 == 0 {
+                    view.for_each(|_, v| {
+                        sum += i64::from_le_bytes(v.try_into().unwrap());
+                        count += 1;
+                    });
+                } else {
+                    for id in 0..ACCOUNTS as u64 {
+                        assert!(view.get_into(&key_bytes(id), &mut buf));
+                        sum += i64::from_le_bytes(buf.as_slice().try_into().unwrap());
+                        count += 1;
+                    }
+                }
+                assert_eq!(count, ACCOUNTS, "missing account in view at lsn {}", view.lsn());
+                assert_eq!(
+                    sum, TOTAL_SUM,
+                    "TORN READ detected at lsn {}: sum={sum}, expected={TOTAL_SUM}",
+                    view.lsn()
+                );
+                views_checked.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    // Run 40 epochs of multi-key transfers with periodic background disk snapshots.
+    let mut snap = None;
+    for round in 0..40u64 {
+        // Partition pairs disjointly across 8 workers so each worker mutates its own accounts.
+        let mut delta = vec![0i64; ACCOUNTS];
+        for i in (0..ACCOUNTS).step_by(2) {
+            let amt = ((round as i64 + i as i64) % 17) + 1;
+            delta[i] -= amt;
+            delta[i + 1] += amt;
+        }
+        for i in 0..ACCOUNTS {
+            balances[i] += delta[i];
+        }
+
+        let epoch = db.begin_epoch();
+        thread::scope(|s| {
+            for w in 0..8usize {
+                let mut writer = epoch.writer();
+                let bals = &balances;
+                s.spawn(move || {
+                    for id in (w..ACCOUNTS).step_by(8) {
+                        writer
+                            .put(&key_bytes(id as u64), &bals[id].to_le_bytes())
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        if round > 0 && round % 10 == 0 {
+            if let Some(prev) = snap.take() {
+                let h: ramdb::SnapshotHandle = prev;
+                h.wait().unwrap();
+            }
+            let (_, h) = epoch.sync_and_snapshot().unwrap();
+            snap = Some(h);
+        } else {
+            epoch.sync().unwrap();
+        }
+    }
+
+    if let Some(prev) = snap.take() {
+        prev.wait().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in readers {
+        h.join().unwrap();
+    }
+    assert!(views_checked.load(Ordering::Relaxed) > 0);
+    drop(db);
+
+    // Reopen and verify final balances match.
+    let db = Database::open(dir.path(), test_cfg()).unwrap();
+    let mut sum = 0i64;
+    for (id, &want) in balances.iter().enumerate() {
+        let got = i64::from_le_bytes(db.get(&key_bytes(id as u64)).unwrap().try_into().unwrap());
+        assert_eq!(got, want);
+        sum += got;
+    }
+    assert_eq!(sum, TOTAL_SUM);
+}
