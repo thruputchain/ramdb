@@ -82,7 +82,7 @@ unsafe fn crc32c_aarch64(crc: u32, mut data: &[u8]) -> u32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_x86_64(crc: u32, mut data: &[u8]) -> u32 {
-    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
 
     let mut c = (!crc) as u64;
     while !data.is_empty() && (data.as_ptr() as usize & 7) != 0 {

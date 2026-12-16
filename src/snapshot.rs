@@ -9,6 +9,7 @@
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 
+use crate::ReadView;
 use crate::crc32c::crc32c;
 use crate::error::Result;
 use crate::format::{
@@ -17,7 +18,6 @@ use crate::format::{
 };
 use crate::map::ShardedMap;
 use crate::os::{sync_dir, sync_file, write_all_vectored};
-use crate::ReadView;
 
 const SNAP_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -126,8 +126,11 @@ fn stream_snapshot(
         bytes_written += flush_chunk(file, &mut chunk_buf, &mut chunk_crcs)?;
     }
 
-    let chunk_count = u32::try_from(chunk_crcs.len())
-        .map_err(|_| crate::error::Error::Io(std::io::Error::other("snapshot chunk count exceeds u32::MAX")))?;
+    let chunk_count = u32::try_from(chunk_crcs.len()).map_err(|_| {
+        crate::error::Error::Io(std::io::Error::other(
+            "snapshot chunk count exceeds u32::MAX",
+        ))
+    })?;
     let mut crc_bytes = Vec::with_capacity(chunk_crcs.len() * 4);
     for &c in &chunk_crcs {
         crc_bytes.extend_from_slice(&c.to_le_bytes());
@@ -152,11 +155,7 @@ fn stream_snapshot(
     })
 }
 
-fn flush_chunk(
-    file: &fs::File,
-    chunk_buf: &mut Vec<u8>,
-    chunk_crcs: &mut Vec<u32>,
-) -> Result<u64> {
+fn flush_chunk(file: &fs::File, chunk_buf: &mut Vec<u8>, chunk_crcs: &mut Vec<u32>) -> Result<u64> {
     let payload_crc = crc32c(chunk_buf);
     let fhdr = FrameHeader {
         kind: FrameKind::DataChunk,

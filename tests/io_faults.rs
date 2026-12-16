@@ -230,7 +230,10 @@ fn torn_wal_frame_headers_and_rollover_file_header_recover_at_every_byte() {
         assert_eq!(db.get(b"k1").as_deref(), Some(b"committed_v1".as_slice()));
         assert_eq!(db.get(b"k2"), None);
         drop(db);
-        assert_eq!(fs::metadata(dir.path().join("0.log")).unwrap().len(), base_len);
+        assert_eq!(
+            fs::metadata(dir.path().join("0.log")).unwrap().len(),
+            base_len
+        );
     }
 
     // 2. Exhaustively truncate a freshly rolled `1.log` FileHeader at every byte 1..23
@@ -444,5 +447,8 @@ fn relative_open_survives_chdir_across_rollover_and_snapshot() {
         .env(CHILD_ENV, root.path())
         .status()
         .unwrap();
-    assert!(status.success(), "chdir regression subprocess failed: {status}");
+    assert!(
+        status.success(),
+        "chdir regression subprocess failed: {status}"
+    );
 }

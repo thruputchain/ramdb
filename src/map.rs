@@ -476,13 +476,7 @@ impl ShardTable {
     /// Remove a key at `write_lsn`.
     ///
     /// Returns `true` if `dirty_hashes` transitioned from empty to non-empty.
-    fn remove(
-        &mut self,
-        hash: u64,
-        key: &[u8],
-        write_lsn: u64,
-        recovery_mode: bool,
-    ) -> bool {
+    fn remove(&mut self, hash: u64, key: &[u8], write_lsn: u64, recovery_mode: bool) -> bool {
         let Some(idx) = self.find_slot(hash, key) else {
             return false;
         };
@@ -593,11 +587,7 @@ impl ShardTable {
                 if c == CTRL_EMPTY {
                     break;
                 }
-                if c == h2
-                    && self.slots[idx]
-                        .as_ref()
-                        .is_some_and(|e| e.hash == hash)
-                {
+                if c == h2 && self.slots[idx].as_ref().is_some_and(|e| e.hash == hash) {
                     let (e_lsn, mut prev) = {
                         let e = self.slots[idx].as_mut().unwrap();
                         (e.lsn, e.prev.take())
@@ -870,7 +860,10 @@ impl ShardedMap {
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
         let view_lsn = tracker.committed_lsn();
-        if let Some((_, val)) = table.get_entry(hash, key).and_then(|e| e.version_at(view_lsn)) {
+        if let Some((_, val)) = table
+            .get_entry(hash, key)
+            .and_then(|e| e.version_at(view_lsn))
+        {
             out.clear();
             out.extend_from_slice(val);
             true
@@ -923,7 +916,10 @@ impl ShardedMap {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
-        if let Some((_, val)) = table.get_entry(hash, key).and_then(|e| e.version_at(view_lsn)) {
+        if let Some((_, val)) = table
+            .get_entry(hash, key)
+            .and_then(|e| e.version_at(view_lsn))
+        {
             out.clear();
             out.extend_from_slice(val);
             true
@@ -933,7 +929,12 @@ impl ShardedMap {
     }
 
     #[inline]
-    pub fn get_at_with<R>(&self, key: &[u8], view_lsn: u64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    pub fn get_at_with<R>(
+        &self,
+        key: &[u8],
+        view_lsn: u64,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -1087,8 +1088,7 @@ impl<'a> ShardWriteGuard<'a> {
                 .put(self.hash, tag, key, val, write_lsn, fast_gc_safe_lsn, false);
         self.maybe_piggyback_gc(fast_gc_safe_lsn);
         let slot = &self.map.shards[self.shard_idx];
-        slot.live_len
-            .store(self.guard.live_len, Ordering::Relaxed);
+        slot.live_len.store(self.guard.live_len, Ordering::Relaxed);
         slot.retained
             .store(self.guard.retained_count, Ordering::Relaxed);
         if became_dirty {
@@ -1101,8 +1101,7 @@ impl<'a> ShardWriteGuard<'a> {
         let became_dirty = self.guard.remove(self.hash, key, write_lsn, false);
         self.maybe_piggyback_gc(fast_gc_safe_lsn);
         let slot = &self.map.shards[self.shard_idx];
-        slot.live_len
-            .store(self.guard.live_len, Ordering::Relaxed);
+        slot.live_len.store(self.guard.live_len, Ordering::Relaxed);
         slot.retained
             .store(self.guard.retained_count, Ordering::Relaxed);
         if became_dirty {

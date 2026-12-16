@@ -134,7 +134,9 @@ impl FileHeader {
     /// Decode and verify magic, reserved bytes, and header CRC32C.
     pub fn decode(buf: &[u8; FILE_HEADER_SIZE]) -> Result<Self> {
         if buf[0..8] != FILE_MAGIC {
-            return Err(Error::corruption("invalid file magic or unsupported format version"));
+            return Err(Error::corruption(
+                "invalid file magic or unsupported format version",
+            ));
         }
         let kind = FileKind::from_u8(buf[8])
             .ok_or_else(|| Error::corruption(format!("invalid file kind: {}", buf[8])))?;
@@ -470,7 +472,10 @@ mod tests {
 
         // Flip 1 bit in begin_lsn -> header CRC catches it.
         raw[12] ^= 1;
-        assert!(matches!(FileHeader::decode(&raw), Err(Error::Corruption(_))));
+        assert!(matches!(
+            FileHeader::decode(&raw),
+            Err(Error::Corruption(_))
+        ));
     }
 
     #[test]
@@ -485,7 +490,10 @@ mod tests {
 
         // Flip 1 bit in payload_len -> header CRC rejects immediately.
         raw[5] ^= 1;
-        assert!(matches!(FrameHeader::decode(&raw), Err(Error::Corruption(_))));
+        assert!(matches!(
+            FrameHeader::decode(&raw),
+            Err(Error::Corruption(_))
+        ));
     }
 
     #[test]

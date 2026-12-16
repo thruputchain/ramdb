@@ -171,12 +171,12 @@ pub struct WalHeadGuard<'a> {
 impl<'a> WalHeadGuard<'a> {
     pub fn append_put(&mut self, tag: u8, key: &[u8], val: &[u8]) -> Result<()> {
         if self.wal.shared.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Io(std::io::Error::other("WAL writer poisoned by earlier I/O error")));
+            return Err(Error::Io(std::io::Error::other(
+                "WAL writer poisoned by earlier I/O error",
+            )));
         }
         let record_len = crate::format::RECORD_HEADER_SIZE + key.len() + val.len();
-        if !self.guard.buf.is_empty()
-            && self.guard.buf.len() + record_len > MAX_CHUNK_BYTES
-        {
+        if !self.guard.buf.is_empty() && self.guard.buf.len() + record_len > MAX_CHUNK_BYTES {
             self.flush_head()?;
         }
         encode_put(&mut self.guard.buf, tag, key, val);
@@ -188,12 +188,12 @@ impl<'a> WalHeadGuard<'a> {
 
     pub fn append_remove(&mut self, key: &[u8]) -> Result<()> {
         if self.wal.shared.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Io(std::io::Error::other("WAL writer poisoned by earlier I/O error")));
+            return Err(Error::Io(std::io::Error::other(
+                "WAL writer poisoned by earlier I/O error",
+            )));
         }
         let record_len = crate::format::RECORD_HEADER_SIZE + key.len();
-        if !self.guard.buf.is_empty()
-            && self.guard.buf.len() + record_len > MAX_CHUNK_BYTES
-        {
+        if !self.guard.buf.is_empty() && self.guard.buf.len() + record_len > MAX_CHUNK_BYTES {
             self.flush_head()?;
         }
         encode_remove(&mut self.guard.buf, key);
@@ -210,7 +210,9 @@ impl<'a> WalHeadGuard<'a> {
         let replacement = self.wal.shared.take_buf();
         let data = std::mem::replace(&mut self.guard.buf, replacement);
         let payload_crc = crc32c(&data);
-        self.wal.shared.enqueue_chunk(SealedChunk { data, payload_crc })
+        self.wal
+            .shared
+            .enqueue_chunk(SealedChunk { data, payload_crc })
     }
 }
 

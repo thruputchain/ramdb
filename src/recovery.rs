@@ -403,9 +403,8 @@ where
                 })?;
             }
             FrameKind::Commit => {
-                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] = payload_buf[..COMMIT_PAYLOAD_SIZE]
-                    .try_into()
-                    .unwrap();
+                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] =
+                    payload_buf[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();
                 let commit = CommitPayload::decode(&raw_commit);
                 if commit.lsn != snap.end_lsn {
                     return Err(Error::corruption(format!(
@@ -633,7 +632,8 @@ where
                     payload_len: payload.len(),
                     payload_crc: frame_hdr.payload_crc,
                 });
-                if !spilled && buffered_bytes.saturating_add(payload.len()) <= MAX_BUFFERED_BATCH_BYTES
+                if !spilled
+                    && buffered_bytes.saturating_add(payload.len()) <= MAX_BUFFERED_BATCH_BYTES
                 {
                     buffered_bytes += payload.len();
                     cached_chunks.push(payload);
@@ -649,9 +649,8 @@ where
                 }
             }
             FrameKind::Commit => {
-                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] = payload[..COMMIT_PAYLOAD_SIZE]
-                    .try_into()
-                    .unwrap();
+                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] =
+                    payload[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();
                 let commit = CommitPayload::decode(&raw_commit);
 
                 if commit.chunk_count as usize != pending_meta.len() {
@@ -878,9 +877,8 @@ fn bytes_below_lsn(path: &Path, target_lsn: u64) -> Result<u64> {
         pos += (FRAME_HEADER_SIZE + payload.len()) as u64;
 
         if frame_hdr.kind == FrameKind::Commit {
-            let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] = payload[..COMMIT_PAYLOAD_SIZE]
-                .try_into()
-                .unwrap();
+            let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] =
+                payload[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();
             let commit = CommitPayload::decode(&raw_commit);
             if commit.lsn >= target_lsn {
                 return Ok(keep_off);

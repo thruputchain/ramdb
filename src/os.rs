@@ -252,11 +252,7 @@ pub fn random_u64_pair() -> Result<(u64, u64)> {
         while filled < bytes.len() {
             // SAFETY: slice within `bytes` is valid and writable.
             let n = unsafe {
-                libc::getrandom(
-                    bytes[filled..].as_mut_ptr().cast(),
-                    bytes.len() - filled,
-                    0,
-                )
+                libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
             };
             if n > 0 {
                 filled += n as usize;

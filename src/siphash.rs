@@ -105,7 +105,11 @@ mod tests {
         for len in 0..=128 {
             let mut std_h = std::hash::SipHasher::new_with_keys(k0, k1);
             std_h.write(&msg[..len]);
-            assert_eq!(h.hash(&msg[..len]), std_h.finish(), "std mismatch len={len}");
+            assert_eq!(
+                h.hash(&msg[..len]),
+                std_h.finish(),
+                "std mismatch len={len}"
+            );
         }
     }
 }

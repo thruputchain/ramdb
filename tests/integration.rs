@@ -376,11 +376,8 @@ fn recovery_rejects_bad_snapshot_commit_and_non_canonical_aliases() {
     let snap_path = dir.path().join("1.snap");
     let mut data = fs::read(&snap_path).unwrap();
     let commit_off = data.len() - (FRAME_HEADER_SIZE + 16);
-    let orig_commit = CommitPayload::decode(
-        data[commit_off + FRAME_HEADER_SIZE..]
-            .try_into()
-            .unwrap(),
-    );
+    let orig_commit =
+        CommitPayload::decode(data[commit_off + FRAME_HEADER_SIZE..].try_into().unwrap());
     let bad_commit = CommitPayload {
         lsn: 99,
         chunk_count: orig_commit.chunk_count,
@@ -406,7 +403,8 @@ fn open_at_lsn_and_open_truncate() {
         let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
         for lsn in 1..=6u64 {
             for i in 0..40u64 {
-                db.put(&key_bytes(i), &val_bytes(i + lsn * 100, 64)).unwrap();
+                db.put(&key_bytes(i), &val_bytes(i + lsn * 100, 64))
+                    .unwrap();
             }
             assert_eq!(db.sync().unwrap(), lsn);
             if lsn == 4 {
@@ -426,7 +424,10 @@ fn open_at_lsn_and_open_truncate() {
     // Read-only open_at_lsn(6) sees commit 6, not 7, and leaves commit 7 intact on disk.
     let ro = Database::open_at_lsn(dir.path(), 6, cfg.clone()).unwrap();
     assert_eq!(ro.loaded_lsn(), 6);
-    assert_eq!(ro.get(&key_bytes(999)).as_deref(), Some(b"after_snap_6".as_slice()));
+    assert_eq!(
+        ro.get(&key_bytes(999)).as_deref(),
+        Some(b"after_snap_6".as_slice())
+    );
     assert_eq!(ro.get(&key_bytes(1000)), None);
     drop(ro);
     assert_eq!(Database::verify(dir.path()).unwrap(), 7);
@@ -706,7 +707,10 @@ fn reader_hides_uncommitted_writes_until_sync() {
         // drop epoch without sync
     }
     assert_eq!(db.get(b"k1").as_deref(), Some(b"v2_bigger".as_slice()));
-    assert_eq!(db.get(b"k2").as_deref(), Some(b"new_uncommitted".as_slice()));
+    assert_eq!(
+        db.get(b"k2").as_deref(),
+        Some(b"new_uncommitted".as_slice())
+    );
     // Committed reader still sees exact LSN 1 state!
     assert_eq!(reader.get(b"k1").as_deref(), Some(b"v1".as_slice()));
     assert_eq!(reader.get(b"k2"), None);
@@ -725,7 +729,10 @@ fn reader_hides_uncommitted_writes_until_sync() {
     // Commit epoch 1 -> reader atomically sees k1 removed and k2 present.
     assert_eq!(db.sync().unwrap(), 2);
     assert_eq!(reader.get(b"k1"), None);
-    assert_eq!(reader.get(b"k2").as_deref(), Some(b"new_uncommitted".as_slice()));
+    assert_eq!(
+        reader.get(b"k2").as_deref(),
+        Some(b"new_uncommitted".as_slice())
+    );
     assert_eq!(v0.get(b"k1"), None);
     assert_eq!(v0.get(b"k2"), None);
     drop(v0);
@@ -883,9 +890,15 @@ fn concurrent_ledger_transfers_never_observe_torn_epoch() {
                         count += 1;
                     }
                 }
-                assert_eq!(count, ACCOUNTS, "missing account in view at lsn {}", view.lsn());
                 assert_eq!(
-                    sum, TOTAL_SUM,
+                    count,
+                    ACCOUNTS,
+                    "missing account in view at lsn {}",
+                    view.lsn()
+                );
+                assert_eq!(
+                    sum,
+                    TOTAL_SUM,
                     "TORN READ detected at lsn {}: sum={sum}, expected={TOTAL_SUM}",
                     view.lsn()
                 );

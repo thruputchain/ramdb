@@ -54,7 +54,11 @@ fn write_batch(db: &mut Database, offset: usize, pass: usize, workers: usize) {
             s.spawn(move || {
                 let mut i = w;
                 while i < BATCH {
-                    let key = if pass == PASSES { 0 } else { (offset + i) as u64 };
+                    let key = if pass == PASSES {
+                        0
+                    } else {
+                        (offset + i) as u64
+                    };
                     let val = payload(key, pass as u64);
                     if let Err(e) = writer.put(&key.to_le_bytes(), &val) {
                         eprintln!("put failed at {key}: {e}");
@@ -159,7 +163,14 @@ fn main() {
     let t0 = Instant::now();
     let mut buf = Vec::with_capacity(128);
     for k in 0..KEYS as u64 {
-        let expected = payload(k, if k == 0 { PASSES as u64 } else { (PASSES - 1) as u64 });
+        let expected = payload(
+            k,
+            if k == 0 {
+                PASSES as u64
+            } else {
+                (PASSES - 1) as u64
+            },
+        );
         if !reopened.get_into(&k.to_le_bytes(), &mut buf) || buf.as_slice() != expected.as_slice() {
             eprintln!("wrong value for key {k}");
             process::exit(1);

@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Fork PRs use GitHub-hosted runners; repository branches use Namespace.
+jobs:
+  check:
+    name: Format, Clippy, Docs (MSRV 1.96)
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || 'namespace-profile-hogd-linux-2604' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.96.0
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default 1.96.0
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'github-rust' || 'namespace-rust' }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps
+
+      - name: Verify library dependency tree
+        run: |
+          deps=$(cargo tree --locked -p ramdb --prefix none)
+          echo "$deps"
+          count=$(printf '%s\n' "$deps" | wc -l)
+          test "$count" -eq 2
+
+  test:
+    name: Test (${{ matrix.target }})
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && matrix.github_runner || matrix.namespace_runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - github_runner: ubuntu-24.04
+            namespace_runner: namespace-profile-hogd-linux-2604
+            target: x86_64-unknown-linux-gnu
+          - github_runner: ubuntu-24.04-arm
+            namespace_runner: namespace-profile-hogd-linux-arm64
+            target: aarch64-unknown-linux-gnu
+          - github_runner: macos-26
+            namespace_runner: namespace-profile-hogd-arm64-macos
+            target: aarch64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.96.0
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --no-self-update
+          rustup default 1.96.0
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'github-rust' || 'namespace-rust' }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Test (debug)
+        run: cargo test --locked --workspace
+
+      - name: Test (release)
+        run: cargo test --locked --release --workspace
+
+      - name: Run examples
+        run: |
+          cargo run --locked --example ledger
+          cargo run --locked --example sharded
+          cargo run --locked --example group_commit
+
+      - name: SIGKILL crash recovery test
+        run: |
+          rm -rf "${RUNNER_TEMP}/ramdb-crash"
+          cargo run --locked --release -p ramdb-tools --bin crash_test -- "${RUNNER_TEMP}/ramdb-crash" 10
+          rm -rf "${RUNNER_TEMP}/ramdb-crash"

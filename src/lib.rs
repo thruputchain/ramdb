@@ -224,8 +224,7 @@ impl Inner {
         if recovery::cleanup(&self.dir, cleanup_bound, self.cfg.full_fsync).is_ok()
             && let Ok((snaps, wals)) = recovery::list_db_files(&self.dir)
         {
-            let oldest =
-                recovery::compute_oldest_recoverable_lsn(&snaps, &wals, Some(snap_end));
+            let oldest = recovery::compute_oldest_recoverable_lsn(&snaps, &wals, Some(snap_end));
             self.oldest_recoverable_lsn
                 .fetch_max(oldest, Ordering::AcqRel);
         }
@@ -588,11 +587,7 @@ impl Database {
     ///
     /// Does not acquire the directory `LOCK`; callers should ensure no concurrent writer or
     /// `open_truncate` is actively modifying or cleaning up files in `dir`.
-    pub fn open_at_lsn(
-        dir: impl AsRef<Path>,
-        lsn: u64,
-        cfg: Config,
-    ) -> Result<ReadOnlyDatabase> {
+    pub fn open_at_lsn(dir: impl AsRef<Path>, lsn: u64, cfg: Config) -> Result<ReadOnlyDatabase> {
         cfg.validate()?;
         let dir = dir.as_ref();
         let mut map = ShardedMap::new(cfg.lock_shards, cfg.initial_buckets)?;
@@ -1053,7 +1048,10 @@ fn background_loop(inner: Arc<Inner>) {
         let (should_cleanup, force_cleanup, should_gc);
         {
             let mut st = mu.lock().unwrap();
-            while !st.cleanup_requested && !st.force_cleanup_requested && !st.gc_requested && !st.stop
+            while !st.cleanup_requested
+                && !st.force_cleanup_requested
+                && !st.gc_requested
+                && !st.stop
             {
                 st = cv.wait(st).unwrap();
             }
