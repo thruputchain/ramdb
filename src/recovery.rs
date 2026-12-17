@@ -74,7 +74,7 @@ fn verify_recovery_wave(
         return Ok(());
     }
     let total_bytes: usize = chunks.iter().map(|c| c.len).sum();
-    let workers = recovery_worker_count(chunks.len(), total_bytes, 16, max_threads);
+    let workers = recovery_worker_count(chunks.len(), total_bytes, 64, max_threads);
     if workers <= 1 {
         for chunk in chunks {
             let payload = &arena[chunk.start..chunk.start + chunk.len];
@@ -824,7 +824,10 @@ fn load_wal_file(
 
         match frame_hdr.kind {
             FrameKind::DataChunk => {
-                if !spilled && pending_bytes.saturating_add(plen) <= MAX_BUFFERED_BATCH_BYTES {
+                if !spilled
+                    && pending_bytes.saturating_add(plen) <= MAX_BUFFERED_BATCH_BYTES
+                    && pending_meta.len() < PARALLEL_WAVE_MAX_CHUNKS
+                {
                     let start = arena.len();
                     arena.resize(start + plen, 0);
                     let pgot = read_exact_or_eof(&mut reader, &mut arena[start..start + plen])?;
