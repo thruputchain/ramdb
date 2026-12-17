@@ -7,6 +7,53 @@
 //! - Concurrent reads without a global mutex via [`Reader`] (latest committed state) or pinned
 //!   [`ReadView`] (consistent multi-key point-in-time snapshot at an exact committed LSN).
 //! - Online full snapshots via [`Database::sync_and_snapshot`] backed directly by [`ReadView`].
+//!
+//! # Quick Start
+//!
+//! ```
+//! use std::thread;
+//! use ramdb::{Config, Database};
+//!
+//! # fn main() -> ramdb::Result<()> {
+//! # let dir = std::env::temp_dir().join(format!("ramdb-doctest-{}", std::process::id()));
+//! # let _ = std::fs::remove_dir_all(&dir);
+//! let mut db = Database::open(&dir, Config::default())?;
+//! let reader = db.reader();
+//!
+//! let epoch = db.begin_epoch();
+//! thread::scope(|s| {
+//!     for shard in 0..4u64 {
+//!         let mut writer = epoch.writer();
+//!         s.spawn(move || {
+//!             for i in 0..100u64 {
+//!                 let k = (shard * 100 + i).to_le_bytes();
+//!                 writer.put(&k, b"value").unwrap();
+//!             }
+//!         });
+//!     }
+//! });
+//!
+//! // Uncommitted writes are invisible to `reader` until `sync()` completes.
+//! assert_eq!(reader.get(&0u64.to_le_bytes()), None);
+//!
+//! let (lsn, snap) = epoch.sync_and_snapshot()?;
+//! assert_eq!(lsn, 1);
+//!
+//! // Pin a consistent multi-key view at the committed LSN.
+//! let view = reader.snapshot();
+//! assert_eq!(view.lsn(), 1);
+//! assert_eq!(view.get(&0u64.to_le_bytes()).as_deref(), Some(b"value".as_slice()));
+//!
+//! let stats = snap.wait()?;
+//! assert_eq!(stats.end_lsn, 1);
+//! assert_eq!(stats.items, 400);
+//! # drop(view);
+//! # drop(reader);
+//! # drop(db);
+//! # let _ = std::fs::remove_dir_all(&dir);
+//! # Ok(())
+//! # }
+//! ```
 
 #![warn(missing_docs)]
 
