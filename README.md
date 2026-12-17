@@ -2,16 +2,16 @@
 
 Embedded, persistent, RAM-resident hash key-value store in Rust with batched durable WAL writes, consistent committed-version reads, and online full snapshots.
 
-**Think of `ramdb` as a sharded `HashMap` committed in durable epochs, with MVCC snapshots and crash recovery** — embedded like SQLite or `redb`, RAM-resident like Redis, and built for millions of batched durable writes per second without LSM compaction stalls.
+**Think of `ramdb` as a sharded `HashMap` committed in durable epochs, with MVCC snapshots and crash recovery**. It's embedded like SQLite or `redb`, RAM-resident like Redis, and built for millions of batched durable writes per second without LSM compaction stalls.
 
 ## What It's For
 
 `ramdb` is built around a specific four-part workload contract:
 
-- **Live state fits in RAM** — on one host, or partitioned across hosts with `ramdb-shard`.
-- **Key-value hash access** — point lookups, overwrites, deletes, and full scans (no ordered range scans).
-- **Single-coordinator batched epochs** — one coordinator opens an `Epoch`, worker threads apply mutations in parallel, and `sync()` commits the batch with one `fdatasync`.
-- **Concurrent committed reads** — `Reader` and pinned multi-key `ReadView`s read consistent committed state without blocking commits.
+- **Live state fits in RAM**:on one host, or partitioned across hosts with `ramdb-shard`.
+- **Key-value hash access**: point lookups, overwrites, deletes, and full scans (no ordered range scans).
+- **Single-coordinator batched epochs**: one coordinator opens an `Epoch`, worker threads apply mutations in parallel, and `sync()` commits the batch with one `fdatasync`.
+- **Concurrent committed reads**: `Reader` and pinned multi-key `ReadView`s read consistent committed state without blocking commits.
 
 Typical workloads that fit this model:
 
