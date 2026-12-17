@@ -1,7 +1,5 @@
 # ramdb
 
-> **Status:** Experimental / pre-1.0. APIs and the v1 on-disk format are open for design review before freezing 1.0. MSRV: Rust 1.96.
-
 Embedded, persistent, RAM-resident hash key-value store in Rust with batched durable WAL writes, consistent committed-version reads, and online full snapshots.
 
 **Think of `ramdb` as a sharded `HashMap` committed in durable epochs, with MVCC snapshots and crash recovery** — embedded like SQLite or `redb`, RAM-resident like Redis, and built for millions of batched durable writes per second without LSM compaction stalls.
