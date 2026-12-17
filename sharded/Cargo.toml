@@ -5,8 +5,12 @@ edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
 description = "Zero-2PC multi-process / multi-host sharded state layer built on ramdb."
+readme = "README.md"
+homepage = "https://github.com/thruputchain/ramdb"
 repository = "https://github.com/thruputchain/ramdb"
+keywords = ["database", "kv", "sharding", "wal", "ramdb"]
+categories = ["database-implementations", "network-programming"]
 
 [dependencies]
-ramdb = { path = ".." }
+ramdb = { version = "0.1.0", path = ".." }
 libc = "0.2"

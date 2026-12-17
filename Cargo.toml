@@ -10,9 +10,11 @@ rust-version = "1.96"
 license = "Apache-2.0"
 description = "Embedded, persistent, RAM-resident hash key-value store with batched durable WAL, MVCC read views, and online full snapshots."
 readme = "README.md"
+homepage = "https://github.com/thruputchain/ramdb"
 repository = "https://github.com/thruputchain/ramdb"
 keywords = ["database", "kv", "wal", "mvcc", "embedded"]
 categories = ["database-implementations", "data-structures"]
+exclude = [".github/"]
 
 [dependencies]
 libc = "0.2"
