@@ -76,7 +76,7 @@ fn main() -> ramdb::Result<()> {
 }
 ```
 
-> **Note on `Epoch` drop semantics & allocators:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). On multi-core Linux, configure `jemalloc` or `mimalloc` in your application binary to avoid glibc `malloc` contention. See [docs/architecture.md](docs/architecture.md) for the full durability, failure, and allocator guide.
+> **Note on `Epoch` drop semantics & memory:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). KV payloads and `> 32B` MVCC history up to 32 KiB live in a built-in `mmap`-backed 64 KiB segment pool with bimodal cost-benefit cleaning, so no external allocator (`jemalloc`/`mimalloc`) is required. See [docs/architecture.md](docs/architecture.md) for the full durability, failure, and memory architecture.
 
 ## Origin & Lineage
 

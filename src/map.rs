@@ -1,21 +1,26 @@
-//! Safe, per-shard independently resizable MVCC hash map.
+//! Safe, per-shard independently resizable MVCC hash map backed by shard-owned 64 KiB segments.
 //!
 //! Design:
-//! - 100% safe Rust (zero `unsafe`).
+//! - 100% safe Rust (zero `unsafe`; `mmap`/`madvise` OS calls live exclusively in `crate::arena`).
 //! - Precomputed SipHash-2-4 `u64` hash routes once: low bits pick the shard,
 //!   middle bits (`hash >> shard_shift`) index the open-addressed table, and the
 //!   top 7 bits form a 1-byte `ctrl` fingerprint (64 slots per cache line).
-//! - Each entry holds the latest version inline (`kv: Box<[u8]>` storing `key || value`)
-//!   plus a descending-LSN chain of `OldVersion`s for committed/pinned reads.
-//! - Same-epoch updates overwrite in place with zero version growth.
-//! - Cross-epoch updates reuse dead `OldVersion` buffers when `entry.lsn < fast_gc_safe_lsn`.
-//! - Background GC sweeps only shards marked in `dirty_shards`, reclaiming dead history
-//!   and committed tombstones without blocking readers or `sync()`.
+//! - Each `Entry` is 32 bytes (`Option<Entry>` = 32 bytes via `NonZeroU32` niche) and points into
+//!   a shard-owned 64 KiB `Segment` leased lazily from the shared `SegmentPool`.
+//! - Same-size overwrites copy in place inside the segment with zero allocation and zero cleaner
+//!   traffic. Variable-size writes bump-allocate into `fresh_head`; the cost-benefit cleaner
+//!   rescues survivors into `survivor_head` to reinforce a bimodal segment utilization distribution.
+//! - Historical values `<= 32` bytes live inline in `OldVersion`; larger historical values use the
+//!   same `ShardArena` segments (bypassing `glibc` `malloc` completely for all `<= 32 KiB` items).
+//! - Background GC sweeps only shards marked in `dirty_shards`, reclaiming dead history,
+//!   compacting fragmented segments, and returning empty segments to `SegmentPool` (`madvise`).
 
-use std::sync::RwLock;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread;
 
+use crate::arena::{MAX_SEGMENT_RECORD_BYTES, SEGMENT_BYTES, Segment, SegmentPool};
 use crate::crc32c::crc32c;
 use crate::error::{Error, Result};
 use crate::format::{
@@ -32,18 +37,34 @@ const MIN_SHARD_CAP: usize = 16;
 const NO_OLD_VERSION: u32 = u32::MAX;
 /// Sentinel `OldVersion::lsn` marking a slot currently sitting in `ShardTable::free_old`.
 const OLD_SLOT_FREE_LSN: u64 = u64::MAX;
-/// Historical values up to this byte length live inline in `OldVersion` with zero heap allocation.
+/// Historical values up to this byte length live inline in `OldVersion` with zero arena allocation.
 /// Covers 8-byte counters, 16-byte balances, and 32-byte hashes/addresses.
 const INLINE_OLD_VAL_BYTES: usize = 32;
-const MAX_RECYCLED_VAL_CAP: usize = 4096;
 /// Per-shard warm retention bounds for pooled `OldVersion` slots across background GC sweeps.
 const MIN_WARM_OLD_VERSIONS_PER_SHARD: usize = 16;
 const MAX_WARM_OLD_VERSIONS_PER_SHARD: usize = 2048;
-/// Maximum pooled `OldValue::Heap(Vec<u8>)` capacity retained per shard across GC sweeps.
-const MAX_POOLED_HEAP_BYTES_PER_SHARD: usize = 16 * 1024;
+
+/// 12-byte self-describing segment record header:
+/// `[0..4] owner: u32 | [4..6] key_len: u16 | [6..8] reserved: u16 | [8..12] val_len: u32`
+const REC_HEADER_BYTES: usize = 12;
+const OWNER_DEAD: u32 = u32::MAX;
+const OWNER_OLD_BIT: u32 = 1 << 31;
+/// 1-based `seg_id` sentinel indicating fallback storage in `ShardArena::large_items` (> 32 KiB).
+const LARGE_SEG_ID: u32 = u32::MAX;
 
 const _: () = assert!(INLINE_OLD_VAL_BYTES <= u8::MAX as usize);
 const _: () = assert!(MAX_WARM_OLD_VERSIONS_PER_SHARD < NO_OLD_VERSION as usize);
+const _: () = assert!(MAX_SEGMENT_RECORD_BYTES <= SEGMENT_BYTES / 2);
+
+#[inline(always)]
+const fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+#[inline(always)]
+const fn large_seg_id() -> NonZeroU32 {
+    NonZeroU32::new(LARGE_SEG_ID).unwrap()
+}
 
 #[inline(always)]
 fn h2_tag(hash: u64) -> u8 {
@@ -51,44 +72,582 @@ fn h2_tag(hash: u64) -> u8 {
     0x80 | ((hash >> 57) as u8)
 }
 
-enum OldValue {
-    /// Historical removal tombstone (or empty pooled slot).
-    Tombstone,
-    /// Small historical value stored inline (zero heap allocation).
-    Inline {
-        len: u8,
-        buf: [u8; INLINE_OLD_VAL_BYTES],
-    },
-    /// Larger historical value stored in a reusable heap buffer.
-    Heap(Vec<u8>),
+#[inline(always)]
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
 }
 
-impl OldValue {
+#[inline(always)]
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes(buf[off..off + 2].try_into().unwrap())
+}
+
+#[inline(always)]
+fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline(always)]
+fn write_rec_header(buf: &mut [u8], off: usize, owner: u32, key_len: u16, val_len: u32) {
+    buf[off..off + 4].copy_from_slice(&owner.to_le_bytes());
+    buf[off + 4..off + 6].copy_from_slice(&key_len.to_le_bytes());
+    buf[off + 6..off + 8].copy_from_slice(&0u16.to_le_bytes());
+    buf[off + 8..off + 12].copy_from_slice(&val_len.to_le_bytes());
+}
+
+struct ShardSegment {
+    seg: Segment,
+    write_off: u32,
+    live_bytes: u32,
+    created_seq: u64,
+    is_survivor: bool,
+}
+
+/// Per-shard bump-allocated segmented payload arena with two-head bimodal regrouping
+/// (`fresh_head` for new/mutated writes, `survivor_head` for cleaner-rescued survivors).
+struct ShardArena {
+    pool: Arc<SegmentPool>,
+    segments: Vec<Option<ShardSegment>>,
+    free_seg_ids: Vec<u32>,
+    fresh_head: Option<u32>,
+    survivor_head: Option<u32>,
+    seq: u64,
+    total_live_bytes: usize,
+    total_used_bytes: usize,
+    seg_count: usize,
+    /// Set to `true` when `fresh_head` rolls over to a new segment, hinting the caller to run
+    /// one bounded incremental cleaning step once `Entry`/`OldVersion` pointers are consistent.
+    clean_hint: bool,
+    /// Fallback storage for rare payloads > `MAX_SEGMENT_RECORD_BYTES` (32 KiB..4 MiB).
+    large_items: Vec<Option<Box<[u8]>>>,
+    free_large_ids: Vec<u32>,
+    relocated_bytes: u64,
+}
+
+impl ShardArena {
+    fn new(pool: Arc<SegmentPool>) -> Self {
+        Self {
+            pool,
+            segments: Vec::new(),
+            free_seg_ids: Vec::new(),
+            fresh_head: None,
+            survivor_head: None,
+            seq: 0,
+            total_live_bytes: 0,
+            total_used_bytes: 0,
+            seg_count: 0,
+            clean_hint: false,
+            large_items: Vec::new(),
+            free_large_ids: Vec::new(),
+            relocated_bytes: 0,
+        }
+    }
+
     #[inline(always)]
-    fn as_slice(&self) -> Option<&[u8]> {
-        match self {
-            Self::Tombstone => None,
-            Self::Inline { len, buf } => Some(&buf[..usize::from(*len)]),
-            Self::Heap(v) => Some(v.as_slice()),
+    fn take_clean_hint(&mut self) -> bool {
+        let h = self.clean_hint;
+        self.clean_hint = false;
+        h
+    }
+
+    #[inline(always)]
+    fn get_kv_slice(&self, seg_id: NonZeroU32, off: u32, key_len: u16) -> &[u8] {
+        if seg_id.get() == LARGE_SEG_ID {
+            return self.large_items[off as usize].as_deref().unwrap();
+        }
+        let s = &self.segments[(seg_id.get() - 1) as usize]
+            .as_ref()
+            .unwrap()
+            .seg;
+        let o = off as usize;
+        let val_len = read_u32_le(s, o + 8) as usize;
+        &s[o + REC_HEADER_BYTES..o + REC_HEADER_BYTES + usize::from(key_len) + val_len]
+    }
+
+    #[inline(always)]
+    fn get_key_slice(&self, seg_id: NonZeroU32, off: u32, key_len: u16) -> &[u8] {
+        if seg_id.get() == LARGE_SEG_ID {
+            let b = self.large_items[off as usize].as_deref().unwrap();
+            return &b[..usize::from(key_len)];
+        }
+        let s = &self.segments[(seg_id.get() - 1) as usize]
+            .as_ref()
+            .unwrap()
+            .seg;
+        let o = off as usize;
+        &s[o + REC_HEADER_BYTES..o + REC_HEADER_BYTES + usize::from(key_len)]
+    }
+
+    #[inline(always)]
+    fn get_val_slice(&self, seg_id: NonZeroU32, off: u32, key_len: u16) -> &[u8] {
+        let kv = self.get_kv_slice(seg_id, off, key_len);
+        &kv[usize::from(key_len)..]
+    }
+
+    #[inline(always)]
+    fn get_val_len(&self, seg_id: NonZeroU32, off: u32, key_len: u16) -> usize {
+        if seg_id.get() == LARGE_SEG_ID {
+            let b = self.large_items[off as usize].as_deref().unwrap();
+            return b.len() - usize::from(key_len);
+        }
+        let s = &self.segments[(seg_id.get() - 1) as usize]
+            .as_ref()
+            .unwrap()
+            .seg;
+        read_u32_le(s, off as usize + 8) as usize
+    }
+
+    #[inline(always)]
+    fn get_old_slice(&self, seg_id: NonZeroU32, off: u32, len: u32) -> &[u8] {
+        if seg_id.get() == LARGE_SEG_ID {
+            return self.large_items[off as usize].as_deref().unwrap();
+        }
+        let s = &self.segments[(seg_id.get() - 1) as usize]
+            .as_ref()
+            .unwrap()
+            .seg;
+        let start = off as usize + REC_HEADER_BYTES;
+        &s[start..start + len as usize]
+    }
+
+    #[inline]
+    fn overwrite_in_place(
+        &mut self,
+        seg_id: NonZeroU32,
+        off: u32,
+        key_len: u16,
+        val: &[u8],
+    ) -> bool {
+        let klen = usize::from(key_len);
+        if seg_id.get() == LARGE_SEG_ID {
+            let b = self.large_items[off as usize].as_deref_mut().unwrap();
+            if b.len() - klen == val.len() {
+                b[klen..].copy_from_slice(val);
+                return true;
+            }
+            return false;
+        }
+        let s = &mut self.segments[(seg_id.get() - 1) as usize]
+            .as_mut()
+            .unwrap()
+            .seg;
+        let o = off as usize;
+        let cur_val_len = read_u32_le(s, o + 8) as usize;
+        if cur_val_len == val.len() {
+            let vstart = o + REC_HEADER_BYTES + klen;
+            s[vstart..vstart + cur_val_len].copy_from_slice(val);
+            true
+        } else {
+            false
         }
     }
 
     #[inline]
-    fn set_from_slice(&mut self, src: &[u8]) {
-        if src.len() <= INLINE_OLD_VAL_BYTES {
-            let mut buf = [0u8; INLINE_OLD_VAL_BYTES];
-            buf[..src.len()].copy_from_slice(src);
-            *self = Self::Inline {
-                len: src.len() as u8,
-                buf,
-            };
-        } else if let Self::Heap(dst) = self {
-            dst.clear();
-            dst.extend_from_slice(src);
+    fn set_owner(&mut self, seg_id: NonZeroU32, off: u32, new_owner: u32) {
+        if seg_id.get() == LARGE_SEG_ID {
+            return;
+        }
+        let s = &mut self.segments[(seg_id.get() - 1) as usize]
+            .as_mut()
+            .unwrap()
+            .seg;
+        write_u32_le(s, off as usize, new_owner);
+    }
+
+    fn alloc_large(&mut self, key: &[u8], val: &[u8]) -> (NonZeroU32, u32) {
+        let mut buf = Vec::with_capacity(key.len() + val.len());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(val);
+        let boxed = buf.into_boxed_slice();
+        let idx = if let Some(id) = self.free_large_ids.pop() {
+            self.large_items[id as usize] = Some(boxed);
+            id
         } else {
-            *self = Self::Heap(src.to_vec());
+            let id = u32::try_from(self.large_items.len()).expect("large_items overflow");
+            self.large_items.push(Some(boxed));
+            id
+        };
+        (large_seg_id(), idx)
+    }
+
+    fn ensure_head(&mut self, stride: usize, into_survivor: bool) -> u32 {
+        let cur_head = if into_survivor {
+            self.survivor_head
+        } else {
+            self.fresh_head
+        };
+        if let Some(seg_idx) = cur_head {
+            let s = self.segments[seg_idx as usize].as_ref().unwrap();
+            if SEGMENT_BYTES - s.write_off as usize >= stride {
+                return seg_idx;
+            }
+            // Close old head; if it happened to be empty, return it immediately.
+            let was_empty = s.live_bytes == 0;
+            if into_survivor {
+                self.survivor_head = None;
+            } else {
+                self.fresh_head = None;
+                self.clean_hint = true;
+            }
+            if was_empty {
+                self.drop_segment(seg_idx);
+            }
+        }
+
+        let seg = self.pool.alloc().expect("segment pool allocation failed");
+        let created_seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        let sh_seg = ShardSegment {
+            seg,
+            write_off: 0,
+            live_bytes: 0,
+            created_seq,
+            is_survivor: into_survivor,
+        };
+        let seg_idx = if let Some(id) = self.free_seg_ids.pop() {
+            self.segments[id as usize] = Some(sh_seg);
+            id
+        } else {
+            let id = self.segments.len();
+            assert!(id < (LARGE_SEG_ID - 1) as usize, "segment table overflow");
+            self.segments.push(Some(sh_seg));
+            id as u32
+        };
+        self.seg_count += 1;
+        if into_survivor {
+            self.survivor_head = Some(seg_idx);
+        } else {
+            self.fresh_head = Some(seg_idx);
+        }
+        seg_idx
+    }
+
+    #[inline]
+    fn alloc_record(
+        &mut self,
+        owner: u32,
+        key: &[u8],
+        val: &[u8],
+        into_survivor: bool,
+    ) -> (NonZeroU32, u32) {
+        let stride = align4(REC_HEADER_BYTES + key.len() + val.len());
+        if stride > MAX_SEGMENT_RECORD_BYTES {
+            return self.alloc_large(key, val);
+        }
+        let seg_idx = self.ensure_head(stride, into_survivor);
+        let s = self.segments[seg_idx as usize].as_mut().unwrap();
+        let off = s.write_off as usize;
+        write_rec_header(&mut s.seg, off, owner, key.len() as u16, val.len() as u32);
+        let kstart = off + REC_HEADER_BYTES;
+        s.seg[kstart..kstart + key.len()].copy_from_slice(key);
+        let vstart = kstart + key.len();
+        s.seg[vstart..vstart + val.len()].copy_from_slice(val);
+        s.write_off += stride as u32;
+        s.live_bytes += stride as u32;
+        self.total_live_bytes += stride;
+        self.total_used_bytes += stride;
+        (NonZeroU32::new(seg_idx + 1).unwrap(), off as u32)
+    }
+
+    /// Copy an existing Entry's value bytes into a newly allocated `OldValue::Arena` record
+    /// without any temporary heap buffer (using `copy_within` or `split_at_mut`).
+    fn alloc_old_from_existing(
+        &mut self,
+        owner: u32,
+        src_seg_id: NonZeroU32,
+        src_off: u32,
+        src_key_len: u16,
+    ) -> (NonZeroU32, u32, u32) {
+        let klen = usize::from(src_key_len);
+        if src_seg_id.get() == LARGE_SEG_ID {
+            let val_len = self.large_items[src_off as usize].as_deref().unwrap().len() - klen;
+            let stride = align4(REC_HEADER_BYTES + val_len);
+            if stride > MAX_SEGMENT_RECORD_BYTES {
+                let val_copy = self.large_items[src_off as usize].as_deref().unwrap()[klen..]
+                    .to_vec()
+                    .into_boxed_slice();
+                let idx = if let Some(id) = self.free_large_ids.pop() {
+                    self.large_items[id as usize] = Some(val_copy);
+                    id
+                } else {
+                    let id = u32::try_from(self.large_items.len()).expect("large_items overflow");
+                    self.large_items.push(Some(val_copy));
+                    id
+                };
+                return (large_seg_id(), idx, val_len as u32);
+            }
+            let seg_idx = self.ensure_head(stride, false);
+            let src = &self.large_items[src_off as usize].as_deref().unwrap()[klen..];
+            let dst = self.segments[seg_idx as usize].as_mut().unwrap();
+            let dst_off = dst.write_off as usize;
+            write_rec_header(&mut dst.seg, dst_off, owner, 0, val_len as u32);
+            dst.seg[dst_off + REC_HEADER_BYTES..dst_off + REC_HEADER_BYTES + val_len]
+                .copy_from_slice(src);
+            dst.write_off += stride as u32;
+            dst.live_bytes += stride as u32;
+            self.total_live_bytes += stride;
+            self.total_used_bytes += stride;
+            return (
+                NonZeroU32::new(seg_idx + 1).unwrap(),
+                dst_off as u32,
+                val_len as u32,
+            );
+        }
+
+        let src_seg_idx = (src_seg_id.get() - 1) as usize;
+        let val_len = read_u32_le(
+            &self.segments[src_seg_idx].as_ref().unwrap().seg,
+            src_off as usize + 8,
+        ) as usize;
+        let src_vstart = src_off as usize + REC_HEADER_BYTES + klen;
+        let stride = align4(REC_HEADER_BYTES + val_len);
+        debug_assert!(stride <= MAX_SEGMENT_RECORD_BYTES);
+
+        let dst_seg_idx = self.ensure_head(stride, false) as usize;
+        let dst_off = self.segments[dst_seg_idx].as_ref().unwrap().write_off as usize;
+        if src_seg_idx == dst_seg_idx {
+            let s = self.segments[dst_seg_idx].as_mut().unwrap();
+            write_rec_header(&mut s.seg, dst_off, owner, 0, val_len as u32);
+            s.seg
+                .copy_within(src_vstart..src_vstart + val_len, dst_off + REC_HEADER_BYTES);
+            s.write_off += stride as u32;
+            s.live_bytes += stride as u32;
+        } else if src_seg_idx < dst_seg_idx {
+            let (left, right) = self.segments.split_at_mut(dst_seg_idx);
+            let src_s = left[src_seg_idx].as_ref().unwrap();
+            let dst_s = right[0].as_mut().unwrap();
+            write_rec_header(&mut dst_s.seg, dst_off, owner, 0, val_len as u32);
+            dst_s.seg[dst_off + REC_HEADER_BYTES..dst_off + REC_HEADER_BYTES + val_len]
+                .copy_from_slice(&src_s.seg[src_vstart..src_vstart + val_len]);
+            dst_s.write_off += stride as u32;
+            dst_s.live_bytes += stride as u32;
+        } else {
+            let (left, right) = self.segments.split_at_mut(src_seg_idx);
+            let dst_s = left[dst_seg_idx].as_mut().unwrap();
+            let src_s = right[0].as_ref().unwrap();
+            write_rec_header(&mut dst_s.seg, dst_off, owner, 0, val_len as u32);
+            dst_s.seg[dst_off + REC_HEADER_BYTES..dst_off + REC_HEADER_BYTES + val_len]
+                .copy_from_slice(&src_s.seg[src_vstart..src_vstart + val_len]);
+            dst_s.write_off += stride as u32;
+            dst_s.live_bytes += stride as u32;
+        }
+        self.total_live_bytes += stride;
+        self.total_used_bytes += stride;
+        (
+            NonZeroU32::new((dst_seg_idx as u32) + 1).unwrap(),
+            dst_off as u32,
+            val_len as u32,
+        )
+    }
+
+    /// Overwrite an existing same-length `OldValue::Arena` slot in place from an Entry's value.
+    fn overwrite_old_in_place_from_existing(
+        &mut self,
+        dst_seg_id: NonZeroU32,
+        dst_off: u32,
+        src_seg_id: NonZeroU32,
+        src_off: u32,
+        src_key_len: u16,
+        len: usize,
+    ) -> bool {
+        if dst_seg_id.get() == LARGE_SEG_ID || src_seg_id.get() == LARGE_SEG_ID {
+            return false;
+        }
+        let src_seg_idx = (src_seg_id.get() - 1) as usize;
+        let dst_seg_idx = (dst_seg_id.get() - 1) as usize;
+        let src_vstart = src_off as usize + REC_HEADER_BYTES + usize::from(src_key_len);
+        let dst_vstart = dst_off as usize + REC_HEADER_BYTES;
+        if src_seg_idx == dst_seg_idx {
+            let s = &mut self.segments[dst_seg_idx].as_mut().unwrap().seg;
+            s.copy_within(src_vstart..src_vstart + len, dst_vstart);
+        } else if src_seg_idx < dst_seg_idx {
+            let (left, right) = self.segments.split_at_mut(dst_seg_idx);
+            let src_s = &left[src_seg_idx].as_ref().unwrap().seg;
+            let dst_s = &mut right[0].as_mut().unwrap().seg;
+            dst_s[dst_vstart..dst_vstart + len]
+                .copy_from_slice(&src_s[src_vstart..src_vstart + len]);
+        } else {
+            let (left, right) = self.segments.split_at_mut(src_seg_idx);
+            let dst_s = &mut left[dst_seg_idx].as_mut().unwrap().seg;
+            let src_s = &right[0].as_ref().unwrap().seg;
+            dst_s[dst_vstart..dst_vstart + len]
+                .copy_from_slice(&src_s[src_vstart..src_vstart + len]);
+        }
+        true
+    }
+
+    #[inline]
+    fn free_record(&mut self, seg_id: NonZeroU32, off: u32) {
+        if seg_id.get() == LARGE_SEG_ID {
+            self.large_items[off as usize] = None;
+            self.free_large_ids.push(off);
+            return;
+        }
+        let seg_idx = seg_id.get() - 1;
+        let o = off as usize;
+        let (stride, became_empty) = {
+            let s = self.segments[seg_idx as usize].as_mut().unwrap();
+            debug_assert_ne!(read_u32_le(&s.seg, o), OWNER_DEAD);
+            let klen = read_u16_le(&s.seg, o + 4) as usize;
+            let vlen = read_u32_le(&s.seg, o + 8) as usize;
+            let stride = align4(REC_HEADER_BYTES + klen + vlen);
+            write_u32_le(&mut s.seg, o, OWNER_DEAD);
+            s.live_bytes -= stride as u32;
+            (stride, s.live_bytes == 0)
+        };
+        self.total_live_bytes -= stride;
+
+        if became_empty {
+            if self.fresh_head == Some(seg_idx) {
+                // Active fresh head is completely empty: rewind write_off to 0 for instant reuse.
+                let s = self.segments[seg_idx as usize].as_mut().unwrap();
+                self.total_used_bytes -= s.write_off as usize;
+                s.write_off = 0;
+            } else if self.survivor_head == Some(seg_idx) {
+                // Drop empty survivor head immediately so idle survivor segments never stay pinned.
+                self.survivor_head = None;
+                self.drop_segment(seg_idx);
+            } else {
+                // Closed segment is 100% dead: return immediately to SegmentPool with 0 memcpy!
+                self.drop_segment(seg_idx);
+            }
         }
     }
+
+    fn drop_segment(&mut self, seg_idx: u32) {
+        if let Some(s) = self.segments[seg_idx as usize].take() {
+            debug_assert_eq!(s.live_bytes, 0);
+            self.total_used_bytes -= s.write_off as usize;
+            self.seg_count -= 1;
+            self.free_seg_ids.push(seg_idx);
+            // `s.seg` drops here, returning the 64 KiB segment to `SegmentPool`.
+        }
+    }
+
+    fn take_victim_segment(&mut self, seg_idx: u32) -> ShardSegment {
+        debug_assert_ne!(self.fresh_head, Some(seg_idx));
+        debug_assert_ne!(self.survivor_head, Some(seg_idx));
+        let s = self.segments[seg_idx as usize].take().unwrap();
+        self.total_used_bytes -= s.write_off as usize;
+        self.total_live_bytes -= s.live_bytes as usize;
+        self.seg_count -= 1;
+        self.free_seg_ids.push(seg_idx);
+        s
+    }
+
+    /// Pick the highest cost-benefit closed segment to clean:
+    /// `score = ((dead_bytes * age_weight) / (live_bytes + 4096))`.
+    ///
+    /// Uses per-segment utilization thresholds (no shard-wide gate, so cold survivor segments
+    /// never block cleaning dead fresh segments):
+    /// - Foreground (`background == false`): `< 50%` live (guarantees `<= 1.0x` copy WA).
+    /// - Background (`background == true`): `< 65%` live (reclaims dead fresh and sparse heads
+    ///   while leaving densely packed survivor segments undisturbed).
+    fn pick_victim_segment(&self, background: bool) -> Option<u32> {
+        let active_heads =
+            usize::from(self.fresh_head.is_some()) + usize::from(self.survivor_head.is_some());
+        if self.seg_count <= active_heads {
+            return None;
+        }
+
+        let max_live_pct: u64 = if background { 65 } else { 50 };
+        let mut best_idx: Option<u32> = None;
+        let mut best_score = 0u64;
+        for (i, slot) in self.segments.iter().enumerate() {
+            let idx = i as u32;
+            if self.fresh_head == Some(idx) || self.survivor_head == Some(idx) {
+                continue;
+            }
+            let Some(s) = slot.as_ref() else {
+                continue;
+            };
+            if s.write_off == 0 {
+                continue;
+            }
+            if (s.live_bytes as u64) * 100 >= (s.write_off as u64) * max_live_pct {
+                continue;
+            }
+            let dead = (s.write_off - s.live_bytes) as u64;
+            let age = self.seq.saturating_sub(s.created_seq).max(1);
+            let age_weight = if s.is_survivor {
+                age
+            } else {
+                age.saturating_mul(2)
+            };
+            let score =
+                dead.saturating_mul(age_weight).saturating_mul(1024) / (s.live_bytes as u64 + 4096);
+            if score > best_score {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+        best_idx
+    }
+
+    /// Release empty active heads and close heavily fragmented (`< 25%` live) active heads during
+    /// background GC so the cleaner rescues their survivors and frees the 64 KiB segments.
+    fn maybe_close_sparse_heads(&mut self) {
+        if let Some(idx) = self.fresh_head {
+            let (live, woff) = {
+                let s = self.segments[idx as usize].as_ref().unwrap();
+                (s.live_bytes, s.write_off)
+            };
+            if live == 0 {
+                self.fresh_head = None;
+                self.drop_segment(idx);
+            } else if woff >= (SEGMENT_BYTES / 2) as u32 && live.saturating_mul(4) < woff {
+                self.fresh_head = None;
+            }
+        }
+        if let Some(idx) = self.survivor_head {
+            let (live, woff) = {
+                let s = self.segments[idx as usize].as_ref().unwrap();
+                (s.live_bytes, s.write_off)
+            };
+            if live == 0 {
+                self.survivor_head = None;
+                self.drop_segment(idx);
+            } else if woff >= (SEGMENT_BYTES / 2) as u32 && live.saturating_mul(4) < woff {
+                self.survivor_head = None;
+            }
+        }
+    }
+
+    /// Release all empty segments and shrink metadata vectors when the shard has zero live items.
+    fn release_if_empty(&mut self) {
+        debug_assert_eq!(self.total_live_bytes, 0);
+        if let Some(idx) = self.fresh_head.take() {
+            self.drop_segment(idx);
+        }
+        if let Some(idx) = self.survivor_head.take() {
+            self.drop_segment(idx);
+        }
+        debug_assert_eq!(self.seg_count, 0);
+        self.segments.clear();
+        self.segments.shrink_to(0);
+        self.free_seg_ids.clear();
+        self.free_seg_ids.shrink_to(0);
+        self.large_items.clear();
+        self.large_items.shrink_to(0);
+        self.free_large_ids.clear();
+        self.free_large_ids.shrink_to(0);
+    }
+}
+
+enum OldValue {
+    /// Historical removal tombstone (or empty pooled slot).
+    Tombstone,
+    /// Small historical value stored inline (zero arena/heap allocation).
+    Inline {
+        len: u8,
+        buf: [u8; INLINE_OLD_VAL_BYTES],
+    },
+    /// Medium/large historical value stored in `ShardArena` (or `large_items` if `LARGE_SEG_ID`).
+    Arena {
+        seg_id: NonZeroU32,
+        off: u32,
+        len: u32,
+    },
 }
 
 struct OldVersion {
@@ -104,12 +663,13 @@ const ENTRY_FLAG_IN_DIRTY_LIST: u8 = 1 << 1;
 struct Entry {
     hash: u64,
     lsn: u64,
-    /// Contiguous `[key (0..key_len) | latest_value (key_len..)]`. When `ENTRY_FLAG_REMOVED` is
-    /// set, holds `[key]` (value bytes stripped).
-    kv: Box<[u8]>,
     /// Index into `ShardTable::old_versions` for the strictly descending-LSN chain
     /// (`prev.lsn < self.lsn`), or `NO_OLD_VERSION` if none.
     prev: u32,
+    /// 1-based segment index in `ShardArena::segments` (or `LARGE_SEG_ID`).
+    seg_id: NonZeroU32,
+    /// Byte offset inside the segment (or index into `ShardArena::large_items`).
+    off: u32,
     key_len: u16,
     tag: u8,
     /// Bitflags (`ENTRY_FLAG_REMOVED`, `ENTRY_FLAG_IN_DIRTY_LIST`).
@@ -117,23 +677,6 @@ struct Entry {
 }
 
 impl Entry {
-    #[inline]
-    fn new(hash: u64, lsn: u64, tag: u8, key: &[u8], val: &[u8]) -> Self {
-        assert!(key.len() <= u16::MAX as usize, "key_len exceeds u16::MAX");
-        let mut buf = Vec::with_capacity(key.len() + val.len());
-        buf.extend_from_slice(key);
-        buf.extend_from_slice(val);
-        Self {
-            hash,
-            lsn,
-            kv: buf.into_boxed_slice(),
-            prev: NO_OLD_VERSION,
-            key_len: key.len() as u16,
-            tag,
-            flags: 0,
-        }
-    }
-
     #[inline(always)]
     fn is_removed(&self) -> bool {
         (self.flags & ENTRY_FLAG_REMOVED) != 0
@@ -162,44 +705,6 @@ impl Entry {
         }
     }
 
-    #[inline(always)]
-    fn key(&self) -> &[u8] {
-        &self.kv[..self.key_len as usize]
-    }
-
-    #[inline(always)]
-    fn latest_tagged(&self) -> Option<(u8, &[u8])> {
-        if self.is_removed() {
-            None
-        } else {
-            Some((self.tag, &self.kv[self.key_len as usize..]))
-        }
-    }
-
-    #[inline]
-    fn set_kv_value(&mut self, val: &[u8]) {
-        let klen = self.key_len as usize;
-        if !self.is_removed() && self.kv.len() - klen == val.len() {
-            self.kv[klen..].copy_from_slice(val);
-        } else {
-            let mut buf = Vec::with_capacity(klen + val.len());
-            buf.extend_from_slice(&self.kv[..klen]);
-            buf.extend_from_slice(val);
-            self.kv = buf.into_boxed_slice();
-        }
-        self.set_removed(false);
-    }
-
-    #[inline]
-    fn strip_value_to_key(&mut self) {
-        let klen = self.key_len as usize;
-        if self.kv.len() > klen {
-            self.kv = self.kv[..klen].to_vec().into_boxed_slice();
-        }
-        self.tag = 0;
-        self.set_removed(true);
-    }
-
     #[inline]
     fn needs_gc(&self) -> bool {
         self.is_removed() || self.prev != NO_OLD_VERSION
@@ -225,12 +730,12 @@ struct ShardTable {
     old_versions: Vec<OldVersion>,
     /// Freelist of recycled indices into `old_versions`.
     free_old: Vec<u32>,
-    /// Total `Vec<u8>` heap capacity currently retained inside `free_old` slots.
-    pooled_heap_bytes: usize,
+    /// Per-shard 64 KiB segmented payload arena (live entries + >32B historical values).
+    arena: ShardArena,
 }
 
 impl ShardTable {
-    fn with_capacity(target_items: usize, shard_shift: u32) -> Self {
+    fn with_capacity(target_items: usize, shard_shift: u32, pool: Arc<SegmentPool>) -> Self {
         let min_slots = target_items
             .checked_mul(8)
             .and_then(|n| (n / 7).checked_add(1))
@@ -239,6 +744,7 @@ impl ShardTable {
             .max(MIN_SHARD_CAP)
             .checked_next_power_of_two()
             .expect("shard table power-of-two capacity overflow");
+        assert!(cap < (OWNER_OLD_BIT as usize), "shard slot index overflow");
         Self {
             ctrl: vec![CTRL_EMPTY; cap],
             slots: (0..cap).map(|_| None).collect(),
@@ -251,26 +757,46 @@ impl ShardTable {
             oldest_dirty_lsn: u64::MAX,
             old_versions: Vec::new(),
             free_old: Vec::new(),
-            pooled_heap_bytes: 0,
+            arena: ShardArena::new(pool),
+        }
+    }
+
+    #[inline(always)]
+    fn entry_key<'a>(&'a self, e: &Entry) -> &'a [u8] {
+        self.arena.get_key_slice(e.seg_id, e.off, e.key_len)
+    }
+
+    #[inline(always)]
+    fn latest_tagged<'a>(&'a self, e: &Entry) -> Option<(u8, &'a [u8])> {
+        if e.is_removed() {
+            None
+        } else {
+            Some((e.tag, self.arena.get_val_slice(e.seg_id, e.off, e.key_len)))
         }
     }
 
     /// Return `(tag, value_slice)` for the newest version with `version.lsn < view_lsn`,
     /// or `None` if absent or removed at `view_lsn`.
     #[inline]
-    fn version_at<'a>(&'a self, e: &'a Entry, view_lsn: u64) -> Option<(u8, &'a [u8])> {
+    fn version_at<'a>(&'a self, e: &Entry, view_lsn: u64) -> Option<(u8, &'a [u8])> {
         if e.lsn < view_lsn {
             return if e.is_removed() {
                 None
             } else {
-                Some((e.tag, &e.kv[e.key_len as usize..]))
+                Some((e.tag, self.arena.get_val_slice(e.seg_id, e.off, e.key_len)))
             };
         }
         let mut cur = e.prev;
         while cur != NO_OLD_VERSION {
             let node = &self.old_versions[cur as usize];
             if node.lsn < view_lsn {
-                return node.value.as_slice().map(|v| (node.tag, v));
+                return match &node.value {
+                    OldValue::Tombstone => None,
+                    OldValue::Inline { len, buf } => Some((node.tag, &buf[..usize::from(*len)])),
+                    OldValue::Arena { seg_id, off, len } => {
+                        Some((node.tag, self.arena.get_old_slice(*seg_id, *off, *len)))
+                    }
+                };
             }
             cur = node.prev;
         }
@@ -288,23 +814,23 @@ impl ShardTable {
         n
     }
 
-    /// Pop a recycled `OldVersion` slot (preserving any pooled `Vec<u8>` buffer) or extend the slab.
     #[inline]
     fn alloc_old_version(&mut self, lsn: u64, tag: u8, prev: u32) -> u32 {
         debug_assert_ne!(lsn, OLD_SLOT_FREE_LSN);
         if let Some(slot_idx) = self.free_old.pop() {
             let node = &mut self.old_versions[slot_idx as usize];
             debug_assert_eq!(node.lsn, OLD_SLOT_FREE_LSN);
-            if let OldValue::Heap(ref v) = node.value {
-                self.pooled_heap_bytes -= v.capacity();
-            }
+            debug_assert!(matches!(node.value, OldValue::Tombstone));
             node.lsn = lsn;
             node.tag = tag;
             node.prev = prev;
             slot_idx
         } else {
             let idx = self.old_versions.len();
-            assert!(idx < NO_OLD_VERSION as usize, "old_versions slab overflow");
+            assert!(
+                idx < (OWNER_OLD_BIT - 1) as usize,
+                "old_versions slab overflow"
+            );
             self.old_versions.push(OldVersion {
                 lsn,
                 prev,
@@ -320,9 +846,129 @@ impl ShardTable {
         recycle_old_slot(
             &mut self.old_versions,
             &mut self.free_old,
-            &mut self.pooled_heap_bytes,
+            &mut self.arena,
             slot_idx,
         );
+    }
+
+    /// Snapshot an entry's current value into `self.old_versions[old_idx].value` (either inline
+    /// for `<= 32B` or in `self.arena` for `> 32B`), freeing any replaced arena buffer on `old_idx`.
+    fn store_entry_val_into_old_version(
+        &mut self,
+        old_idx: u32,
+        src_seg_id: NonZeroU32,
+        src_off: u32,
+        src_key_len: u16,
+    ) {
+        let val_len = self.arena.get_val_len(src_seg_id, src_off, src_key_len);
+        if val_len <= INLINE_OLD_VAL_BYTES {
+            let old_val = std::mem::replace(
+                &mut self.old_versions[old_idx as usize].value,
+                OldValue::Tombstone,
+            );
+            if let OldValue::Arena { seg_id, off, .. } = old_val {
+                self.arena.free_record(seg_id, off);
+            }
+            let mut buf = [0u8; INLINE_OLD_VAL_BYTES];
+            let src = self.arena.get_val_slice(src_seg_id, src_off, src_key_len);
+            buf[..val_len].copy_from_slice(src);
+            self.old_versions[old_idx as usize].value = OldValue::Inline {
+                len: val_len as u8,
+                buf,
+            };
+            return;
+        }
+
+        // Fast path: reuse existing same-length Arena OldValue in place.
+        if let OldValue::Arena { seg_id, off, len } = self.old_versions[old_idx as usize].value
+            && len as usize == val_len
+            && self.arena.overwrite_old_in_place_from_existing(
+                seg_id,
+                off,
+                src_seg_id,
+                src_off,
+                src_key_len,
+                val_len,
+            )
+        {
+            return;
+        }
+
+        let prev_val = std::mem::replace(
+            &mut self.old_versions[old_idx as usize].value,
+            OldValue::Tombstone,
+        );
+        if let OldValue::Arena { seg_id, off, .. } = prev_val {
+            self.arena.free_record(seg_id, off);
+        }
+        let (new_seg_id, new_off, new_len) = self.arena.alloc_old_from_existing(
+            OWNER_OLD_BIT | old_idx,
+            src_seg_id,
+            src_off,
+            src_key_len,
+        );
+        self.old_versions[old_idx as usize].value = OldValue::Arena {
+            seg_id: new_seg_id,
+            off: new_off,
+            len: new_len,
+        };
+    }
+
+    /// Clean up to `max_victims` fragmented closed segments under the shard write lock,
+    /// copying surviving records into `survivor_head` and returning empty segments to `SegmentPool`.
+    fn clean_fragmented_segments(&mut self, max_victims: usize, background: bool) {
+        for _ in 0..max_victims {
+            let Some(victim_idx) = self.arena.pick_victim_segment(background) else {
+                break;
+            };
+            let victim = self.arena.take_victim_segment(victim_idx);
+            let victim_seg_id = victim_idx + 1;
+            let limit = victim.write_off as usize;
+            let mut off = 0usize;
+            let mut copied_bytes = 0u32;
+
+            while off < limit {
+                let owner = read_u32_le(&victim.seg, off);
+                let klen = read_u16_le(&victim.seg, off + 4) as usize;
+                let vlen = read_u32_le(&victim.seg, off + 8) as usize;
+                let stride = align4(REC_HEADER_BYTES + klen + vlen);
+
+                if owner != OWNER_DEAD {
+                    let kstart = off + REC_HEADER_BYTES;
+                    let vstart = kstart + klen;
+                    let key_slice = &victim.seg[kstart..vstart];
+                    let val_slice = &victim.seg[vstart..vstart + vlen];
+                    let (new_seg_id, new_off) =
+                        self.arena.alloc_record(owner, key_slice, val_slice, true);
+
+                    if (owner & OWNER_OLD_BIT) == 0 {
+                        let e = self.slots[owner as usize].as_mut().unwrap();
+                        debug_assert_eq!(e.seg_id.get(), victim_seg_id);
+                        debug_assert_eq!(e.off, off as u32);
+                        e.seg_id = new_seg_id;
+                        e.off = new_off;
+                    } else {
+                        let old_idx = (owner & !OWNER_OLD_BIT) as usize;
+                        let node = &mut self.old_versions[old_idx];
+                        debug_assert!(matches!(
+                            node.value,
+                            OldValue::Arena { seg_id, off: o, .. }
+                                if seg_id.get() == victim_seg_id && o == off as u32
+                        ));
+                        node.value = OldValue::Arena {
+                            seg_id: new_seg_id,
+                            off: new_off,
+                            len: vlen as u32,
+                        };
+                    }
+                    copied_bytes += stride as u32;
+                    self.arena.relocated_bytes += stride as u64;
+                }
+                off += stride;
+            }
+            debug_assert_eq!(copied_bytes, victim.live_bytes);
+            // `victim` drops here -> returns 64 KiB segment to `SegmentPool`.
+        }
     }
 
     #[inline(always)]
@@ -344,7 +990,7 @@ impl ShardTable {
             if c == h2
                 && let Some(ref e) = self.slots[idx]
                 && e.hash == hash
-                && e.key() == key
+                && self.entry_key(e) == key
             {
                 return Some(idx);
             }
@@ -391,6 +1037,10 @@ impl ShardTable {
     }
 
     fn rehash_to(&mut self, new_cap: usize) {
+        assert!(
+            new_cap < (OWNER_OLD_BIT as usize),
+            "shard slot index overflow"
+        );
         let mut new_ctrl = vec![CTRL_EMPTY; new_cap];
         let mut new_slots: Vec<Option<Entry>> = (0..new_cap).map(|_| None).collect();
         let mask = new_cap - 1;
@@ -401,6 +1051,7 @@ impl ShardTable {
             while new_ctrl[idx] != CTRL_EMPTY {
                 idx = (idx + 1) & mask;
             }
+            self.arena.set_owner(entry.seg_id, entry.off, idx as u32);
             new_ctrl[idx] = h2;
             new_slots[idx] = Some(entry);
         }
@@ -408,6 +1059,48 @@ impl ShardTable {
         self.ctrl = new_ctrl;
         self.slots = new_slots;
         self.used = self.occupied;
+    }
+
+    /// Update an entry's payload in place (when `!was_removed` and value length matches) or
+    /// allocate a new segment record and free the old one.
+    #[inline]
+    fn set_entry_value(&mut self, slot_idx: usize, key: &[u8], val: &[u8]) {
+        let (old_seg_id, old_off, key_len, was_removed) = {
+            let e = self.slots[slot_idx].as_ref().unwrap();
+            (e.seg_id, e.off, e.key_len, e.is_removed())
+        };
+        if !was_removed
+            && self
+                .arena
+                .overwrite_in_place(old_seg_id, old_off, key_len, val)
+        {
+            return;
+        }
+        let (new_seg_id, new_off) = self.arena.alloc_record(slot_idx as u32, key, val, false);
+        self.arena.free_record(old_seg_id, old_off);
+        let e = self.slots[slot_idx].as_mut().unwrap();
+        e.seg_id = new_seg_id;
+        e.off = new_off;
+        e.set_removed(false);
+    }
+
+    /// Replace an entry's payload with a key-only tombstone record.
+    #[inline]
+    fn strip_entry_to_tombstone(&mut self, slot_idx: usize, key: &[u8]) {
+        let (old_seg_id, old_off, key_len) = {
+            let e = self.slots[slot_idx].as_ref().unwrap();
+            (e.seg_id, e.off, e.key_len)
+        };
+        if self.arena.get_val_len(old_seg_id, old_off, key_len) > 0 {
+            let (new_seg_id, new_off) = self.arena.alloc_record(slot_idx as u32, key, &[], false);
+            self.arena.free_record(old_seg_id, old_off);
+            let e = self.slots[slot_idx].as_mut().unwrap();
+            e.seg_id = new_seg_id;
+            e.off = new_off;
+        }
+        let e = self.slots[slot_idx].as_mut().unwrap();
+        e.tag = 0;
+        e.set_removed(true);
     }
 
     /// Insert or update a key at `write_lsn`.
@@ -425,6 +1118,7 @@ impl ShardTable {
         fast_gc_safe_lsn: u64,
         recovery_mode: bool,
     ) -> bool {
+        assert!(key.len() <= u16::MAX as usize, "key_len exceeds u16::MAX");
         self.maybe_rehash();
 
         let mask = self.ctrl.len() - 1;
@@ -439,10 +1133,23 @@ impl ShardTable {
                 if first_tombstone.is_none() {
                     self.used += 1;
                 }
+                let (seg_id, off) = self.arena.alloc_record(target as u32, key, val, false);
                 self.ctrl[target] = h2;
-                self.slots[target] = Some(Entry::new(hash, write_lsn, tag, key, val));
+                self.slots[target] = Some(Entry {
+                    hash,
+                    lsn: write_lsn,
+                    prev: NO_OLD_VERSION,
+                    seg_id,
+                    off,
+                    key_len: key.len() as u16,
+                    tag,
+                    flags: 0,
+                });
                 self.occupied += 1;
                 self.live_len += 1;
+                if self.arena.take_clean_hint() {
+                    self.clean_fragmented_segments(1, false);
+                }
                 return false;
             }
             if c == CTRL_TOMBSTONE {
@@ -452,7 +1159,7 @@ impl ShardTable {
             } else if c == h2
                 && let Some(ref e) = self.slots[idx]
                 && e.hash == hash
-                && e.key() == key
+                && self.entry_key(e) == key
             {
                 let was_removed = e.is_removed();
                 if was_removed {
@@ -462,23 +1169,26 @@ impl ShardTable {
 
                 // Recovery or same-epoch overwrite: mutate head in place without pushing history.
                 if recovery_mode || e.lsn == write_lsn {
+                    self.set_entry_value(idx, key, val);
                     let e = self.slots[idx].as_mut().unwrap();
                     e.lsn = write_lsn;
                     e.tag = tag;
-                    e.set_kv_value(val);
+                    if self.arena.take_clean_hint() {
+                        self.clean_fragmented_segments(1, false);
+                    }
                     return false;
                 }
 
                 // Cross-epoch overwrite (`e.lsn < write_lsn`): preserve previous committed head in `prev`.
-                // Fast in-place reuse: if `e.lsn < fast_gc_safe_lsn` (strict `<`), every active
-                // and future view stops at `e`, so `e.prev` is guaranteed dead and reusable!
-                let prev_idx = self.slots[idx].as_ref().unwrap().prev;
-                let can_reuse_prev = self.slots[idx].as_ref().unwrap().lsn < fast_gc_safe_lsn
-                    && prev_idx != NO_OLD_VERSION;
+                let (old_lsn, old_tag, old_prev, old_seg_id, old_off, old_key_len) = {
+                    let e = self.slots[idx].as_ref().unwrap();
+                    (e.lsn, e.tag, e.prev, e.seg_id, e.off, e.key_len)
+                };
+                let can_reuse_prev = old_lsn < fast_gc_safe_lsn && old_prev != NO_OLD_VERSION;
 
                 if can_reuse_prev {
-                    let mut cur = self.old_versions[prev_idx as usize].prev;
-                    self.old_versions[prev_idx as usize].prev = NO_OLD_VERSION;
+                    let mut cur = self.old_versions[old_prev as usize].prev;
+                    self.old_versions[old_prev as usize].prev = NO_OLD_VERSION;
                     while cur != NO_OLD_VERSION {
                         let next = self.old_versions[cur as usize].prev;
                         self.retained_count -= 1;
@@ -486,33 +1196,40 @@ impl ShardTable {
                         cur = next;
                     }
 
-                    let e = self.slots[idx].as_mut().unwrap();
-                    let dead_prev = &mut self.old_versions[prev_idx as usize];
-                    dead_prev.lsn = e.lsn;
-                    dead_prev.tag = if was_removed { 0 } else { e.tag };
+                    let dead_prev = &mut self.old_versions[old_prev as usize];
+                    dead_prev.lsn = old_lsn;
+                    dead_prev.tag = if was_removed { 0 } else { old_tag };
                     if was_removed {
-                        dead_prev.value = OldValue::Tombstone;
+                        let prev_val = std::mem::replace(&mut dead_prev.value, OldValue::Tombstone);
+                        if let OldValue::Arena { seg_id, off, .. } = prev_val {
+                            self.arena.free_record(seg_id, off);
+                        }
                     } else {
-                        dead_prev.value.set_from_slice(&e.kv[e.key_len as usize..]);
+                        self.store_entry_val_into_old_version(
+                            old_prev,
+                            old_seg_id,
+                            old_off,
+                            old_key_len,
+                        );
                     }
-                    e.set_kv_value(val);
+                    self.set_entry_value(idx, key, val);
+                    let e = self.slots[idx].as_mut().unwrap();
                     e.lsn = write_lsn;
                     e.tag = tag;
                 } else {
-                    let (old_lsn, old_tag, old_prev) = {
-                        let e = self.slots[idx].as_ref().unwrap();
-                        (e.lsn, if was_removed { 0 } else { e.tag }, e.prev)
-                    };
-                    let new_prev_idx = self.alloc_old_version(old_lsn, old_tag, old_prev);
-                    let e = self.slots[idx].as_mut().unwrap();
-                    let node = &mut self.old_versions[new_prev_idx as usize];
-                    if was_removed {
-                        node.value = OldValue::Tombstone;
-                    } else {
-                        node.value.set_from_slice(&e.kv[e.key_len as usize..]);
+                    let eff_tag = if was_removed { 0 } else { old_tag };
+                    let new_prev_idx = self.alloc_old_version(old_lsn, eff_tag, old_prev);
+                    if !was_removed {
+                        self.store_entry_val_into_old_version(
+                            new_prev_idx,
+                            old_seg_id,
+                            old_off,
+                            old_key_len,
+                        );
                     }
+                    self.set_entry_value(idx, key, val);
+                    let e = self.slots[idx].as_mut().unwrap();
                     e.prev = new_prev_idx;
-                    e.set_kv_value(val);
                     e.lsn = write_lsn;
                     e.tag = tag;
                     self.retained_count += 1;
@@ -526,6 +1243,9 @@ impl ShardTable {
                 }
                 if write_lsn < self.oldest_dirty_lsn {
                     self.oldest_dirty_lsn = write_lsn;
+                }
+                if self.arena.take_clean_hint() {
+                    self.clean_fragmented_segments(1, false);
                 }
                 return was_empty && !self.dirty_hashes.is_empty();
             }
@@ -543,6 +1263,7 @@ impl ShardTable {
 
         if recovery_mode {
             if let Some(old) = self.slots[idx].take() {
+                self.arena.free_record(old.seg_id, old.off);
                 self.ctrl[idx] = CTRL_TOMBSTONE;
                 self.occupied -= 1;
                 if !old.is_removed() {
@@ -561,7 +1282,8 @@ impl ShardTable {
         };
 
         if erase_immediately {
-            self.slots[idx] = None;
+            let old = self.slots[idx].take().unwrap();
+            self.arena.free_record(old.seg_id, old.off);
             self.ctrl[idx] = CTRL_TOMBSTONE;
             self.occupied -= 1;
             self.live_len -= 1;
@@ -573,20 +1295,18 @@ impl ShardTable {
 
         let same_epoch = self.slots[idx].as_ref().unwrap().lsn == write_lsn;
         if same_epoch {
-            self.slots[idx].as_mut().unwrap().strip_value_to_key();
+            self.strip_entry_to_tombstone(idx, key);
         } else {
-            let (old_lsn, old_tag, old_prev) = {
+            let (old_lsn, old_tag, old_prev, old_seg_id, old_off, old_key_len) = {
                 let e = self.slots[idx].as_ref().unwrap();
-                (e.lsn, e.tag, e.prev)
+                (e.lsn, e.tag, e.prev, e.seg_id, e.off, e.key_len)
             };
             let new_prev_idx = self.alloc_old_version(old_lsn, old_tag, old_prev);
+            self.store_entry_val_into_old_version(new_prev_idx, old_seg_id, old_off, old_key_len);
+            self.strip_entry_to_tombstone(idx, key);
             let e = self.slots[idx].as_mut().unwrap();
-            self.old_versions[new_prev_idx as usize]
-                .value
-                .set_from_slice(&e.kv[e.key_len as usize..]);
             e.prev = new_prev_idx;
             e.lsn = write_lsn;
-            e.strip_value_to_key();
             self.retained_count += 1;
         }
 
@@ -599,15 +1319,13 @@ impl ShardTable {
         if write_lsn < self.oldest_dirty_lsn {
             self.oldest_dirty_lsn = write_lsn;
         }
+        if self.arena.take_clean_hint() {
+            self.clean_fragmented_segments(1, false);
+        }
         was_empty && !self.dirty_hashes.is_empty()
     }
 
     /// Prune dead `OldVersion` nodes and dead committed tombstones for all queued `dirty_hashes`.
-    ///
-    /// Pruned `OldVersion` slots are returned to `self.free_old` for zero-alloc reuse. When
-    /// `is_background` is true (background GC), excess slab/buffer capacity above the shard's
-    /// warm budget is trimmed once all `OldVersion` slots in the shard are free (and empty shards
-    /// release all pooled memory).
     ///
     /// Returns `(retained_removed, still_dirty)`.
     fn prune_dirty(
@@ -618,6 +1336,8 @@ impl ShardTable {
     ) -> (usize, bool) {
         if self.dirty_hashes.is_empty() {
             if is_background {
+                self.arena.maybe_close_sparse_heads();
+                self.clean_fragmented_segments(usize::MAX, true);
                 self.trim_pools_if_idle();
             }
             return (0, false);
@@ -648,13 +1368,14 @@ impl ShardTable {
                         active_views,
                         &mut self.old_versions,
                         &mut self.free_old,
-                        &mut self.pooled_heap_bytes,
+                        &mut self.arena,
                     );
                     retained_removed += dropped;
                     self.retained_count -= dropped;
 
                     if e.is_removed() && e.prev == NO_OLD_VERSION && e.lsn < gc_committed {
-                        self.slots[idx] = None;
+                        let old = self.slots[idx].take().unwrap();
+                        self.arena.free_record(old.seg_id, old.off);
                         self.ctrl[idx] = CTRL_TOMBSTONE;
                         self.occupied -= 1;
                         self.retained_count -= 1;
@@ -681,6 +1402,8 @@ impl ShardTable {
         self.dirty_hashes.truncate(write);
         self.oldest_dirty_lsn = next_oldest;
         if is_background {
+            self.arena.maybe_close_sparse_heads();
+            self.clean_fragmented_segments(usize::MAX, true);
             self.trim_pools_if_idle();
         }
         let still_dirty = !self.dirty_hashes.is_empty();
@@ -695,7 +1418,7 @@ impl ShardTable {
             self.free_old.clear();
             self.free_old.shrink_to(0);
             self.dirty_hashes.shrink_to(0);
-            self.pooled_heap_bytes = 0;
+            self.arena.release_if_empty();
             return;
         }
 
@@ -704,11 +1427,7 @@ impl ShardTable {
             MAX_WARM_OLD_VERSIONS_PER_SHARD,
         );
         if self.free_old.len() == self.old_versions.len() && self.old_versions.len() > warm_cap {
-            for node in self.old_versions.drain(warm_cap..) {
-                if let OldValue::Heap(v) = node.value {
-                    self.pooled_heap_bytes -= v.capacity();
-                }
-            }
+            self.old_versions.truncate(warm_cap);
             self.old_versions.shrink_to(warm_cap);
             self.free_old.clear();
             self.free_old.extend(0..warm_cap as u32);
@@ -721,26 +1440,13 @@ impl ShardTable {
                     .last()
                     .is_some_and(|n| n.lsn == OLD_SLOT_FREE_LSN)
             {
-                if let Some(node) = self.old_versions.pop()
-                    && let OldValue::Heap(v) = node.value
-                {
-                    self.pooled_heap_bytes -= v.capacity();
-                }
+                self.old_versions.pop();
             }
             let new_len = self.old_versions.len();
             if new_len < orig_len {
                 self.old_versions.shrink_to(new_len);
                 self.free_old.retain(|&idx| (idx as usize) < new_len);
                 self.free_old.shrink_to(self.free_old.len().max(warm_cap));
-            }
-            if self.free_old.len() > warm_cap && self.pooled_heap_bytes > 0 {
-                for &idx in &self.free_old {
-                    let node = &mut self.old_versions[idx as usize];
-                    if let OldValue::Heap(ref v) = node.value {
-                        self.pooled_heap_bytes -= v.capacity();
-                        node.value = OldValue::Tombstone;
-                    }
-                }
             }
         }
         if self.dirty_hashes.len() <= warm_cap
@@ -754,7 +1460,10 @@ impl ShardTable {
         self.slots
             .iter()
             .filter_map(|s| s.as_ref())
-            .filter_map(|e| e.latest_tagged().map(|(tag, val)| (e.key(), tag, val)))
+            .filter_map(|e| {
+                self.latest_tagged(e)
+                    .map(|(tag, val)| (self.entry_key(e), tag, val))
+            })
     }
 
     fn iter_at(&self, view_lsn: u64) -> impl Iterator<Item = (&[u8], u8, &[u8])> {
@@ -763,7 +1472,7 @@ impl ShardTable {
             .filter_map(|s| s.as_ref())
             .filter_map(move |e| {
                 self.version_at(e, view_lsn)
-                    .map(|(tag, val)| (e.key(), tag, val))
+                    .map(|(tag, val)| (self.entry_key(e), tag, val))
             })
     }
 }
@@ -772,28 +1481,16 @@ impl ShardTable {
 fn recycle_old_slot(
     old_versions: &mut [OldVersion],
     free_old: &mut Vec<u32>,
-    pooled_heap_bytes: &mut usize,
+    arena: &mut ShardArena,
     slot_idx: u32,
 ) {
     let node = &mut old_versions[slot_idx as usize];
     debug_assert_ne!(node.lsn, OLD_SLOT_FREE_LSN);
     node.lsn = OLD_SLOT_FREE_LSN;
     node.prev = NO_OLD_VERSION;
-    match &mut node.value {
-        OldValue::Heap(v) => {
-            let cap = v.capacity();
-            if cap <= MAX_RECYCLED_VAL_CAP
-                && pooled_heap_bytes.saturating_add(cap) <= MAX_POOLED_HEAP_BYTES_PER_SHARD
-            {
-                v.clear();
-                *pooled_heap_bytes += cap;
-            } else {
-                node.value = OldValue::Tombstone;
-            }
-        }
-        OldValue::Inline { .. } | OldValue::Tombstone => {
-            node.value = OldValue::Tombstone;
-        }
+    let prev_val = std::mem::replace(&mut node.value, OldValue::Tombstone);
+    if let OldValue::Arena { seg_id, off, .. } = prev_val {
+        arena.free_record(seg_id, off);
     }
     free_old.push(slot_idx);
 }
@@ -807,7 +1504,7 @@ fn prune_chain(
     active_views: &[u64],
     old_versions: &mut [OldVersion],
     free_old: &mut Vec<u32>,
-    pooled_heap_bytes: &mut usize,
+    arena: &mut ShardArena,
 ) -> usize {
     let mut dropped = 0usize;
     let mut prev_link_idx: Option<u32> = None;
@@ -827,7 +1524,7 @@ fn prune_chain(
                 None => *head_prev = next,
                 Some(p) => old_versions[p as usize].prev = next,
             }
-            recycle_old_slot(old_versions, free_old, pooled_heap_bytes, cur);
+            recycle_old_slot(old_versions, free_old, arena, cur);
             dropped += 1;
             cur = next;
         }
@@ -855,13 +1552,18 @@ impl ShardedMap {
     pub fn new(lock_shards: usize, initial_buckets: usize) -> Result<Self> {
         assert!(lock_shards.is_power_of_two() && lock_shards > 0);
         let hasher = SipHasher24::new_random()?;
+        let pool = SegmentPool::new();
         let shard_shift = lock_shards.trailing_zeros();
         let per_shard_items = initial_buckets / lock_shards;
 
         let mut shards = Vec::with_capacity(lock_shards);
         for _ in 0..lock_shards {
             shards.push(ShardSlot {
-                lock: RwLock::new(ShardTable::with_capacity(per_shard_items, shard_shift)),
+                lock: RwLock::new(ShardTable::with_capacity(
+                    per_shard_items,
+                    shard_shift,
+                    Arc::clone(&pool),
+                )),
                 live_len: AtomicUsize::new(0),
                 retained: AtomicUsize::new(0),
             });
@@ -916,7 +1618,6 @@ impl ShardedMap {
         let bit = 1u64 << (shard_idx % 64);
         self.dirty_shards[word].fetch_or(bit, Ordering::Release);
     }
-
     // --- Latest (uncommitted-inclusive) reads for Database ---
 
     #[inline]
@@ -931,7 +1632,7 @@ impl ShardedMap {
         let table = self.shards[idx].lock.read().unwrap();
         table
             .get_entry(hash, key)
-            .and_then(|e| e.latest_tagged().map(|(t, v)| (t, v.to_vec())))
+            .and_then(|e| table.latest_tagged(e).map(|(t, v)| (t, v.to_vec())))
     }
 
     #[inline]
@@ -944,7 +1645,10 @@ impl ShardedMap {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
-        if let Some((tag, val)) = table.get_entry(hash, key).and_then(|e| e.latest_tagged()) {
+        if let Some((tag, val)) = table
+            .get_entry(hash, key)
+            .and_then(|e| table.latest_tagged(e))
+        {
             out.clear();
             out.extend_from_slice(val);
             Some(tag)
@@ -969,7 +1673,7 @@ impl ShardedMap {
         let table = self.shards[idx].lock.read().unwrap();
         table
             .get_entry(hash, key)
-            .and_then(|e| e.latest_tagged().map(|(t, v)| f(t, v)))
+            .and_then(|e| table.latest_tagged(e).map(|(t, v)| f(t, v)))
     }
 
     #[inline]
@@ -1473,6 +2177,30 @@ impl ShardedMap {
         total_reclaimed
     }
 
+    /// Arena observability for tests:
+    /// `(checked_out_segments, mapped_chunks, total_live_bytes, total_used_bytes, relocated_bytes)`.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn arena_stats(&self) -> (usize, usize, usize, usize, u64) {
+        let mut live = 0usize;
+        let mut used = 0usize;
+        let mut relocated = 0u64;
+        for slot in &self.shards {
+            let t = slot.lock.read().unwrap();
+            live += t.arena.total_live_bytes;
+            used += t.arena.total_used_bytes;
+            relocated += t.arena.relocated_bytes;
+        }
+        let pool = Arc::clone(&self.shards[0].lock.read().unwrap().arena.pool);
+        (
+            pool.checked_out_segments(),
+            pool.mapped_chunks(),
+            live,
+            used,
+            relocated,
+        )
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     fn debug_total_old_versions(&self) -> usize {
@@ -1541,58 +2269,58 @@ impl<'a> ShardWriteGuard<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn free_versions_reuses_value_buffer_pointer() {
-        let mut shard = ShardTable::with_capacity(16, 0);
-        let h1 = 0x1111_2222_3333_4444u64;
-        let h2 = 0x5555_6666_7777_8888u64;
-        let v1 = vec![0xAAu8; 128];
-        let v2 = vec![0xBBu8; 128];
-
-        // Epoch 0 -> 1 overwrite creates an OldVersion holding heap-backed `v1` (> INLINE_OLD_VAL_BYTES).
-        shard.put(h1, 0, b"k1", &v1, 0, 0, false);
-        shard.put(h1, 0, b"k1", &v2, 1, 1, false);
-        let idx1 = shard.find_slot(h1, b"k1").unwrap();
-        let prev_idx = shard.slots[idx1].as_ref().unwrap().prev;
-        let orig_ptr = match &shard.old_versions[prev_idx as usize].value {
-            OldValue::Heap(v) => v.as_ptr(),
-            _ => panic!("expected heap OldValue for 128-byte value"),
-        };
-
-        // Background GC (`is_background = true`) retains the warm slot and its pooled Vec buffer.
-        let (reclaimed, _) = shard.prune_dirty(2, &[], true);
-        assert_eq!(reclaimed, 1);
-        assert_eq!(shard.free_old.len(), 1);
-        assert!(shard.pooled_heap_bytes >= 128);
-        let pooled_idx = shard.free_old[0] as usize;
-        match &shard.old_versions[pooled_idx].value {
-            OldValue::Heap(v) => assert_eq!(v.as_ptr(), orig_ptr),
-            _ => panic!("expected pooled heap Vec to remain intact"),
-        }
-
-        // Next cross-epoch overwrite on a different key pops and reuses that exact Vec buffer.
-        shard.put(h2, 0, b"k2", &v1, 2, 2, false);
-        shard.put(h2, 0, b"k2", &v2, 3, 3, false);
-        assert!(shard.free_old.is_empty());
-        assert_eq!(shard.pooled_heap_bytes, 0);
-        let idx2 = shard.find_slot(h2, b"k2").unwrap();
-        let reused_idx = shard.slots[idx2].as_ref().unwrap().prev as usize;
-        match &shard.old_versions[reused_idx].value {
-            OldValue::Heap(v) => {
-                assert_eq!(v.as_ptr(), orig_ptr);
-                assert_eq!(v.as_slice(), v1.as_slice());
-            }
-            _ => panic!("expected reused heap OldValue"),
-        }
+    fn test_shard() -> ShardTable {
+        ShardTable::with_capacity(16, 0, SegmentPool::new())
     }
 
     #[test]
-    fn small_old_values_store_inline_and_idle_trim_reclaims_excess_and_empty_shards() {
-        assert!(std::mem::size_of::<Option<Entry>>() <= 40);
-        assert!(std::mem::size_of::<OldVersion>() <= 64);
+    fn entry_and_old_version_layout_sizes() {
+        assert_eq!(std::mem::size_of::<Option<Entry>>(), 32);
+        assert!(std::mem::size_of::<OldVersion>() <= 56);
+    }
 
-        let mut shard = ShardTable::with_capacity(16, 0);
-        // 16-byte balance value lives inline in OldVersion (zero Vec heap alloc).
+    #[test]
+    fn same_size_overwrite_updates_in_place_without_segment_growth() {
+        let mut shard = test_shard();
+        let h1 = 0x1111_2222_3333_4444u64;
+        let bal1 = [0xAAu8; 16];
+        let bal2 = [0xBBu8; 16];
+        shard.put(h1, 1, b"acct", &bal1, 0, 0, false);
+        let used_after_insert = shard.arena.total_used_bytes;
+        let idx = shard.find_slot(h1, b"acct").unwrap();
+        let (seg0, off0) = {
+            let e = shard.slots[idx].as_ref().unwrap();
+            (e.seg_id, e.off)
+        };
+
+        // Cross-epoch same-size overwrite keeps 16B history inline and updates Entry in place.
+        shard.put(h1, 2, b"acct", &bal2, 1, 0, false);
+        assert_eq!(shard.arena.total_used_bytes, used_after_insert);
+        let e = shard.slots[idx].as_ref().unwrap();
+        assert_eq!((e.seg_id, e.off), (seg0, off0));
+        assert_eq!(shard.latest_tagged(e), Some((2, bal2.as_slice())));
+        assert_eq!(shard.version_at(e, 1), Some((1, bal1.as_slice())));
+
+        // >32B same-size `can_reuse_prev` fast path overwrites OldValue::Arena in place.
+        let h2 = 0x5555_6666_7777_8888u64;
+        let big1 = [0x11u8; 64];
+        let big2 = [0x22u8; 64];
+        let big3 = [0x33u8; 64];
+        shard.put(h2, 1, b"wide", &big1, 0, 0, false);
+        shard.put(h2, 2, b"wide", &big2, 1, 0, false);
+        let used_after_lsn1 = shard.arena.total_used_bytes;
+        shard.put(h2, 3, b"wide", &big3, 2, 2, false);
+        assert_eq!(shard.arena.total_used_bytes, used_after_lsn1);
+        let idx2 = shard.find_slot(h2, b"wide").unwrap();
+        let e2 = shard.slots[idx2].as_ref().unwrap();
+        assert_eq!(shard.latest_tagged(e2), Some((3, big3.as_slice())));
+        assert_eq!(shard.version_at(e2, 2), Some((2, big2.as_slice())));
+    }
+
+    #[test]
+    fn small_old_values_store_inline_and_idle_trim_reclaims_segments() {
+        let pool = SegmentPool::new();
+        let mut shard = ShardTable::with_capacity(16, 0, Arc::clone(&pool));
         let bal1 = [0x11u8; 16];
         let bal2 = [0x22u8; 16];
         let h1 = 0x1001u64;
@@ -1604,10 +2332,7 @@ mod tests {
             shard.old_versions[prev_idx].value,
             OldValue::Inline { len: 16, .. }
         ));
-        assert_eq!(shard.pooled_heap_bytes, 0);
 
-        // Spike 200 historical versions on a 1-key shard, then background-prune with no views.
-        // Slab must shrink back down to MIN_WARM_OLD_VERSIONS_PER_SHARD (64).
         for lsn in 2..202u64 {
             shard.put(h1, 1, b"acct1", &bal1, lsn, 0, false);
         }
@@ -1618,27 +2343,97 @@ mod tests {
         assert_eq!(shard.old_versions.len(), MIN_WARM_OLD_VERSIONS_PER_SHARD);
         assert_eq!(shard.free_old.len(), MIN_WARM_OLD_VERSIONS_PER_SHARD);
 
-        // Deleting the last key and background-pruning releases all pooled memory.
+        // Deleting the last key and background-pruning releases all segments back to SegmentPool.
         shard.remove(h1, b"acct1", 300, false);
         let (_, still_dirty) = shard.prune_dirty(301, &[], true);
         assert!(!still_dirty);
         assert_eq!(shard.live_len, 0);
+        assert_eq!(shard.arena.seg_count, 0);
+        assert_eq!(pool.checked_out_segments(), 0);
         assert!(shard.old_versions.is_empty());
-        assert_eq!(shard.old_versions.capacity(), 0);
         assert!(shard.free_old.is_empty());
-        assert_eq!(shard.pooled_heap_bytes, 0);
+    }
+
+    #[test]
+    fn bimodal_cleaner_compacts_fragmented_segments_and_updates_entries_and_old_versions() {
+        let pool = SegmentPool::new();
+        let mut shard = ShardTable::with_capacity(64, 0, Arc::clone(&pool));
+
+        // Fill ~8 segments (512 KiB) with 1 KiB values across 480 keys, leaving a pinned OldVersion
+        // on key 0 so we also test relocating an Arena OldVersion!
+        let val_a = vec![0x41u8; 1024];
+        let val_b = vec![0x42u8; 1024];
+        for i in 0..480u64 {
+            let k = format!("key-{i:04}");
+            shard.put(0x1000 + i, 1, k.as_bytes(), &val_a, 0, 0, false);
+        }
+        // Overwrite key-0000 at LSN 2 so its LSN 0 1 KiB value lives in OldValue::Arena for view 2.
+        // Delete 90% of keys at LSN 1 (before view 2) so they are fully dead and erased under
+        // gc_committed = 3, active_views = &[2], leaving fragmented segments.
+        for i in 0..480u64 {
+            if i % 10 != 0 {
+                let k = format!("key-{i:04}");
+                shard.remove(0x1000 + i, k.as_bytes(), 1, false);
+            }
+        }
+        shard.put(0x1000, 2, b"key-0000", &val_b, 2, 0, false);
+        assert!(shard.arena.seg_count >= 4);
+
+        let segs_before = shard.arena.seg_count;
+        // Prune with active view at LSN 2 so key-0000's Arena OldVersion stays live across cleaning!
+        let _ = shard.prune_dirty(3, &[2], true);
+
+        assert!(shard.arena.seg_count < segs_before);
+        assert!(shard.arena.relocated_bytes > 0);
+        assert!(shard.arena.survivor_head.is_some());
+
+        // Verify every surviving key and the pinned Arena OldVersion survived relocation intact.
+        for i in 0..480u64 {
+            let k = format!("key-{i:04}");
+            let slot = shard.find_slot(0x1000 + i, k.as_bytes());
+            if i % 10 == 0 {
+                let e = shard.slots[slot.unwrap()].as_ref().unwrap();
+                if i == 0 {
+                    assert_eq!(shard.latest_tagged(e), Some((2, val_b.as_slice())));
+                    assert_eq!(shard.version_at(e, 2), Some((1, val_a.as_slice())));
+                } else {
+                    assert_eq!(shard.latest_tagged(e), Some((1, val_a.as_slice())));
+                }
+            } else {
+                assert!(slot.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn large_items_above_32kib_use_fallback_and_free_cleanly() {
+        let mut shard = test_shard();
+        let big1 = vec![0x55u8; MAX_SEGMENT_RECORD_BYTES + 1024];
+        let big2 = vec![0x66u8; MAX_SEGMENT_RECORD_BYTES + 2048];
+        let h = 0x7777u64;
+
+        shard.put(h, 9, b"big-key", &big1, 0, 0, false);
+        shard.put(h, 10, b"big-key", &big2, 1, 0, false);
+        let idx = shard.find_slot(h, b"big-key").unwrap();
+        let e = shard.slots[idx].as_ref().unwrap();
+        assert_eq!(e.seg_id.get(), LARGE_SEG_ID);
+        assert_eq!(shard.latest_tagged(e), Some((10, big2.as_slice())));
+        assert_eq!(shard.version_at(e, 1), Some((9, big1.as_slice())));
+
+        let _ = shard.prune_dirty(2, &[], true);
+        shard.remove(h, b"big-key", 2, false);
+        let _ = shard.prune_dirty(3, &[], true);
+        assert_eq!(shard.live_len, 0);
+        assert!(shard.arena.large_items.is_empty());
     }
 
     #[test]
     fn version_reuse_and_free_versions_overwrite_stale_tags() {
-        let mut shard = ShardTable::with_capacity(16, 0);
+        let mut shard = test_shard();
         let h1 = 0x1111_2222_3333_4444u64;
         let h2 = 0x5555_6666_7777_8888u64;
         let h3 = 0x9999_AAAA_BBBB_CCCCu64;
 
-        // 1. `can_reuse_prev` path: build a 2-node prev chain on k1 (tags 11, 22, head 33),
-        //    then overwrite at write_lsn=3 with fast_gc_safe_lsn=3 (> head lsn 2).
-        //    `dead_prev` must adopt head's old tag (33) and recycle the tail node (tag 11).
         shard.put(h1, 11, b"k1", b"v0", 0, 0, false);
         shard.put(h1, 22, b"k1", b"v1", 1, 0, false);
         shard.put(h1, 33, b"k1", b"v2", 2, 0, false);
@@ -1647,35 +2442,29 @@ mod tests {
         assert_eq!(shard.free_old.len(), 1);
         let idx1 = shard.find_slot(h1, b"k1").unwrap();
         let e1 = shard.slots[idx1].as_ref().unwrap();
-        assert_eq!(e1.latest_tagged(), Some((44, b"v3".as_slice())));
+        assert_eq!(shard.latest_tagged(e1), Some((44, b"v3".as_slice())));
         assert_eq!(shard.version_at(e1, 3), Some((33, b"v2".as_slice())));
         assert_eq!(shard.old_versions[e1.prev as usize].prev, NO_OLD_VERSION);
 
-        // 2. Popping from `free_old` (which held stale tag 11) must overwrite tag with 0 on an
-        //    untagged overwrite.
         shard.put(h2, 0, b"k2", b"plain-v0", 2, 0, false);
         shard.put(h2, 77, b"k2", b"tagged-v1", 3, 0, false);
         assert!(shard.free_old.is_empty());
         let idx2 = shard.find_slot(h2, b"k2").unwrap();
         let e2 = shard.slots[idx2].as_ref().unwrap();
-        assert_eq!(e2.latest_tagged(), Some((77, b"tagged-v1".as_slice())));
+        assert_eq!(shard.latest_tagged(e2), Some((77, b"tagged-v1".as_slice())));
         assert_eq!(shard.version_at(e2, 3), Some((0, b"plain-v0".as_slice())));
 
-        // 3. Recycle a non-zero tagged OldVersion into `free_old`, then verify
-        //    tombstone reuse clears its tag and value when k3 is deleted and reinserted.
         shard.put(h3, 99, b"k3", b"live", 0, 0, false);
         shard.put(h3, 88, b"k3", b"live2", 1, 0, false);
         let (reclaimed, _) = shard.prune_dirty(2, &[], false);
         assert!(reclaimed >= 1);
         assert!(!shard.free_old.is_empty());
 
-        // Cross-epoch remove on k3 pushes head (tag 88), then reinsert at LSN 3 pushes a
-        // tombstone popped from `free_old` (must read as None at LSN 3, tag=0).
         shard.remove(h3, b"k3", 2, false);
         shard.put(h3, 55, b"k3", b"reborn", 3, 0, false);
         let idx3 = shard.find_slot(h3, b"k3").unwrap();
         let e3 = shard.slots[idx3].as_ref().unwrap();
-        assert_eq!(e3.latest_tagged(), Some((55, b"reborn".as_slice())));
+        assert_eq!(shard.latest_tagged(e3), Some((55, b"reborn".as_slice())));
         assert_eq!(shard.version_at(e3, 3), None);
         assert_eq!(shard.old_versions[e3.prev as usize].tag, 0);
         assert_eq!(shard.version_at(e3, 2), Some((88, b"live2".as_slice())));
@@ -1686,7 +2475,7 @@ mod tests {
         let handle = std::thread::Builder::new()
             .stack_size(128 * 1024)
             .spawn(|| {
-                let mut shard = ShardTable::with_capacity(16, 0);
+                let mut shard = test_shard();
                 let h = 0xDEAD_BEEF_u64;
                 shard.put(h, 0, b"deep", &[0u8; 16], 0, 0, false);
                 for lsn in 1..8_000u64 {
@@ -1698,124 +2487,70 @@ mod tests {
         handle.join().unwrap();
     }
 
-    fn actual_pooled_heap_bytes(shard: &ShardTable) -> usize {
-        shard
-            .free_old
-            .iter()
-            .map(|&idx| match &shard.old_versions[idx as usize].value {
-                OldValue::Heap(v) => v.capacity(),
-                _ => 0,
-            })
-            .sum()
-    }
-
     #[test]
-    fn old_value_boundaries_heap_caps_and_transitions_track_pooled_bytes() {
-        let mut shard = ShardTable::with_capacity(16, 0);
-        let h1 = 0x1010u64;
-        let h2 = 0x2020u64;
-
-        // 0-byte value (Inline len 0, distinct from Tombstone None), 32-byte Inline, 33-byte Heap.
+    fn old_value_boundaries_and_rehash_preserve_arena_owners() {
+        let mut shard = test_shard();
         let empty = b"";
         let exact32 = [0x32u8; INLINE_OLD_VAL_BYTES];
         let over33 = [0x33u8; INLINE_OLD_VAL_BYTES + 1];
-        let oversized = vec![0x99u8; MAX_RECYCLED_VAL_CAP + 1];
 
+        let h1 = 0x1010u64;
         shard.put(h1, 1, b"k", empty, 0, 0, false);
         shard.put(h1, 2, b"k", &exact32, 1, 0, false);
         shard.put(h1, 3, b"k", &over33, 2, 0, false);
-        shard.put(h1, 4, b"k", &oversized, 3, 0, false);
-        shard.put(h1, 5, b"k", b"final", 4, 0, false);
+        shard.put(h1, 4, b"k", b"final", 3, 0, false);
+
+        // Trigger multiple rehashes while keys and Arena OldVersions are live, then delete
+        // most keys and clean so `rehash_to`'s `set_owner` updates are verified under relocation.
+        let pad1k = vec![0x61u8; 1024];
+        for i in 0..120u64 {
+            let k = format!("rehash-{i}");
+            shard.put(0x5000 + i, 1, k.as_bytes(), &pad1k, 4, 0, false);
+        }
+        for i in 0..100u64 {
+            let k = format!("rehash-{i}");
+            shard.remove(0x5000 + i, k.as_bytes(), 5, false);
+        }
+        let (reclaimed, still_dirty) = shard.prune_dirty(6, &[], true);
+        assert!(reclaimed >= 3);
+        assert!(!still_dirty);
+        assert!(shard.arena.relocated_bytes > 0);
 
         let idx = shard.find_slot(h1, b"k").unwrap();
         let e = shard.slots[idx].as_ref().unwrap();
-        assert_eq!(shard.version_at(e, 1), Some((1, empty.as_slice())));
-        assert_eq!(shard.version_at(e, 2), Some((2, exact32.as_slice())));
-        assert_eq!(shard.version_at(e, 3), Some((3, over33.as_slice())));
-        assert_eq!(shard.version_at(e, 4), Some((4, oversized.as_slice())));
-        assert_eq!(shard.version_at(e, 5), Some((5, b"final".as_slice())));
-
-        // Verify Inline vs Heap storage for 0/32/33-byte versions.
-        let n3 = e.prev as usize;
-        let n2 = shard.old_versions[n3].prev as usize;
-        let n1 = shard.old_versions[n2].prev as usize;
-        let n0 = shard.old_versions[n1].prev as usize;
-        assert!(matches!(
-            shard.old_versions[n0].value,
-            OldValue::Inline { len: 0, .. }
-        ));
-        assert!(matches!(
-            shard.old_versions[n1].value,
-            OldValue::Inline { len: 32, .. }
-        ));
-        assert!(matches!(shard.old_versions[n2].value, OldValue::Heap(_)));
-        assert!(matches!(shard.old_versions[n3].value, OldValue::Heap(_)));
-
-        // Pruning drops the >MAX_RECYCLED_VAL_CAP buffer immediately, keeps the 33B Heap buffer.
-        let (reclaimed, still_dirty) = shard.prune_dirty(5, &[], false);
-        assert_eq!(reclaimed, 4);
-        assert!(!still_dirty);
-        assert_eq!(shard.pooled_heap_bytes, actual_pooled_heap_bytes(&shard));
-        assert!(shard.pooled_heap_bytes > INLINE_OLD_VAL_BYTES);
-        assert!(shard.pooled_heap_bytes < MAX_RECYCLED_VAL_CAP);
-
-        // Popping Heap-bearing slots and overwriting with Inline and Tombstone decrements
-        // pooled_heap_bytes cleanly to 0.
-        shard.put(h2, 1, b"k2", b"small", 5, 0, false);
-        for lsn in 6..12u64 {
-            shard.put(h2, 1, b"k2", b"small2", lsn, 0, false);
+        assert_eq!(shard.latest_tagged(e), Some((4, b"final".as_slice())));
+        for i in 100..120u64 {
+            let k = format!("rehash-{i}");
+            let s = shard.find_slot(0x5000 + i, k.as_bytes()).unwrap();
+            let entry = shard.slots[s].as_ref().unwrap();
+            assert_eq!(shard.latest_tagged(entry), Some((1, pad1k.as_slice())));
         }
-        assert_eq!(shard.pooled_heap_bytes, actual_pooled_heap_bytes(&shard));
-        assert_eq!(shard.pooled_heap_bytes, 0);
-
-        // Enforce MAX_POOLED_HEAP_BYTES_PER_SHARD ceiling when recycling many 1 KiB buffers.
-        let buf1k = vec![0x42u8; 1024];
-        for lsn in 20..80u64 {
-            shard.put(h2, 1, b"k2", &buf1k, lsn, 0, false);
-        }
-        let _ = shard.prune_dirty(100, &[], false);
-        assert_eq!(shard.pooled_heap_bytes, actual_pooled_heap_bytes(&shard));
-        assert!(shard.pooled_heap_bytes <= MAX_POOLED_HEAP_BYTES_PER_SHARD);
-
-        // Background trim draining excess Heap slots preserves exact pooled_heap_bytes accounting.
-        let _ = shard.prune_dirty(100, &[], true);
-        assert_eq!(shard.old_versions.len(), MIN_WARM_OLD_VERSIONS_PER_SHARD);
-        assert_eq!(shard.pooled_heap_bytes, actual_pooled_heap_bytes(&shard));
     }
 
     #[test]
     fn prune_dirty_in_place_compaction_selective_views_and_suffix_trim() {
-        let mut shard = ShardTable::with_capacity(16, 0);
+        let mut shard = test_shard();
         let h_pinned = 0xAAA1u64;
         let h_spike = 0xBBB2u64;
         let buf512 = vec![0x77u8; 512];
 
-        // Pin an early OldVersion at slot 0 on h_pinned (LSNs 0, 1, 2, 3 -> view at LSN 2 needs LSN 1).
         shard.put(h_pinned, 1, b"pin", b"p0", 0, 0, false);
         shard.put(h_pinned, 2, b"pin", b"p1", 1, 0, false);
         shard.put(h_pinned, 3, b"pin", b"p2", 2, 0, false);
         shard.put(h_pinned, 4, b"pin", b"p3", 3, 0, false);
 
-        // Spike 80 OldVersions on h_spike (higher slab indices, all above view 2) with 512B Heap values.
         shard.put(h_spike, 1, b"spike", &buf512, 10, 0, false);
         for lsn in 11..=90u64 {
             shard.put(h_spike, 1, b"spike", &buf512, lsn, 0, false);
         }
-        assert!(shard.old_versions.len() > 80);
 
-        // Also fill dirty_hashes with > 2*warm_cap entries (all above view 2) so we exercise dirty_hashes shrink.
         for i in 0..80u64 {
             let h = 0xC000 + i;
             let k = format!("d-{i}");
             shard.put(h, 0, k.as_bytes(), b"a", 10, 0, false);
             shard.put(h, 0, k.as_bytes(), b"b", 11, 0, false);
         }
-        assert!(shard.dirty_hashes.capacity() > MIN_WARM_OLD_VERSIONS_PER_SHARD * 2);
 
-        // Selective prune with active_views = &[2]:
-        // - h_pinned keeps LSN 1 (for view 2) and prunes LSN 0 (tail) and LSN 2 (head prev -> prev_link_idx == None).
-        // - h_spike and d-* are fully pruned; trailing free suffix trims old_versions back down
-        //   even though h_pinned still holds a live OldVersion at a low index!
         let (reclaimed, still_dirty) = shard.prune_dirty(100, &[2], true);
         assert!(reclaimed >= 80);
         assert!(still_dirty);
@@ -1827,7 +2562,6 @@ mod tests {
                     MAX_WARM_OLD_VERSIONS_PER_SHARD
                 )
         );
-        assert_eq!(shard.pooled_heap_bytes, actual_pooled_heap_bytes(&shard));
 
         let idx_pin = shard.find_slot(h_pinned, b"pin").unwrap();
         let e_pin = shard.slots[idx_pin].as_ref().unwrap();
@@ -1835,12 +2569,109 @@ mod tests {
         assert_eq!(shard.version_at(e_pin, 2), Some((2, b"p1".as_slice())));
         assert_eq!(shard.version_at(e_pin, 100), Some((4, b"p3".as_slice())));
 
-        // Once view 2 releases, h_pinned drains completely and dirty_hashes becomes empty.
         let (reclaimed2, still_dirty2) = shard.prune_dirty(100, &[], true);
         assert_eq!(reclaimed2, 1);
         assert!(!still_dirty2);
         assert!(shard.dirty_hashes.is_empty());
         assert_eq!(shard.free_old.len(), shard.old_versions.len());
-        assert_eq!(shard.pooled_heap_bytes, actual_pooled_heap_bytes(&shard));
+    }
+
+    #[test]
+    fn background_gc_cleans_more_than_eight_fragmented_segments_in_one_sweep() {
+        let pool = SegmentPool::new();
+        let mut shard = ShardTable::with_capacity(64, 0, Arc::clone(&pool));
+        let val = vec![0x33u8; 4096];
+
+        // Fill ~14 segments (64 KiB each, ~15 4 KiB records per segment) across 210 keys.
+        for i in 0..210u64 {
+            let k = format!("seg-{i:04}");
+            shard.put(0x2000 + i, 1, k.as_bytes(), &val, 0, 0, false);
+        }
+        assert!(shard.arena.seg_count >= 13);
+
+        // Delete 90% of keys at LSN 1 so >10 segments become heavily fragmented.
+        for i in 0..210u64 {
+            if i % 10 != 0 {
+                let k = format!("seg-{i:04}");
+                shard.remove(0x2000 + i, k.as_bytes(), 1, false);
+            }
+        }
+        let (_, still_dirty) = shard.prune_dirty(2, &[], true);
+        assert!(!still_dirty);
+        // All ~21 surviving 4 KiB records (~86 KiB total) compact into <= 3 segments in one pass.
+        assert!(shard.arena.seg_count <= 3);
+        assert!(shard.arena.pick_victim_segment(true).is_none());
+
+        for i in 0..210u64 {
+            let k = format!("seg-{i:04}");
+            let slot = shard.find_slot(0x2000 + i, k.as_bytes());
+            if i % 10 == 0 {
+                let e = shard.slots[slot.unwrap()].as_ref().unwrap();
+                assert_eq!(shard.latest_tagged(e), Some((1, val.as_slice())));
+            } else {
+                assert!(slot.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn bimodal_cold_survivors_do_not_block_cleaning_dead_fresh_segments_or_sparse_survivor_head() {
+        let pool = SegmentPool::new();
+        let mut shard = ShardTable::with_capacity(64, 0, Arc::clone(&pool));
+        let cold_val = vec![0x11u8; 4096];
+        let hot_val = vec![0x22u8; 4096];
+
+        // Build ~10 densely packed cold segments (150 x 4 KiB = ~600 KiB live).
+        for i in 0..150u64 {
+            let k = format!("cold-{i:04}");
+            shard.put(0x3000 + i, 1, k.as_bytes(), &cold_val, 0, 0, false);
+        }
+        // Add 2 segments of hot keys (30 x 4 KiB) then delete 28 of them so those fresh
+        // segments are >90% dead even though shard-wide live ratio stays >85%.
+        for i in 0..30u64 {
+            let k = format!("hot-{i:04}");
+            shard.put(0x4000 + i, 2, k.as_bytes(), &hot_val, 1, 0, false);
+        }
+        for i in 0..28u64 {
+            let k = format!("hot-{i:04}");
+            shard.remove(0x4000 + i, k.as_bytes(), 2, false);
+        }
+        let segs_before = shard.arena.seg_count;
+        let _ = shard.prune_dirty(3, &[], true);
+        // Dead fresh segments are cleaned even with 85%+ shard-wide cold utilization.
+        assert!(shard.arena.seg_count < segs_before);
+        assert!(shard.arena.pick_victim_segment(true).is_none());
+
+        // Now exercise sparse `survivor_head`: put 45 x 4 KiB records across ~3 segments, delete
+        // 2 out of every 3 keys (leaving ~33% live per segment) so the cleaner rescues ~10 keys
+        // (~40 KiB) into `survivor_head`, then delete 9 of those surviving keys so `survivor_head`
+        // has write_off >= 32 KiB and <25% live.
+        let mut shard2 = ShardTable::with_capacity(64, 0, Arc::clone(&pool));
+        for i in 0..45u64 {
+            let k = format!("s-{i:04}");
+            shard2.put(0x5000 + i, 1, k.as_bytes(), &hot_val, 0, 0, false);
+        }
+        for i in 0..45u64 {
+            if i % 3 != 0 {
+                let k = format!("s-{i:04}");
+                shard2.remove(0x5000 + i, k.as_bytes(), 1, false);
+            }
+        }
+        let _ = shard2.prune_dirty(2, &[], true);
+        assert!(shard2.arena.survivor_head.is_some());
+
+        // Delete 13 of the 15 surviving keys -> sparse survivor_head (<25% live, write_off >= 32 KiB).
+        for i in (0..39u64).step_by(3) {
+            let k = format!("s-{i:04}");
+            shard2.remove(0x5000 + i, k.as_bytes(), 2, false);
+        }
+        let _ = shard2.prune_dirty(3, &[], true);
+        assert_eq!(shard2.arena.seg_count, 1);
+        for &keep in &[39u64, 42u64] {
+            let k = format!("s-{keep:04}");
+            let idx = shard2.find_slot(0x5000 + keep, k.as_bytes()).unwrap();
+            let e = shard2.slots[idx].as_ref().unwrap();
+            assert_eq!(shard2.latest_tagged(e), Some((1, hot_val.as_slice())));
+        }
     }
 }

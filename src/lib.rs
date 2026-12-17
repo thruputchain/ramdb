@@ -57,6 +57,7 @@
 
 #![warn(missing_docs)]
 
+pub(crate) mod arena;
 #[cfg(test)]
 mod crash_sim;
 pub mod crc32c;
@@ -172,6 +173,16 @@ impl Config {
         if self.initial_buckets > (1usize << 32) {
             return Err(Error::invalid(
                 "initial_buckets exceeds supported limit (2^32)",
+            ));
+        }
+        let per_shard_items = self.initial_buckets / self.lock_shards;
+        let per_shard_slots = per_shard_items
+            .checked_mul(8)
+            .and_then(|n| (n / 7).checked_add(1))
+            .and_then(|n| n.max(16).checked_next_power_of_two());
+        if per_shard_slots.is_none_or(|cap| cap >= (1usize << 31)) {
+            return Err(Error::invalid(
+                "initial_buckets / lock_shards exceeds per-shard slot limit",
             ));
         }
         if self.max_item_bytes <= 24 || self.max_item_bytes > format::MAX_CHUNK_BYTES {

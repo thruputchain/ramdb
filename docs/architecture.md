@@ -36,7 +36,7 @@ This document describes the architecture, lock hierarchy, durability and failure
 To prevent deadlocks, locks are always acquired in the following strict partial orders:
 
 1. **Write path (handoff, never held simultaneously in reverse):**
-   `WriteHead[h]` → `Shard[s].write()` (then `WriteHead[h]` is dropped before mutating the shard).
+   `WriteHead[h]` → `Shard[s].write()` (then `WriteHead[h]` is dropped before mutating the shard) → `SegmentPool.state` (leaf lock, never held across OS `mmap`/`madvise`/`munmap` syscalls).
 2. **WAL queue:**
    `WriteHead[h]` → `wal::Shared.queue_mu` (and `wal::Shared.free_bufs` when sealing a chunk). `sync()` drains all `WriteHead`s after all `Writer`s have ended (enforced statically by consuming `Epoch<'_>`), then acquires `queue_mu`.
 3. **MVCC GC:**
@@ -60,38 +60,24 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 - **macOS sync mode:** `Config::full_fsync` defaults to `true` (`fcntl(F_FULLFSYNC)`) on macOS for power-loss durability. Set `full_fsync: false` for plain `fsync(2)` when benchmarking. Ignored on Linux (`fdatasync(2)`).
 - **Empty keys:** Rejected on write and during recovery (`Error::InvalidArgument` / `Error::Corruption`).
 
-## In-Memory Table (`src/map.rs`)
+## In-Memory Table (`src/map.rs`, `src/arena.rs`)
 
 - **Single-hash routing:** Each key is hashed once with keyed SipHash-2-4 (random 128-bit OS entropy key generated on open). Low bits select the shard; middle bits index the open-addressed table; top 7 bits form a 1-byte `ctrl` fingerprint (`0x80..=0xFF`, 64 tags per cache line; `0x00` = empty, `0x01` = deleted slot).
-- **Single contiguous allocation:** Each live `Entry` stores `key || value` in one `Box<[u8]>`. Same-size overwrites copy in place with zero heap allocations.
+- **Compact 32-byte `Option<Entry>` slots:** Each `Entry` uses a `NonZeroU32` segment handle niche so `Option<Entry>` stays 32 bytes (two entries per cache line). Payloads (`<= 32 KiB`) live in shard-owned 64 KiB `Segment`s with a 12-byte self-describing header (`owner`, `key_len`, `val_len`). Rare larger items (`> 32 KiB`, up to the 4 MiB recovery limit) use dedicated fallback allocations.
+- **Zero-alloc same-size overwrites:** Same-size overwrites copy directly in place inside the segment with zero allocation and zero cleaner traffic.
 - **No global atomic contention on writes:** Per-shard `live_len` and `retained` mirrors live on each `ShardSlot` (mirroring `ShardTable::retained_count`) and are stored relaxed under the shard write lock.
-- **Per-shard version slab and inline history:** Each shard stores `OldVersion` nodes in a flat indexed slab (`Vec<OldVersion>` + `u32` free list) rather than individually boxed nodes. Historical values up to 32 bytes live inline inside `OldVersion` with zero heap allocation, larger values reuse pooled `Vec<u8>` buffers (up to 4 KiB each, capped at 16 KiB/shard), and background GC retains a bounded warm pool while trimming excess spike capacity and emptying idle shards.
+- **Per-shard version slab and inline history:** Each shard stores `OldVersion` nodes in a flat indexed slab (`Vec<OldVersion>` + `u32` free list) rather than individually boxed nodes. Historical values up to 32 bytes live inline inside `OldVersion` with zero arena/heap allocation; larger historical values (`33B..=32 KiB`) live in the same shard-owned 64 KiB segments so both live items and MVCC history bypass `glibc` `malloc`.
 - **Flat slab drop:** Because `OldVersion` chains are indexed into a flat `Vec<OldVersion>`, dropping an arbitrarily long version chain on a small thread stack never recurses.
+- **Bimodal cost-benefit segment cleaning (`fresh_head` vs `survivor_head`):** Variable-size writes bump-allocate from `fresh_head`. When a closed segment reaches `live_bytes == 0` (or `survivor_head` empties), it returns to the shared `SegmentPool` immediately with zero copying. Otherwise, incremental cost-benefit cleaning (`((dead_bytes * age_weight) / (live_bytes + 4096))`) rescues live records from fragmented closed segments (`< 50%` live on foreground rollover, `< 65%` live during background GC) into `survivor_head`, separating long-lived cold survivors from short-lived fresh writes and returning empty 64 KiB segments to the pool under the shard write lock (safe without EBR or hazard pointers because readers only borrow under `ShardSlot.lock.read()`).
 
-### Why Safe `ShardTable` Instead of an Unsafe Moving Slab?
-
-The original C++ `ramdb` uses an `mmap`-backed moving slab allocator with a parallel background compactor. Benchmarking our 100% safe `ShardTable` on both Apple M4 Max and Linux AMD EPYC 9554 (64c/128t) showed:
-- Lower RSS than C++ `ramdb` under `qualify` and `churn` without pre-reserving >1 GiB virtual arenas.
-- Linear read scaling to ~300M spread reads/sec at 64 threads with flat hot-key performance (~22M/sec).
-- With `jemalloc`, 64-worker `qualify` hits `3.16 / 3.14 ms` put (`5.62 / 5.54 ms` sync) per 65,536-op batch (`7.46M / 7.55M ops/sec` grow / replace including ext4 `fdatasync`).
-- Zero slab fragmentation stalls and 100% snapshot completion under mixed-size `churn`.
-
-### Allocator Recommendation
+### Shared `mmap` Segment Pool & Allocator Behavior (`src/arena.rs`)
 
 `ramdb` does not set a `#[global_allocator]` and stays strictly `libc`-only so host applications retain full control over their allocator and dependency tree.
 
-On multi-core Linux systems, glibc `malloc` becomes the primary bottleneck on high-concurrency `grow`, `replace`, and `churn` workloads (see [docs/benchmarks.md](benchmarks.md)). Production binaries should configure `jemalloc` (for example `tikv-jemallocator` or `LD_PRELOAD=libjemalloc.so.2`) or `mimalloc`:
-
-```rust
-// In your application binary (not a library crate):
-#[cfg(not(target_env = "msvc"))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-```
-
-On high-core-count Linux hosts (64–128 threads), capping arena count (`MALLOC_CONF=narenas:32`) lowered peak RSS on 64-worker `qualify` (`593.9 MB` vs `679.1 MB`), while aggressive decay settings (`dirty_decay_ms:500,muzzy_decay_ms:0`) increased RSS and reopen time on mixed-size `churn` (see [docs/benchmarks.md](benchmarks.md)). Benchmark `MALLOC_CONF` against your workload before overriding `jemalloc` defaults.
-
-For pre-1.100 MSRV compatibility, `ramdb` allocates through `Global` today. Parameterizing `Database<A: Allocator = Global>` on Rust 1.100's stabilized `std::alloc::Allocator` (for per-instance arenas or enforced `heap_bytes` caps) is a clean future path without writing a custom moving slab.
+All KV payloads and `> 32B` MVCC history up to 32 KiB are served from a shared `SegmentPool` (`src/arena.rs`) carved from 4 MiB anonymous `mmap` chunks (`64 × 64 KiB` segments per chunk, keeping VMA counts well below Linux's `vm.max_map_count`):
+- **Demand-paged small-DB RSS:** On Linux, 4 MiB chunks set `MADV_NOHUGEPAGE` so small shards fault only the 4 KiB pages they write rather than triggering 2 MiB Transparent Huge Page amplification.
+- **Fungible OS reclamation:** Up to 128 segments (8 MiB) stay warm for zero-syscall reuse. Excess returned segments release physical pages outside the pool mutex (`MADV_DONTNEED` on Linux, `MADV_FREE` on macOS), and fully cold 4 MiB chunks unmap in O(1) time via `u64` bitmasks (`cold_chunks`).
+- **No external allocator required:** Bypassing `glibc` `malloc` for KV payloads and history avoids both `glibc` `mmap_lock` contention and multi-cycle size-class arena bloat (RSS stays bounded across mixed `16B <-> 1 KiB <-> 16 KiB` size-class shifts without linking `jemalloc`). Applications may still configure `jemalloc` or `mimalloc` for their own host allocations if desired.
 
 ## MVCC Visibility and Garbage Collection (`src/version.rs`, `src/map.rs`)
 
@@ -137,10 +123,11 @@ ramdb v0.1.0
 └── libc v0.2.191
 ```
 
-Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with pure-safe fallback), framing, and threading use `std` only. All `unsafe` code in the `ramdb` library crate is isolated to two leaf modules:
+Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with pure-safe fallback), framing, and threading use `std` only. All `unsafe` code in the `ramdb` library crate is isolated to three leaf modules:
 
 | Module | Scope | Justification |
 | --- | --- | --- |
 | `src/os.rs` | Unix/OS syscalls (`fdatasync`, `fsync`, `fcntl(F_FULLFSYNC)`, `flock`, `writev`, `arc4random_buf`/`getrandom`) | Direct libc FFI wrappers over valid borrowed descriptors/buffers with checked return values (except `void` `arc4random_buf` and best-effort `flock(LOCK_UN)` on drop). |
 | `src/crc32c.rs` | ARMv8 (`__crc32c*`) and x86_64 SSE4.2 (`_mm_crc32_*`) intrinsics plus aligned `*const u64` loads | Guarded by runtime feature detection (`is_aarch64_feature_detected!` / `is_x86_feature_detected!`) with alignment and length bounds checks; pure-safe fallback otherwise. |
+| `src/arena.rs` | Anonymous `mmap` / `munmap` / `madvise` (`MADV_NOHUGEPAGE`, `MADV_DONTNEED`/`MADV_FREE`) and exclusive `Segment` slice views | Isolated 64 KiB segment pool carved from 4 MiB chunks; chunks stay pinned while any `Segment` is checked out and `madvise` runs only on exclusively owned slots. |
 | All other modules (`lib.rs`, `map.rs`, `version.rs`, `wal.rs`, `snapshot.rs`, `recovery.rs`, `format.rs`, `siphash.rs`, `error.rs`) | **0 lines of `unsafe`** | 100% safe Rust. |
