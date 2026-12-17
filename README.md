@@ -12,9 +12,16 @@ Embedded, persistent, RAM-resident hash key-value store in Rust with batched dur
 
 ## Origin & Lineage
 
-`ramdb` builds on the RAM-resident persistent storage architecture originally designed in C++ by [Ryan Stutsman](https://rstutsman.github.io/) for **Thruput** (`hogd`), drawing directly from his work on Stanford's **RAMCloud** (*The RAMCloud Storage System*, Ousterhout et al., ACM TOCS 2015, [DOI 10.1145/2806887](https://doi.org/10.1145/2806887); *Durability and Crash Recovery in Distributed In-Memory Storage Systems*, Stanford Ph.D. dissertation, 2013).
+`ramdb` builds on the RAM-resident persistent storage engine originally designed in C++ by [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah, Scalable Software Systems Lab) for [Thruput (`hogd`)](https://github.com/thruputchain/hogd).
 
-Thruput needed a deterministic state engine capable of sustaining millions of durable point updates per second without LSM-tree compaction stalls. Extracting that core into a standalone Rust library revealed a broadly useful primitive beyond blockchain execution — any RAM-resident state machine, order book, ledger, or sharded service that wants fast batched durability, consistent point-in-time reads (`ReadView`), and simple crash recovery without dragging in a large dependency tree.
+Its design distills a decade of systems and database research across several of Stutsman's storage projects:
+
+- **RAMCloud** (Stanford — *Fast Crash Recovery in RAMCloud*, SOSP '11; *Durability and Crash Recovery in Distributed In-Memory Storage Systems*, Ph.D. dissertation, 2013; *Log-structured Memory for DRAM-based Storage*, Rumble et al., FAST '14; *The RAMCloud Storage System*, ACM TOCS 2015, [DOI 10.1145/2806887](https://doi.org/10.1145/2806887)): keeping all live state in DRAM, using SSD solely as a recovery log, locating items via a partitioned hash table, and recovering by streaming snapshots and logs back into memory.
+- **Deuteronomy** (Microsoft Research — *High Performance Transactions in Deuteronomy*, CIDR '15; *Multi-version Range Concurrency Control in Deuteronomy*, VLDB '16): cleanly separating storage and indexing from transaction management so the storage engine stays transaction-agnostic while supporting multi-version reads.
+- **Rocksteady, Splinter, and SolarDB** (University of Utah — SOSP '17, OSDI '18, USENIX ATC '18 / ACM TOS '19): low-latency multi-core in-memory key-value stores, fast state migration, and log-structured storage designs that eliminate software serialization bottlenecks on fast hardware.
+- **Epoch-based group commit and zero-2PC sharding:** batching parallel mutations into single-sync epochs (following *Silo*, Tu et al., SOSP '13) and using log truncation rollback (`open_truncate` + `min_retained_lsn`) so partitioned clusters with an external block log can recover without two-phase commit.
+
+[Thruput](https://github.com/thruputchain/hogd) needed a deterministic state engine capable of sustaining millions of durable point updates per second and hundreds of millions of concurrent reads per second without LSM-tree compaction stalls or Merkle-trie write amplification. Extracting that core into a standalone Rust crate revealed a broadly useful primitive beyond blockchain execution — any RAM-resident state machine, order book, ledger, or sharded service that wants fast batched durability, consistent point-in-time reads (`ReadView`), and simple crash recovery without a heavy dependency tree.
 
 ## Documentation
 
