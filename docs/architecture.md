@@ -65,8 +65,8 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 - **Single-hash routing:** Each key is hashed once with keyed SipHash-2-4 (random 128-bit OS entropy key generated on open). Low bits select the shard; middle bits index the open-addressed table; top 7 bits form a 1-byte `ctrl` fingerprint (`0x80..=0xFF`, 64 tags per cache line; `0x00` = empty, `0x01` = deleted slot).
 - **Single contiguous allocation:** Each live `Entry` stores `key || value` in one `Box<[u8]>`. Same-size overwrites copy in place with zero heap allocations.
 - **No global atomic contention on writes:** Per-shard `live_len` and `retained` mirrors live on each `ShardSlot` (mirroring `ShardTable::retained_count`) and are stored relaxed under the shard write lock.
-- **Per-shard version recycling:** Inline piggyback GC recycles dead `Box<OldVersion>` nodes (preserving their `Vec<u8>` value buffers up to 4 KiB, capped at 16 nodes/shard) into a shard-local free list, avoiding cross-thread allocator contention on multi-socket servers.
-- **Iterative chain drop:** `OldVersion` implements iterative `Drop` via `prev.take()` so dropping an arbitrarily long version chain on a small thread stack never overflows.
+- **Per-shard version slab and inline history:** Each shard stores `OldVersion` nodes in a flat indexed slab (`Vec<OldVersion>` + `u32` free list) rather than individually boxed nodes. Historical values up to 32 bytes live inline inside `OldVersion` with zero heap allocation, larger values reuse pooled `Vec<u8>` buffers (up to 4 KiB each, capped at 16 KiB/shard), and background GC retains a bounded warm pool while trimming excess spike capacity and emptying idle shards.
+- **Flat slab drop:** Because `OldVersion` chains are indexed into a flat `Vec<OldVersion>`, dropping an arbitrarily long version chain on a small thread stack never recurses.
 
 ### Why Safe `ShardTable` Instead of an Unsafe Moving Slab?
 
@@ -109,7 +109,7 @@ Let `gc_committed` be `committed_lsn` and `active_views` be the sorted list of a
 - A version `v` with successor `newer` (where `v.lsn < newer.lsn`) is dead iff:
   1. `newer.lsn < gc_committed` (so no future `Reader` or `ReadView` can ever observe `v`), **and**
   2. No `lsn` in `active_views` lies in the half-open interval `(v.lsn, newer.lsn]` (because any view with `view_lsn > newer.lsn` sees `newer`, and any view with `view_lsn <= v.lsn` skips both `newer` and `v`).
-- A head removal tombstone (`entry.removed == true`, `entry.lsn < gc_committed`, `entry.prev.is_none()`) is erased from the hash table once no active view needs any older version.
+- A head removal tombstone (`entry.is_removed()`, `entry.lsn < gc_committed`, `entry.prev == NO_OLD_VERSION`) is erased from the hash table once no active view needs any older version.
 - **Fast inline path:** `VersionTracker` maintains `fast_gc_safe_lsn = min(committed_lsn, oldest_active_view_lsn)`. When `entry.lsn < fast_gc_safe_lsn`, no active or future reader can see `entry.prev`, allowing writers to reuse `entry.prev` in place and piggyback-prune committed dirty entries in the same shard.
 - **Non-oldest pin reclamation:** When a middle `ReadView` drops (or all views drop), `VersionTracker` wakes `ramdb-bg`, which acquires `gc_sweep_mu` and sweeps only shards set in the `dirty_shards` bitset using the exact interval check above.
 
