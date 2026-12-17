@@ -2110,3 +2110,454 @@ fn empty_commits_trigger_snapshot_recommended_consistently_across_reopen_and_cle
         "snapshot_recommended() must not flip from false to true across reopen on a straddling WAL"
     );
 }
+
+#[test]
+fn tagged_point_reads_writes_visibility_boundaries_and_bitflip_verify() {
+    // 1. Core tag visibility, MVCC pinning, reopen, and plain-put tag reset to 0.
+    {
+        let dir = TempDir::new("tagged-core");
+        let mut cfg = test_cfg();
+        cfg.min_retained_lsn = Some(0);
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        let reader = db.reader();
+
+        let key = b"tagged-key";
+        let val = b"identical-payload".to_vec();
+
+        db.put_tagged(key, 1, &val).unwrap();
+        assert_eq!(db.get_tagged(key), Some((1, val.clone())));
+        assert_eq!(reader.get_tagged(key), None);
+        assert_eq!(db.sync().unwrap(), 1);
+        assert_eq!(reader.get_tagged(key), Some((1, val.clone())));
+        assert_eq!(reader.get(key), Some(val.clone()));
+
+        let view_lsn1 = reader.snapshot();
+        assert_eq!(view_lsn1.lsn(), 1);
+        assert_eq!(view_lsn1.get_tagged(key), Some((1, val.clone())));
+
+        // Overwrite with tag 2 and identical value bytes.
+        db.put_tagged(key, 2, &val).unwrap();
+        assert_eq!(db.get_tagged(key), Some((2, val.clone())));
+        assert_eq!(reader.get_tagged(key), Some((1, val.clone())));
+        assert_eq!(view_lsn1.get_tagged(key), Some((1, val.clone())));
+
+        assert_eq!(db.sync().unwrap(), 2);
+        assert_eq!(reader.get_tagged(key), Some((2, val.clone())));
+        assert_eq!(view_lsn1.get_tagged(key), Some((1, val.clone())));
+        drop(view_lsn1);
+        drop(reader);
+        drop(db);
+
+        // Historical read at LSN 1 sees tag 1; reopen sees tag 2.
+        let ro1 = Database::open_at_lsn(dir.path(), 1, cfg.clone()).unwrap();
+        assert_eq!(ro1.get_tagged(key), Some((1, val.clone())));
+        drop(ro1);
+
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        assert_eq!(db.get_tagged(key), Some((2, val.clone())));
+
+        // Plain overwrite resets tag to 0 without changing key identity.
+        db.put(key, &val).unwrap();
+        assert_eq!(db.get_tagged(key), Some((0, val.clone())));
+        assert_eq!(db.sync().unwrap(), 3);
+        assert_eq!(db.reader().get_tagged(key), Some((0, val.clone())));
+        assert_eq!(db.stats().items, 1);
+        drop(db);
+
+        let db = Database::open(dir.path(), cfg).unwrap();
+        assert_eq!(db.get_tagged(key), Some((0, val)));
+        assert_eq!(db.stats().items, 1);
+    }
+
+    // 2. Concurrent committed reads must never observe a mixed (tag, value) pair.
+    {
+        let dir = TempDir::new("tagged-concurrent-atomic-pair");
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        let key = b"hot-tagged-key";
+        let val_a = vec![0xAAu8; 256];
+        let val_b = vec![0xBBu8; 512];
+
+        {
+            let epoch = db.begin_epoch();
+            epoch.put_tagged(key, 1, &val_a).unwrap();
+            assert_eq!(epoch.sync().unwrap(), 1);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicU64::new(0));
+        let mut reader_handles = Vec::new();
+        for _ in 0..4 {
+            let r = db.reader();
+            let s = Arc::clone(&stop);
+            let c = Arc::clone(&checks);
+            let va = val_a.clone();
+            let vb = val_b.clone();
+            reader_handles.push(thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let pair = r.get_tagged(key).expect("key must remain live");
+                    assert!(
+                        (pair.0 == 1 && pair.1 == va) || (pair.0 == 2 && pair.1 == vb),
+                        "observed torn (tag, value) pair: tag={}, len={}",
+                        pair.0,
+                        pair.1.len()
+                    );
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for round in 0..64u64 {
+            let epoch = db.begin_epoch();
+            {
+                let mut w = epoch.writer();
+                if round % 2 == 0 {
+                    w.put_tagged(key, 2, &val_b).unwrap();
+                } else {
+                    w.put_tagged(key, 1, &val_a).unwrap();
+                }
+            }
+            assert_eq!(epoch.sync().unwrap(), round + 2);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in reader_handles {
+            h.join().unwrap();
+        }
+        assert!(
+            checks.load(Ordering::Relaxed) > 0,
+            "expected concurrent reader checks to run"
+        );
+    }
+
+    // 3. Empty value, tag 255, exact default size boundary (33 + 65,479), one byte over,
+    //    WAL-only & snapshot-only reopen, and tag-byte bitflip strict verification.
+    {
+        let dir = TempDir::new("tagged-boundaries-and-bitflips");
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+
+        let empty_key = b"empty-val-key";
+        let max_key = vec![0x33u8; 33];
+        let max_val = vec![0x77u8; 65_479]; // 24 + 33 + 65,479 = 65,536 = DEFAULT_MAX_ITEM_BYTES
+        let over_val = vec![0x77u8; 65_480];
+
+        assert!(Database::item_fits(max_key.len(), max_val.len()));
+        assert!(!Database::item_fits(max_key.len(), over_val.len()));
+        assert!(matches!(
+            db.put_tagged(&max_key, u8::MAX, &over_val),
+            Err(Error::TooBig {
+                key_len: 33,
+                val_len: 65_480,
+                max_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES,
+            })
+        ));
+
+        db.put_tagged(empty_key, u8::MAX, b"").unwrap();
+        db.put_tagged(&max_key, u8::MAX, &max_val).unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        drop(db);
+
+        // Reopen from WAL alone (no snapshot exists yet).
+        assert_eq!(Database::verify(dir.path()).unwrap(), 1);
+        let wal_orig_bytes = fs::read(dir.path().join("0.log")).unwrap();
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        assert_eq!(db.get_tagged(empty_key), Some((u8::MAX, Vec::new())));
+        assert_eq!(db.get_tagged(&max_key), Some((u8::MAX, max_val.clone())));
+
+        // Take an online snapshot at LSN 2 (tags must survive snapshot alone).
+        let (lsn2, snap) = db.sync_and_snapshot().unwrap();
+        assert_eq!(lsn2, 2);
+        snap.wait().unwrap();
+        drop(db);
+
+        // Reopen from online snapshot ALONE (copied into a fresh directory with zero WALs).
+        let snap_only_dir = TempDir::new("tagged-snap-only");
+        let snap_src = dir.path().join("2.snap");
+        let snap_dst = snap_only_dir.path().join("2.snap");
+        fs::copy(&snap_src, &snap_dst).unwrap();
+        assert_eq!(Database::verify(snap_only_dir.path()).unwrap(), 2);
+        {
+            let ro_snap = Database::open_at_lsn(snap_only_dir.path(), 2, cfg.clone()).unwrap();
+            assert_eq!(ro_snap.get_tagged(empty_key), Some((u8::MAX, Vec::new())));
+            assert_eq!(
+                ro_snap.get_tagged(&max_key),
+                Some((u8::MAX, max_val.clone()))
+            );
+            drop(ro_snap);
+
+            let db_snap = Database::open(snap_only_dir.path(), cfg.clone()).unwrap();
+            assert_eq!(db_snap.get_tagged(empty_key), Some((u8::MAX, Vec::new())));
+            assert_eq!(db_snap.get_tagged(&max_key), Some((u8::MAX, max_val)));
+        }
+
+        // Flip the 1-byte record tag inside the WAL (`0.log`) -> strict verify() rejects.
+        // Record layout inside first DataChunk:
+        //   FileHeader (24) + FrameHeader (16) + record_kind (1) + tag (1) -> byte offset 41.
+        let wal_flip_dir = TempDir::new("tagged-wal-bitflip");
+        let mut wal_bytes = wal_orig_bytes;
+        let tag_off = FILE_HEADER_SIZE + FRAME_HEADER_SIZE + 1;
+        assert_eq!(wal_bytes[tag_off], u8::MAX);
+        wal_bytes[tag_off] ^= 0x01;
+        fs::write(wal_flip_dir.path().join("0.log"), &wal_bytes).unwrap();
+        assert!(matches!(
+            Database::verify(wal_flip_dir.path()),
+            Err(Error::Corruption(_))
+        ));
+
+        // Flip the 1-byte record tag inside the snapshot (`2.snap`) -> strict verify() rejects.
+        let snap_flip_dir = TempDir::new("tagged-snap-bitflip");
+        let mut snap_bytes = fs::read(&snap_src).unwrap();
+        assert_eq!(snap_bytes[tag_off], u8::MAX);
+        snap_bytes[tag_off] ^= 0x01;
+        fs::write(snap_flip_dir.path().join("2.snap"), &snap_bytes).unwrap();
+        assert!(matches!(
+            Database::verify(snap_flip_dir.path()),
+            Err(Error::Corruption(_))
+        ));
+    }
+}
+
+#[test]
+fn tagged_scans_callbacks_version_reuse_delete_rollback_and_snapshot_writer() {
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("tagged-1b-lifecycle");
+    let mut cfg = test_cfg();
+    cfg.min_retained_lsn = Some(0);
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    let reader = db.reader();
+
+    let collect_db = |db: &Database| {
+        let mut m = BTreeMap::new();
+        db.for_each_tagged(|k, t, v| {
+            m.insert(k.to_vec(), (t, v.to_vec()));
+        });
+        m
+    };
+    let collect_reader = |r: &ramdb::Reader| {
+        let mut m = BTreeMap::new();
+        r.for_each_tagged(|k, t, v| {
+            m.insert(k.to_vec(), (t, v.to_vec()));
+        });
+        m
+    };
+    let collect_view = |v: &ramdb::ReadView| {
+        let mut m = BTreeMap::new();
+        v.for_each_tagged(|k, t, val| {
+            m.insert(k.to_vec(), (t, val.to_vec()));
+        });
+        m
+    };
+    let collect_ro = |ro: &ramdb::ReadOnlyDatabase| {
+        let mut m = BTreeMap::new();
+        ro.for_each_tagged(|k, t, v| {
+            m.insert(k.to_vec(), (t, v.to_vec()));
+        });
+        m
+    };
+
+    // LSN 1: seed k1(tag=1), k2(tag=2), k3(tag=3). Also test same-epoch put -> remove
+    // (immediate erase when no prior version exists) and `get_tagged_into` leaving `out` untouched.
+    db.put_tagged(b"k1", 1, b"v1").unwrap();
+    db.put_tagged(b"k2", 2, b"v2").unwrap();
+    db.put_tagged(b"k3", 3, b"v3").unwrap();
+    db.put_tagged(b"ephemeral", 9, b"tmp").unwrap();
+    assert_eq!(db.get_tagged(b"ephemeral"), Some((9, b"tmp".to_vec())));
+    db.remove(b"ephemeral").unwrap();
+    assert_eq!(db.get_tagged(b"ephemeral"), None);
+    let mut buf = b"sentinel".to_vec();
+    assert_eq!(db.get_tagged_into(b"ephemeral", &mut buf), None);
+    assert_eq!(
+        buf, b"sentinel",
+        "get_tagged_into must leave out untouched on None"
+    );
+    assert_eq!(db.get_tagged_with(b"ephemeral", |t, v| (t, v.len())), None);
+    assert_eq!(db.sync().unwrap(), 1);
+
+    let view1 = reader.snapshot();
+    assert_eq!(view1.lsn(), 1);
+
+    // LSN 2: partial update (k1 tag-only change, k2 untouched, k3 deleted).
+    db.put_tagged(b"k1", 10, b"v1").unwrap();
+    db.remove(b"k3").unwrap();
+    // Uncommitted Database reads see updated k1 and deleted k3; Reader still sees LSN 1.
+    assert_eq!(
+        db.get_tagged_with(b"k1", |t, v| (t, v.to_vec())),
+        Some((10, b"v1".to_vec()))
+    );
+    assert_eq!(db.get_tagged(b"k3"), None);
+    assert_eq!(
+        reader.get_tagged_with(b"k1", |t, v| (t, v.to_vec())),
+        Some((1, b"v1".to_vec()))
+    );
+    assert_eq!(reader.get_tagged_into(b"k3", &mut buf), Some(3));
+    assert_eq!(buf, b"v3");
+    assert_eq!(db.sync().unwrap(), 2);
+
+    let view2 = reader.snapshot();
+    assert_eq!(view2.lsn(), 2);
+
+    // Verify ReadView isolation on deleted key k3 across views.
+    assert_eq!(view1.get_tagged_into(b"k3", &mut buf), Some(3));
+    assert_eq!(buf, b"v3");
+    buf = b"keep".to_vec();
+    assert_eq!(view2.get_tagged_into(b"k3", &mut buf), None);
+    assert_eq!(buf, b"keep");
+    assert_eq!(view2.get_tagged_with(b"k3", |t, _| t), None);
+
+    // LSN 3: reinsert k3 with a new tag (30), update k2 value (keeping tag 2), and exercise
+    // same-epoch remove -> put_tagged on an already-committed key (k2).
+    db.put_tagged(b"k3", 30, b"v3-reborn").unwrap();
+    db.remove(b"k2").unwrap();
+    assert_eq!(db.get_tagged(b"k2"), None);
+    assert_eq!(reader.get_tagged(b"k2"), Some((2, b"v2".to_vec())));
+    db.put_tagged(b"k2", 2, b"v2-updated").unwrap();
+    assert_eq!(db.sync().unwrap(), 3);
+
+    // LSN 4..=9: overwrite k1 across multiple epochs while pinning additional views at
+    // LSN 5 and LSN 7 (with view1 still pinned at LSN 1) to build a multi-version tag chain.
+    let mut mid_views = Vec::new();
+    for lsn in 4u64..=9 {
+        let tag = (lsn as u8) * 11;
+        let val = format!("v1-epoch-{lsn}").into_bytes();
+        db.put_tagged(b"k1", tag, &val).unwrap();
+        assert_eq!(db.sync().unwrap(), lsn);
+        if lsn == 5 || lsn == 7 {
+            mid_views.push((lsn, tag, val, reader.snapshot()));
+        }
+        if lsn == 6 || lsn == 8 {
+            let _ = db.collect_garbage();
+        }
+    }
+
+    // Every pinned view sees its exact historical (tag, value) via all tagged read APIs.
+    let expected1 = BTreeMap::from([
+        (b"k1".to_vec(), (1u8, b"v1".to_vec())),
+        (b"k2".to_vec(), (2u8, b"v2".to_vec())),
+        (b"k3".to_vec(), (3u8, b"v3".to_vec())),
+    ]);
+    let expected2 = BTreeMap::from([
+        (b"k1".to_vec(), (10u8, b"v1".to_vec())),
+        (b"k2".to_vec(), (2u8, b"v2".to_vec())),
+    ]);
+    let expected9 = BTreeMap::from([
+        (b"k1".to_vec(), (99u8, b"v1-epoch-9".to_vec())),
+        (b"k2".to_vec(), (2u8, b"v2-updated".to_vec())),
+        (b"k3".to_vec(), (30u8, b"v3-reborn".to_vec())),
+    ]);
+
+    assert_eq!(collect_view(&view1), expected1);
+    assert_eq!(collect_view(&view2), expected2);
+    assert_eq!(collect_db(&db), expected9);
+    assert_eq!(collect_reader(&reader), expected9);
+    for (lsn, tag, val, v) in &mid_views {
+        assert_eq!(v.lsn(), *lsn);
+        assert_eq!(v.get_tagged_into(b"k1", &mut buf), Some(*tag));
+        assert_eq!(buf, *val);
+        assert_eq!(
+            v.get_tagged_with(b"k1", |t, slice| (t, slice.to_vec())),
+            Some((*tag, val.clone()))
+        );
+    }
+
+    // Offline backup round-trip using ReadView::for_each_tagged + SnapshotWriter::put_tagged.
+    // Includes tag 0, non-zero tags, and empty value.
+    db.put(b"plain", b"zero-tag").unwrap();
+    db.put_tagged(b"empty", u8::MAX, b"").unwrap();
+    assert_eq!(db.sync().unwrap(), 10);
+    let view10 = reader.snapshot();
+    let expected10 = collect_view(&view10);
+    assert_eq!(
+        expected10.get(b"plain".as_slice()),
+        Some(&(0, b"zero-tag".to_vec()))
+    );
+    assert_eq!(
+        expected10.get(b"empty".as_slice()),
+        Some(&(u8::MAX, Vec::new()))
+    );
+
+    let backup_root = TempDir::new("tagged-snapshot-writer-backup");
+    let backup_dir = backup_root.path().join("db");
+    let mut writer = ramdb::SnapshotWriter::create(&backup_dir, view10.lsn(), &cfg).unwrap();
+    let mut write_err = None;
+    view10.for_each_tagged(|k, tag, v| {
+        if write_err.is_none()
+            && let Err(e) = writer.put_tagged(k, tag, v)
+        {
+            write_err = Some(e);
+        }
+    });
+    assert!(
+        write_err.is_none(),
+        "SnapshotWriter::put_tagged failed: {write_err:?}"
+    );
+    let stats = writer.finish().unwrap();
+    assert_eq!(stats.end_lsn, 10);
+    assert_eq!(stats.items, expected10.len() as u64);
+
+    assert_eq!(Database::verify(&backup_dir).unwrap(), 10);
+    let ro_backup = Database::open_at_lsn(&backup_dir, 10, cfg.clone()).unwrap();
+    assert_eq!(collect_ro(&ro_backup), expected10);
+    assert_eq!(ro_backup.get_tagged_into(b"k3", &mut buf), Some(30));
+    assert_eq!(buf, b"v3-reborn");
+    assert_eq!(
+        ro_backup.get_tagged_with(b"empty", |t, v| (t, v.len())),
+        Some((u8::MAX, 0))
+    );
+    drop(ro_backup);
+
+    let db_backup = Database::open(&backup_dir, cfg.clone()).unwrap();
+    assert_eq!(collect_db(&db_backup), expected10);
+    drop(db_backup);
+
+    drop(view10);
+    drop(mid_views);
+    drop(view2);
+    drop(view1);
+
+    // Unpinned overwrite sequence with zero active ReadViews verifying committed Reader
+    // isolation across consecutive tagged updates and GC sweeps. (Deterministic `can_reuse_prev`
+    // and `free_versions` tag reuse is tested in `map::tests::version_reuse_and_free_versions_overwrite_stale_tags`.)
+    let mut prev_tag = 99u8;
+    let mut prev_val = b"v1-epoch-9".to_vec();
+    for lsn in 11u64..=14 {
+        let next_tag = (lsn as u8) * 13;
+        let next_val = format!("v1-reuse-{lsn}").into_bytes();
+        db.put_tagged(b"k1", next_tag, &next_val).unwrap();
+        // Before sync, committed Reader still sees previous version (pushed into reused prev).
+        assert_eq!(reader.get_tagged(b"k1"), Some((prev_tag, prev_val.clone())));
+        assert_eq!(db.get_tagged(b"k1"), Some((next_tag, next_val.clone())));
+        assert_eq!(db.sync().unwrap(), lsn);
+        assert_eq!(reader.get_tagged(b"k1"), Some((next_tag, next_val.clone())));
+        if lsn == 12 {
+            let _ = db.collect_garbage();
+        }
+        prev_tag = next_tag;
+        prev_val = next_val;
+    }
+
+    drop(reader);
+    drop(db);
+
+    // Historical open_at_lsn checks at LSN 1 and LSN 2, then open_truncate rollback to LSN 2.
+    let ro1 = Database::open_at_lsn(dir.path(), 1, cfg.clone()).unwrap();
+    assert_eq!(collect_ro(&ro1), expected1);
+    drop(ro1);
+    let ro2 = Database::open_at_lsn(dir.path(), 2, cfg.clone()).unwrap();
+    assert_eq!(collect_ro(&ro2), expected2);
+    drop(ro2);
+
+    let db_trunc = Database::open_truncate(dir.path(), 2, cfg.clone()).unwrap();
+    assert_eq!(db_trunc.stats().current_lsn, 2);
+    assert_eq!(collect_db(&db_trunc), expected2);
+    drop(db_trunc);
+
+    let db_reopen = Database::open(dir.path(), cfg).unwrap();
+    assert_eq!(db_reopen.stats().current_lsn, 2);
+    assert_eq!(collect_db(&db_reopen), expected2);
+}

@@ -1486,3 +1486,110 @@ fn active_writer_mid_frame_timeout_closes_instead_of_desyncing() {
         2
     );
 }
+
+#[test]
+fn reshard_offline_preserves_and_verifies_record_tags() {
+    use std::collections::BTreeMap;
+
+    // 1. Tag-only difference changes `record_digest_tagged`.
+    assert_ne!(
+        PART.record_digest_tagged(b"acct:1", 1, b"same-payload"),
+        PART.record_digest_tagged(b"acct:1", 2, b"same-payload")
+    );
+    assert_eq!(
+        PART.record_digest(b"acct:1", b"same-payload"),
+        PART.record_digest_tagged(b"acct:1", 0, b"same-payload")
+    );
+
+    // 2. Populate 2 source shards directly via `ramdb::Database::put_tagged` (mixing tag 0,
+    //    non-zero tags, tag 255, and empty values), reshard 2 -> 4, and verify every target
+    //    preserves exact `(key, tag, value)`.
+    let root = TempDir::new("reshard-tags");
+    let src_dirs = init_cluster(root.path(), 2, 0, PART);
+    let mut expected: BTreeMap<Vec<u8>, (u8, Vec<u8>)> = BTreeMap::new();
+
+    type TaggedRecord = (Vec<u8>, u8, Vec<u8>);
+    let mut per_shard: Vec<Vec<TaggedRecord>> = vec![Vec::new(), Vec::new()];
+    for i in 0..80u64 {
+        let key = format!("tagged:{i:03}").into_bytes();
+        let tag = match i % 4 {
+            0 => 0u8,
+            1 => 1u8,
+            2 => 55u8,
+            _ => u8::MAX,
+        };
+        let val = if i % 7 == 0 {
+            Vec::new()
+        } else {
+            format!("payload-{i:03}").into_bytes()
+        };
+        let sid = PART.shard_for(&key, 2) as usize;
+        per_shard[sid].push((key.clone(), tag, val.clone()));
+        expected.insert(key, (tag, val));
+    }
+
+    for (sid, dir) in src_dirs.iter().enumerate() {
+        let mut db = ramdb::Database::open(dir.join("db"), db_cfg()).unwrap();
+        for (k, tag, v) in &per_shard[sid] {
+            db.put_tagged(k, *tag, v).unwrap();
+        }
+        assert_eq!(db.sync().unwrap(), 1);
+    }
+
+    let dst_dirs_a: Vec<PathBuf> = (0..4)
+        .map(|i| root.path().join(format!("gen1-a-shard-{i}")))
+        .collect();
+    let manifest_a = root.path().join("manifest-a");
+    let rep_a = reshard_offline(&src_dirs, &dst_dirs_a, &manifest_a, 1, None, &db_cfg()).unwrap();
+    assert_eq!(rep_a.total_items, expected.len() as u64);
+
+    let mut actual: BTreeMap<Vec<u8>, (u8, Vec<u8>)> = BTreeMap::new();
+    for (tid, dst) in dst_dirs_a.iter().enumerate() {
+        let ro = ramdb::Database::open_at_lsn(dst.join("db"), 1, db_cfg()).unwrap();
+        ro.for_each_tagged(|k, tag, v| {
+            assert_eq!(PART.shard_for(k, 4) as usize, tid);
+            assert!(actual.insert(k.to_vec(), (tag, v.to_vec())).is_none());
+        });
+        drop(ro);
+
+        let db = ramdb::Database::open(dst.join("db"), db_cfg()).unwrap();
+        for (k, (tag, v)) in &expected {
+            if PART.shard_for(k, 4) as usize == tid {
+                assert_eq!(db.get_tagged(k), Some((*tag, v.clone())));
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+
+    // 3. Tag-only overwrite on a single key (identical value bytes) must change the
+    //    verified reshard digest and propagate the updated tag to the new targets.
+    let flip_key = b"tagged:001".to_vec();
+    let flip_sid = PART.shard_for(&flip_key, 2) as usize;
+    let (old_tag, flip_val) = expected.get(&flip_key).unwrap().clone();
+    let new_tag = old_tag.wrapping_add(1);
+    {
+        let mut db = ramdb::Database::open(src_dirs[flip_sid].join("db"), db_cfg()).unwrap();
+        db.put_tagged(&flip_key, new_tag, &flip_val).unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        // Advance peer shard to LSN 2 with an empty commit so both shards align at LSN 2.
+        let other_sid = 1 - flip_sid;
+        let mut other = ramdb::Database::open(src_dirs[other_sid].join("db"), db_cfg()).unwrap();
+        assert_eq!(other.sync().unwrap(), 2);
+    }
+    expected.insert(flip_key.clone(), (new_tag, flip_val));
+
+    let dst_dirs_b: Vec<PathBuf> = (0..4)
+        .map(|i| root.path().join(format!("gen1-b-shard-{i}")))
+        .collect();
+    let manifest_b = root.path().join("manifest-b");
+    let rep_b = reshard_offline(&src_dirs, &dst_dirs_b, &manifest_b, 2, None, &db_cfg()).unwrap();
+    assert_eq!(rep_b.total_items, rep_a.total_items);
+    assert_ne!(
+        rep_b.content_digest, rep_a.content_digest,
+        "tag-only difference must change reshard verification digest"
+    );
+
+    let flip_dst = PART.shard_for(&flip_key, 4) as usize;
+    let ro_b = ramdb::Database::open_at_lsn(dst_dirs_b[flip_dst].join("db"), 2, db_cfg()).unwrap();
+    assert_eq!(ro_b.get_tagged(&flip_key), expected.get(&flip_key).cloned());
+}

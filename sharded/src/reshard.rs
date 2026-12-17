@@ -4,7 +4,7 @@
 //! 1. Validates all `M` source shards are distinct, share `(cluster_id, topology_gen, partition)`,
 //!    cover `0..M` with no duplicates, and have no overlap with target paths.
 //! 2. Rejects any existing target directory or existing manifest file.
-//! 3. Streams every live `(key, value)` from each source at `target_lsn` via
+//! 3. Streams every live `(key, tag, value)` from each source at `target_lsn` via
 //!    `Database::open_at_lsn`, checking every key belongs to that source under the old partition,
 //!    and routes it into `N` fresh target directories (`SnapshotWriter` for `target_lsn >= 1`,
 //!    or `init_shard` for `target_lsn == 0`) with `topology_gen + 1`.
@@ -317,7 +317,7 @@ pub fn reshard_offline(
         }
 
         let mut loop_err: Option<io::Error> = None;
-        ro.for_each(|k, v| {
+        ro.for_each_tagged(|k, tag, v| {
             if loop_err.is_some() {
                 return;
             }
@@ -333,12 +333,14 @@ pub fn reshard_offline(
                 return;
             }
             let dst_sid = out_partition.shard_for(k, n) as usize;
-            if let Err(e) = writers[dst_sid].as_mut().unwrap().put(k, v) {
-                loop_err = Some(io::Error::other(format!("SnapshotWriter::put failed: {e}")));
+            if let Err(e) = writers[dst_sid].as_mut().unwrap().put_tagged(k, tag, v) {
+                loop_err = Some(io::Error::other(format!(
+                    "SnapshotWriter::put_tagged failed: {e}"
+                )));
                 return;
             }
             exported_items += 1;
-            exported_digest ^= out_partition.record_digest(k, v);
+            exported_digest ^= out_partition.record_digest_tagged(k, tag, v);
         });
         if let Some(e) = loop_err {
             return Err(e);
@@ -371,8 +373,8 @@ pub fn reshard_offline(
         let ro = Database::open_at_lsn(&db_path, target_lsn, db_cfg.clone())
             .map_err(|e| io::Error::other(format!("target shard {tid} reopen failed: {e}")))?;
         verified_items += ro.len() as u64;
-        ro.for_each(|k, v| {
-            verified_digest ^= out_partition.record_digest(k, v);
+        ro.for_each_tagged(|k, tag, v| {
+            verified_digest ^= out_partition.record_digest_tagged(k, tag, v);
         });
     }
 

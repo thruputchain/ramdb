@@ -117,7 +117,8 @@ pub struct Config {
     /// `false` uses `fsync(2)` (useful for benchmarks or matching C++ ramdb / RocksDB defaults).
     /// Ignored on Linux, which always uses `fdatasync(2)`.
     pub full_fsync: bool,
-    /// Write-path logical maximum item size enforced on `put` and `SnapshotWriter::put`
+    /// Write-path logical maximum item size enforced on `put`, `put_tagged`,
+    /// `SnapshotWriter::put`, and `SnapshotWriter::put_tagged`
     /// (`24 + key_len + val_len <= max_item_bytes`). Recovery and `verify()` accept any valid
     /// on-disk record up to the hard format ceiling (`format::MAX_CHUNK_BYTES`).
     pub max_item_bytes: usize,
@@ -359,21 +360,21 @@ impl Inner {
         }
     }
 
-    fn put_internal(&self, key: &[u8], val: &[u8]) -> Result<()> {
+    fn put_internal(&self, tag: u8, key: &[u8], val: &[u8]) -> Result<()> {
         self.check_not_poisoned()?;
         self.validate_key_val(key, val)?;
         let hash = self.map.hash_key(key);
 
         // Lock handoff: WriteHead -> ShardWriteLock (drop WriteHead before mutating shard).
         let mut head = self.wal.lock_head(hash);
-        head.append_put(0, key, val)?;
+        head.append_put(tag, key, val)?;
         self.mark_epoch_mutated();
         let write_lsn = self.wal.current_lsn();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
 
-        shard.put(0, key, val, write_lsn, fast_gc_safe);
+        shard.put(tag, key, val, write_lsn, fast_gc_safe);
         Ok(())
     }
 
@@ -397,7 +398,8 @@ impl Inner {
 
 /// Primary handle owning the write/coordinator lifecycle of a `ramdb` instance.
 ///
-/// Direct read methods on `Database` (`get`, `get_into`, `get_with`, `get_size`, `for_each`)
+/// Direct read methods on `Database` (`get`, `get_tagged`, `get_into`, `get_tagged_into`,
+/// `get_with`, `get_tagged_with`, `get_size`, `for_each`, `for_each_tagged`)
 /// return the **latest state including uncommitted writes** in the current epoch (read-your-own-writes).
 /// Use [`Database::snapshot`] or a [`Reader`] for strictly committed, non-torn reads.
 pub struct Database {
@@ -434,15 +436,32 @@ impl ReadOnlyDatabase {
         self.map.get_latest(key)
     }
 
+    /// Return the 1-byte record tag and a copy of the value for `key`, if present.
+    pub fn get_tagged(&self, key: &[u8]) -> Option<(u8, Vec<u8>)> {
+        self.map.get_latest_tagged(key)
+    }
+
     /// Copy the value for `key` into `out`, returning `true` if found.
     pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
         self.map.get_latest_into(key, out)
+    }
+
+    /// Copy the value for `key` into `out`, returning `Some(tag)` if found (leaving `out`
+    /// untouched when absent).
+    pub fn get_tagged_into(&self, key: &[u8], out: &mut Vec<u8>) -> Option<u8> {
+        self.map.get_latest_tagged_into(key, out)
     }
 
     /// Calls `f` with a shared borrow of the value while holding the shard read lock.
     /// The callback must not re-enter the database.
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.map.get_latest_with(key, f)
+    }
+
+    /// Calls `f` with the 1-byte record tag and a shared borrow of the value while holding
+    /// the shard read lock. The callback must not re-enter the database.
+    pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
+        self.map.get_latest_tagged_with(key, f)
     }
 
     /// Return the value byte length for `key`, if present.
@@ -454,6 +473,12 @@ impl ReadOnlyDatabase {
     /// re-enter the database.
     pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
         self.map.for_each_latest(f);
+    }
+
+    /// Visits every live item with its 1-byte record tag. The callback runs under each shard
+    /// read lock and must not re-enter the database.
+    pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
+        self.map.for_each_latest_tagged(f);
     }
 }
 
@@ -500,16 +525,37 @@ impl ReadView {
         self.map.get_at(key, self.view_lsn)
     }
 
+    /// Return the 1-byte record tag and a copy of the value for `key` as of [`ReadView::lsn`],
+    /// if present. Both are read from the same version under one shard read lock.
+    #[inline]
+    pub fn get_tagged(&self, key: &[u8]) -> Option<(u8, Vec<u8>)> {
+        self.map.get_at_tagged(key, self.view_lsn)
+    }
+
     /// Copy the value for `key` as of [`ReadView::lsn`] into `out`, returning `true` if found.
     #[inline]
     pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
         self.map.get_at_into(key, self.view_lsn, out)
     }
 
+    /// Copy the value for `key` as of [`ReadView::lsn`] into `out`, returning `Some(tag)` if
+    /// found (leaving `out` untouched when absent).
+    #[inline]
+    pub fn get_tagged_into(&self, key: &[u8], out: &mut Vec<u8>) -> Option<u8> {
+        self.map.get_at_tagged_into(key, self.view_lsn, out)
+    }
+
     /// Calls `f` while holding the shard read lock. Callback must not re-enter the database.
     #[inline]
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.map.get_at_with(key, self.view_lsn, f)
+    }
+
+    /// Calls `f` with the 1-byte record tag and value while holding the shard read lock.
+    /// Callback must not re-enter the database.
+    #[inline]
+    pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
+        self.map.get_at_tagged_with(key, self.view_lsn, f)
     }
 
     /// Return the byte length of the value for `key` as of [`ReadView::lsn`], if present.
@@ -523,11 +569,18 @@ impl ReadView {
     pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
         self.map.for_each_at(self.view_lsn, f);
     }
+
+    /// Visits every item live at [`ReadView::lsn`] with its 1-byte record tag. Callback runs
+    /// under each shard read lock and must not re-enter the database.
+    pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
+        self.map.for_each_at_tagged(self.view_lsn, f);
+    }
 }
 
 /// Cloneable, thread-safe read handle (`Send + Sync`) usable concurrently with writes and `sync()`.
 ///
-/// Single-key reads (`get`, `get_into`, `get_with`, `get_size`) always observe the latest
+/// Single-key reads (`get`, `get_tagged`, `get_into`, `get_tagged_into`, `get_with`,
+/// `get_tagged_with`, `get_size`) always observe the latest
 /// **durable committed** state without touching any global mutex. For multi-key atomic
 /// consistency across calls, pin a [`ReadView`] via [`Reader::snapshot`].
 ///
@@ -556,10 +609,24 @@ impl Reader {
         self.map.get_committed(key, &self.tracker)
     }
 
+    /// Committed single-key read returning the 1-byte record tag and value at the latest
+    /// durable LSN. Both are read from the same version under one shard read lock.
+    #[inline]
+    pub fn get_tagged(&self, key: &[u8]) -> Option<(u8, Vec<u8>)> {
+        self.map.get_committed_tagged(key, &self.tracker)
+    }
+
     /// Committed single-key read into `out` at the latest durable LSN.
     #[inline]
     pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
         self.map.get_committed_into(key, &self.tracker, out)
+    }
+
+    /// Committed single-key read into `out` at the latest durable LSN, returning `Some(tag)`
+    /// if found (leaving `out` untouched when absent).
+    #[inline]
+    pub fn get_tagged_into(&self, key: &[u8], out: &mut Vec<u8>) -> Option<u8> {
+        self.map.get_committed_tagged_into(key, &self.tracker, out)
     }
 
     /// Committed single-key read calling `f` under the shard read lock.
@@ -567,6 +634,13 @@ impl Reader {
     #[inline]
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.map.get_committed_with(key, &self.tracker, f)
+    }
+
+    /// Committed single-key read calling `f` with the 1-byte record tag and value under the
+    /// shard read lock. Callback must not re-enter the database.
+    #[inline]
+    pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
+        self.map.get_committed_tagged_with(key, &self.tracker, f)
     }
 
     /// Committed single-key value size at the latest durable LSN.
@@ -580,6 +654,13 @@ impl Reader {
     pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
         let view = self.snapshot();
         view.for_each(f);
+    }
+
+    /// Consistent committed tagged scan across all shards (internally pins a [`ReadView`]).
+    /// Callback runs under each shard read lock and must not re-enter the database.
+    pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
+        let view = self.snapshot();
+        view.for_each_tagged(f);
     }
 }
 
@@ -618,9 +699,16 @@ impl<'db> Epoch<'db> {
         }
     }
 
-    /// Insert or overwrite `key` with `value` inside this epoch.
+    /// Insert or overwrite `key` with `value` (tag `0`) inside this epoch.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.db.inner.put_internal(key, value)
+        self.db.inner.put_internal(0, key, value)
+    }
+
+    /// Insert or overwrite `key` with a 1-byte `tag` and `value` inside this epoch.
+    ///
+    /// The tag is stored alongside the value without changing key identity or item-size budget.
+    pub fn put_tagged(&self, key: &[u8], tag: u8, value: &[u8]) -> Result<()> {
+        self.db.inner.put_internal(tag, key, value)
     }
 
     /// Delete `key` inside this epoch.
@@ -670,10 +758,18 @@ const _: fn() = || {
 };
 
 impl<'epoch> Writer<'epoch> {
-    /// Insert or overwrite `key` with `value` inside the parent [`Epoch`].
+    /// Insert or overwrite `key` with `value` (tag `0`) inside the parent [`Epoch`].
     #[inline]
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.inner.put_internal(key, value)
+        self.inner.put_internal(0, key, value)
+    }
+
+    /// Insert or overwrite `key` with a 1-byte `tag` and `value` inside the parent [`Epoch`].
+    ///
+    /// The tag is stored alongside the value without changing key identity or item-size budget.
+    #[inline]
+    pub fn put_tagged(&mut self, key: &[u8], tag: u8, value: &[u8]) -> Result<()> {
+        self.inner.put_internal(tag, key, value)
     }
 
     /// Delete `key` inside the parent [`Epoch`].
@@ -982,14 +1078,31 @@ impl Database {
         self.inner.map.get_latest(key)
     }
 
+    /// Read latest 1-byte record tag and value (including uncommitted writes in the current epoch).
+    pub fn get_tagged(&self, key: &[u8]) -> Option<(u8, Vec<u8>)> {
+        self.inner.map.get_latest_tagged(key)
+    }
+
     /// Read latest value into `out` (including uncommitted writes in the current epoch).
     pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
         self.inner.map.get_latest_into(key, out)
     }
 
+    /// Read latest value into `out`, returning `Some(tag)` if found (including uncommitted
+    /// writes in the current epoch, leaving `out` untouched when absent).
+    pub fn get_tagged_into(&self, key: &[u8], out: &mut Vec<u8>) -> Option<u8> {
+        self.inner.map.get_latest_tagged_into(key, out)
+    }
+
     /// Read latest value via callback (including uncommitted writes). Callback must not re-enter.
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.inner.map.get_latest_with(key, f)
+    }
+
+    /// Read latest 1-byte record tag and value via callback (including uncommitted writes).
+    /// Callback must not re-enter.
+    pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
+        self.inner.map.get_latest_tagged_with(key, f)
     }
 
     /// Read latest value size (including uncommitted writes).
@@ -1002,10 +1115,24 @@ impl Database {
         self.inner.map.for_each_latest(f);
     }
 
-    /// Insert or overwrite `key` with `value` in the current uncommitted epoch.
+    /// Visit all latest live items with their 1-byte record tags (including uncommitted
+    /// writes). Callback must not re-enter.
+    pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
+        self.inner.map.for_each_latest_tagged(f);
+    }
+
+    /// Insert or overwrite `key` with `value` (tag `0`) in the current uncommitted epoch.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.reap_forgotten_epoch();
-        self.inner.put_internal(key, value)
+        self.inner.put_internal(0, key, value)
+    }
+
+    /// Insert or overwrite `key` with a 1-byte `tag` and `value` in the current uncommitted epoch.
+    ///
+    /// The tag is stored alongside the value without changing key identity or item-size budget.
+    pub fn put_tagged(&mut self, key: &[u8], tag: u8, value: &[u8]) -> Result<()> {
+        self.reap_forgotten_epoch();
+        self.inner.put_internal(tag, key, value)
     }
 
     /// Delete `key` in the current uncommitted epoch.

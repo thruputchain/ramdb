@@ -99,11 +99,11 @@ impl Entry {
     }
 
     #[inline(always)]
-    fn latest_value(&self) -> Option<&[u8]> {
+    fn latest_tagged(&self) -> Option<(u8, &[u8])> {
         if self.removed {
             None
         } else {
-            Some(&self.kv[self.key_len as usize..])
+            Some((self.tag, &self.kv[self.key_len as usize..]))
         }
     }
 
@@ -148,6 +148,7 @@ impl Entry {
         if self.kv.len() > klen {
             self.kv = self.kv[..klen].to_vec().into_boxed_slice();
         }
+        self.tag = 0;
         self.removed = true;
     }
 
@@ -559,7 +560,6 @@ impl ShardTable {
             let e = self.slots[idx].as_mut().unwrap();
             e.prev = Some(old_node);
             e.lsn = write_lsn;
-            e.tag = 0;
             e.strip_value_to_key();
             self.retained_count += 1;
         }
@@ -667,11 +667,11 @@ impl ShardTable {
         (retained_removed, still_dirty)
     }
 
-    fn iter_latest(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+    fn iter_latest_tagged(&self) -> impl Iterator<Item = (&[u8], u8, &[u8])> {
         self.slots
             .iter()
             .filter_map(|s| s.as_ref())
-            .filter_map(|e| e.latest_value().map(|v| (e.key(), v)))
+            .filter_map(|e| e.latest_tagged().map(|(tag, val)| (e.key(), tag, val)))
     }
 
     fn iter_at(&self, view_lsn: u64) -> impl Iterator<Item = (&[u8], u8, &[u8])> {
@@ -810,53 +810,71 @@ impl ShardedMap {
 
     #[inline]
     pub fn get_latest(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.get_latest_tagged(key).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn get_latest_tagged(&self, key: &[u8]) -> Option<(u8, Vec<u8>)> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
         table
             .get_entry(hash, key)
-            .and_then(|e| e.latest_value().map(|v| v.to_vec()))
+            .and_then(|e| e.latest_tagged().map(|(t, v)| (t, v.to_vec())))
     }
 
     #[inline]
     pub fn get_latest_into(&self, key: &[u8], out: &mut Vec<u8>) -> bool {
+        self.get_latest_tagged_into(key, out).is_some()
+    }
+
+    #[inline]
+    pub fn get_latest_tagged_into(&self, key: &[u8], out: &mut Vec<u8>) -> Option<u8> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
-        if let Some(val) = table.get_entry(hash, key).and_then(|e| e.latest_value()) {
+        if let Some((tag, val)) = table.get_entry(hash, key).and_then(|e| e.latest_tagged()) {
             out.clear();
             out.extend_from_slice(val);
-            true
+            Some(tag)
         } else {
-            false
+            None
         }
     }
 
     #[inline]
     pub fn get_latest_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.get_latest_tagged_with(key, |_, v| f(v))
+    }
+
+    #[inline]
+    pub fn get_latest_tagged_with<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(u8, &[u8]) -> R,
+    ) -> Option<R> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
         table
             .get_entry(hash, key)
-            .and_then(|e| e.latest_value().map(f))
+            .and_then(|e| e.latest_tagged().map(|(t, v)| f(t, v)))
     }
 
     #[inline]
     pub fn get_latest_size(&self, key: &[u8]) -> Option<usize> {
-        let hash = self.hash_key(key);
-        let idx = self.shard_index(hash);
-        let table = self.shards[idx].lock.read().unwrap();
-        table
-            .get_entry(hash, key)
-            .and_then(|e| e.latest_value().map(|v| v.len()))
+        self.get_latest_tagged_with(key, |_, v| v.len())
     }
 
     pub fn for_each_latest(&self, mut f: impl FnMut(&[u8], &[u8])) {
+        self.for_each_latest_tagged(|k, _, v| f(k, v));
+    }
+
+    pub fn for_each_latest_tagged(&self, mut f: impl FnMut(&[u8], u8, &[u8])) {
         for slot in &self.shards {
             let table = slot.lock.read().unwrap();
-            for (k, v) in table.iter_latest() {
-                f(k, v);
+            for (k, tag, v) in table.iter_latest_tagged() {
+                f(k, tag, v);
             }
         }
     }
@@ -865,13 +883,22 @@ impl ShardedMap {
 
     #[inline]
     pub fn get_committed(&self, key: &[u8], tracker: &VersionTracker) -> Option<Vec<u8>> {
+        self.get_committed_tagged(key, tracker).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn get_committed_tagged(
+        &self,
+        key: &[u8],
+        tracker: &VersionTracker,
+    ) -> Option<(u8, Vec<u8>)> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
         let view_lsn = tracker.committed_lsn();
         table
             .get_entry(hash, key)
-            .and_then(|e| e.version_at(view_lsn).map(|(_, v)| v.to_vec()))
+            .and_then(|e| e.version_at(view_lsn).map(|(t, v)| (t, v.to_vec())))
     }
 
     #[inline]
@@ -881,19 +908,29 @@ impl ShardedMap {
         tracker: &VersionTracker,
         out: &mut Vec<u8>,
     ) -> bool {
+        self.get_committed_tagged_into(key, tracker, out).is_some()
+    }
+
+    #[inline]
+    pub fn get_committed_tagged_into(
+        &self,
+        key: &[u8],
+        tracker: &VersionTracker,
+        out: &mut Vec<u8>,
+    ) -> Option<u8> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
         let view_lsn = tracker.committed_lsn();
-        if let Some((_, val)) = table
+        if let Some((tag, val)) = table
             .get_entry(hash, key)
             .and_then(|e| e.version_at(view_lsn))
         {
             out.clear();
             out.extend_from_slice(val);
-            true
+            Some(tag)
         } else {
-            false
+            None
         }
     }
 
@@ -904,52 +941,66 @@ impl ShardedMap {
         tracker: &VersionTracker,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Option<R> {
+        self.get_committed_tagged_with(key, tracker, |_, v| f(v))
+    }
+
+    #[inline]
+    pub fn get_committed_tagged_with<R>(
+        &self,
+        key: &[u8],
+        tracker: &VersionTracker,
+        f: impl FnOnce(u8, &[u8]) -> R,
+    ) -> Option<R> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
         let view_lsn = tracker.committed_lsn();
         table
             .get_entry(hash, key)
-            .and_then(|e| e.version_at(view_lsn).map(|(_, v)| f(v)))
+            .and_then(|e| e.version_at(view_lsn).map(|(t, v)| f(t, v)))
     }
 
     #[inline]
     pub fn get_committed_size(&self, key: &[u8], tracker: &VersionTracker) -> Option<usize> {
-        let hash = self.hash_key(key);
-        let idx = self.shard_index(hash);
-        let table = self.shards[idx].lock.read().unwrap();
-        let view_lsn = tracker.committed_lsn();
-        table
-            .get_entry(hash, key)
-            .and_then(|e| e.version_at(view_lsn).map(|(_, v)| v.len()))
+        self.get_committed_tagged_with(key, tracker, |_, v| v.len())
     }
 
     // --- Pinned point-in-time reads for ReadView & Disk Snapshots ---
 
     #[inline]
     pub fn get_at(&self, key: &[u8], view_lsn: u64) -> Option<Vec<u8>> {
+        self.get_at_tagged(key, view_lsn).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn get_at_tagged(&self, key: &[u8], view_lsn: u64) -> Option<(u8, Vec<u8>)> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
         table
             .get_entry(hash, key)
-            .and_then(|e| e.version_at(view_lsn).map(|(_, v)| v.to_vec()))
+            .and_then(|e| e.version_at(view_lsn).map(|(t, v)| (t, v.to_vec())))
     }
 
     #[inline]
     pub fn get_at_into(&self, key: &[u8], view_lsn: u64, out: &mut Vec<u8>) -> bool {
+        self.get_at_tagged_into(key, view_lsn, out).is_some()
+    }
+
+    #[inline]
+    pub fn get_at_tagged_into(&self, key: &[u8], view_lsn: u64, out: &mut Vec<u8>) -> Option<u8> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
-        if let Some((_, val)) = table
+        if let Some((tag, val)) = table
             .get_entry(hash, key)
             .and_then(|e| e.version_at(view_lsn))
         {
             out.clear();
             out.extend_from_slice(val);
-            true
+            Some(tag)
         } else {
-            false
+            None
         }
     }
 
@@ -960,29 +1011,38 @@ impl ShardedMap {
         view_lsn: u64,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Option<R> {
+        self.get_at_tagged_with(key, view_lsn, |_, v| f(v))
+    }
+
+    #[inline]
+    pub fn get_at_tagged_with<R>(
+        &self,
+        key: &[u8],
+        view_lsn: u64,
+        f: impl FnOnce(u8, &[u8]) -> R,
+    ) -> Option<R> {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
         table
             .get_entry(hash, key)
-            .and_then(|e| e.version_at(view_lsn).map(|(_, v)| f(v)))
+            .and_then(|e| e.version_at(view_lsn).map(|(t, v)| f(t, v)))
     }
 
     #[inline]
     pub fn get_at_size(&self, key: &[u8], view_lsn: u64) -> Option<usize> {
-        let hash = self.hash_key(key);
-        let idx = self.shard_index(hash);
-        let table = self.shards[idx].lock.read().unwrap();
-        table
-            .get_entry(hash, key)
-            .and_then(|e| e.version_at(view_lsn).map(|(_, v)| v.len()))
+        self.get_at_tagged_with(key, view_lsn, |_, v| v.len())
     }
 
     pub fn for_each_at(&self, view_lsn: u64, mut f: impl FnMut(&[u8], &[u8])) {
+        self.for_each_at_tagged(view_lsn, |k, _, v| f(k, v));
+    }
+
+    pub fn for_each_at_tagged(&self, view_lsn: u64, mut f: impl FnMut(&[u8], u8, &[u8])) {
         for slot in &self.shards {
             let table = slot.lock.read().unwrap();
-            for (k, _, v) in table.iter_at(view_lsn) {
-                f(k, v);
+            for (k, tag, v) in table.iter_at(view_lsn) {
+                f(k, tag, v);
             }
         }
     }
@@ -1408,6 +1468,58 @@ mod tests {
             .unwrap();
         assert_eq!(reused_val.as_ptr(), orig_ptr);
         assert_eq!(reused_val.as_slice(), v1.as_slice());
+    }
+
+    #[test]
+    fn version_reuse_and_free_versions_overwrite_stale_tags() {
+        let mut shard = ShardTable::with_capacity(16, 0);
+        let h1 = 0x1111_2222_3333_4444u64;
+        let h2 = 0x5555_6666_7777_8888u64;
+        let h3 = 0x9999_AAAA_BBBB_CCCCu64;
+
+        // 1. `can_reuse_prev` path: build a 2-node prev chain on k1 (tags 11, 22, head 33),
+        //    then overwrite at write_lsn=3 with fast_gc_safe_lsn=3 (> head lsn 2).
+        //    `dead_prev` must adopt head's old tag (33) and recycle the tail node (tag 11).
+        shard.put(h1, 11, b"k1", b"v0", 0, 0, false);
+        shard.put(h1, 22, b"k1", b"v1", 1, 0, false);
+        shard.put(h1, 33, b"k1", b"v2", 2, 0, false);
+        shard.put(h1, 44, b"k1", b"v3", 3, 3, false);
+
+        assert_eq!(shard.free_versions.len(), 1);
+        let idx1 = shard.find_slot(h1, b"k1").unwrap();
+        let e1 = shard.slots[idx1].as_ref().unwrap();
+        assert_eq!(e1.latest_tagged(), Some((44, b"v3".as_slice())));
+        assert_eq!(e1.version_at(3), Some((33, b"v2".as_slice())));
+        assert!(e1.prev.as_ref().unwrap().prev.is_none());
+
+        // 2. `take_old_version_for_value` popping from `free_versions` (which holds stale tag 11)
+        //    must overwrite the popped node's tag with 0 on an untagged overwrite.
+        shard.put(h2, 0, b"k2", b"plain-v0", 2, 0, false);
+        shard.put(h2, 77, b"k2", b"tagged-v1", 3, 0, false);
+        assert!(shard.free_versions.is_empty());
+        let idx2 = shard.find_slot(h2, b"k2").unwrap();
+        let e2 = shard.slots[idx2].as_ref().unwrap();
+        assert_eq!(e2.latest_tagged(), Some((77, b"tagged-v1".as_slice())));
+        assert_eq!(e2.version_at(3), Some((0, b"plain-v0".as_slice())));
+
+        // 3. Recycle a non-zero tagged OldVersion into `free_versions`, then verify
+        //    `take_tombstone_version` clears its tag and value when k3 is deleted and reinserted.
+        shard.put(h3, 99, b"k3", b"live", 0, 0, false);
+        shard.put(h3, 88, b"k3", b"live2", 1, 0, false);
+        let (reclaimed, _) = shard.prune_dirty(2, &[], true);
+        assert!(reclaimed >= 1);
+        assert!(!shard.free_versions.is_empty());
+
+        // Cross-epoch remove on k3 pushes head (tag 88), then reinsert at LSN 3 pushes a
+        // tombstone popped via `take_tombstone_version` (must read as None at LSN 3, tag=0).
+        shard.remove(h3, b"k3", 2, false);
+        shard.put(h3, 55, b"k3", b"reborn", 3, 0, false);
+        let idx3 = shard.find_slot(h3, b"k3").unwrap();
+        let e3 = shard.slots[idx3].as_ref().unwrap();
+        assert_eq!(e3.latest_tagged(), Some((55, b"reborn".as_slice())));
+        assert_eq!(e3.version_at(3), None);
+        assert_eq!(e3.prev.as_ref().unwrap().tag, 0);
+        assert_eq!(e3.version_at(2), Some((88, b"live2".as_slice())));
     }
 
     #[test]

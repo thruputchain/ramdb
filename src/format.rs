@@ -17,7 +17,7 @@
 //!
 //! DataChunk payload: exact sequence of packed records (no padding):
 //!   [0]      record_kind (1 = Put, 2 = Remove)
-//!   [1]      tag (u8, reserved; 0 in v1 plain API)
+//!   [1]      tag (u8, caller-defined 1-byte record tag; 0 on plain `put`)
 //!   [2..4]   key_len (u16 LE, >= 1)
 //!   [4..8]   val_len (u32 LE; 0 for Remove)
 //!   [8..]    key[key_len] || val[val_len]
@@ -323,7 +323,7 @@ pub(crate) fn encode_remove(dst: &mut Vec<u8>, key: &[u8]) {
 pub struct DecodedRecord<'a> {
     /// Record operation kind (`Put` or `Remove`).
     pub kind: RecordKind,
-    /// Reserved 1-byte record tag (`0` in the v1 plain API).
+    /// Caller-defined 1-byte record tag (`0` on plain `put`, or the value passed to `put_tagged`).
     pub tag: u8,
     /// Non-empty key bytes.
     pub key: &'a [u8],

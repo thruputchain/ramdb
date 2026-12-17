@@ -61,7 +61,7 @@ A `DataChunk` payload contains one or more packed records with no inter-record p
 Offset  Size      Field        Description
 ------  --------  -----------  ------------------------------------------------
 0       1         record_kind  1 = Put, 2 = Remove
-1       1         tag          Reserved 1-byte tag (0 in v1 plain API)
+1       1         tag          1-byte caller-defined record tag (0 on plain `put`, caller value via `put_tagged`)
 2       2         key_len      u16 LE, must be >= 1
 4       4         val_len      u32 LE; must be 0 for Remove
 8       key_len   key          Key bytes
@@ -71,7 +71,7 @@ Offset  Size      Field        Description
 Validation rules:
 - Empty keys (`key_len == 0`) are invalid and rejected as `Error::Corruption`.
 - `Remove` records are valid in WAL files only; a `Remove` record in a snapshot file is `Error::Corruption`.
-- On the write path (`put`, `remove`, `SnapshotWriter::put`), every record must satisfy `24 + key_len + val_len <= Config::max_item_bytes` (default `DEFAULT_MAX_ITEM_BYTES = 64 KiB`, valid range `25..=MAX_CHUNK_BYTES`). On-disk recovery and verification enforce the hard format ceiling `24 + key_len + val_len <= MAX_CHUNK_BYTES` (which also implies `8 + key_len + val_len <= MAX_CHUNK_BYTES`) regardless of `Config::max_item_bytes`.
+- On the write path (`put`, `put_tagged`, `remove`, `SnapshotWriter::put`, `SnapshotWriter::put_tagged`), every record must satisfy `24 + key_len + val_len <= Config::max_item_bytes` (default `DEFAULT_MAX_ITEM_BYTES = 64 KiB`, valid range `25..=MAX_CHUNK_BYTES`). The 1-byte `tag` is already included in the 8-byte record header and does not reduce the key/value budget. On-disk recovery and verification enforce the hard format ceiling `24 + key_len + val_len <= MAX_CHUNK_BYTES` (which also implies `8 + key_len + val_len <= MAX_CHUNK_BYTES`) regardless of `Config::max_item_bytes`.
 - The chunk must terminate cleanly on a record boundary with zero trailing bytes.
 
 ### `Commit` Payload (`frame_kind = 2`, 16 Bytes)

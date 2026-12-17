@@ -43,15 +43,22 @@ impl PartitionConfig {
         (h % (num_shards as u64)) as u32
     }
 
-    /// Hash a `(key, value)` record into a 64-bit digest for offline reshard verification.
+    /// Hash a `(key, tag, value)` record into a 64-bit digest for offline reshard verification.
     #[inline]
-    pub fn record_digest(&self, key: &[u8], value: &[u8]) -> u64 {
+    pub fn record_digest_tagged(&self, key: &[u8], tag: u8, value: &[u8]) -> u64 {
         let mut h = SipHasher24::new(self.seed_k0, self.seed_k1);
         h.write(&(key.len() as u64).to_le_bytes());
         h.write(key);
+        h.write(&[tag]);
         h.write(&(value.len() as u64).to_le_bytes());
         h.write(value);
         h.finish()
+    }
+
+    /// Hash an untagged `(key, value)` record (tag `0`) into a 64-bit digest.
+    #[inline]
+    pub fn record_digest(&self, key: &[u8], value: &[u8]) -> u64 {
+        self.record_digest_tagged(key, 0, value)
     }
 }
 

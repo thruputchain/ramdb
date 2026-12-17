@@ -44,7 +44,9 @@ pub struct SnapshotStats {
 ///
 /// # Preconditions
 /// - Callers must supply each key at most once (guaranteed when streaming from
-///   [`crate::ReadOnlyDatabase::for_each`] or [`crate::ReadView::for_each`]).
+///   [`crate::ReadOnlyDatabase::for_each`], [`crate::ReadOnlyDatabase::for_each_tagged`],
+///   [`crate::ReadView::for_each`], or [`crate::ReadView::for_each_tagged`]). Use
+///   `for_each_tagged` with [`SnapshotWriter::put_tagged`] to preserve non-zero record tags.
 /// - The destination directory must not already exist; [`SnapshotWriter::create`]
 ///   atomically creates the leaf directory and acquires the `ramdb` directory lock for the
 ///   writer's lifetime so concurrent openers cannot race with an in-progress snapshot.
@@ -186,11 +188,19 @@ impl SnapshotWriter {
         self.end_lsn
     }
 
-    /// Append one live key-value pair to the snapshot.
+    /// Append one live key-value pair (tag `0`) to the snapshot.
     ///
     /// Rejects empty keys and items exceeding `cfg.max_item_bytes`. Callers must ensure
     /// keys are unique across the snapshot.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put_tagged(key, 0, value)
+    }
+
+    /// Append one live key-value pair with a 1-byte `tag` to the snapshot.
+    ///
+    /// Rejects empty keys and items exceeding `cfg.max_item_bytes`. Callers must ensure
+    /// keys are unique across the snapshot.
+    pub fn put_tagged(&mut self, key: &[u8], tag: u8, value: &[u8]) -> Result<()> {
         if self.poisoned {
             return Err(Error::Io(std::io::Error::other(
                 "snapshot writer poisoned by earlier I/O error",
@@ -214,7 +224,7 @@ impl SnapshotWriter {
         {
             self.flush_chunk()?;
         }
-        encode_put(&mut self.chunk_buf, 0, key, value);
+        encode_put(&mut self.chunk_buf, tag, key, value);
         self.total_items += 1;
         Ok(())
     }
