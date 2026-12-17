@@ -10,7 +10,7 @@ use ramdb::format::{
     CommitPayload, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FileKind, FrameHeader,
     FrameKind,
 };
-use ramdb::{Config, Database, Error};
+use ramdb::{Config, Database, Error, TornTailReason, VerifyReport};
 
 struct TempDir {
     path: PathBuf,
@@ -1389,12 +1389,27 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         f.write_all(&[0u8; 128]).unwrap();
         drop(f);
 
-        // verify() stays strict; open() recovers LSN 2, truncates torn write-ahead chunk,
-        // and surfaces the truncated tail size and reason via stats().
+        // verify() stays strict; verify_recoverable() reports the torn tail without mutating disk;
+        // open() recovers LSN 2, truncates torn write-ahead chunk, and surfaces stats().
         assert!(matches!(
             Database::verify(dir.path()),
             Err(Error::Corruption(_))
         ));
+        let rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
+        assert_eq!(
+            rep,
+            VerifyReport {
+                loaded_lsn: 2,
+                torn_tail_bytes: (FRAME_HEADER_SIZE + 128) as u64,
+                torn_tail_reason: Some(TornTailReason::UncommittedDataChunk),
+            }
+        );
+        // verify_recoverable must NOT modify the WAL file on disk.
+        assert_eq!(
+            fs::metadata(&log).unwrap().len(),
+            orig_len + (FRAME_HEADER_SIZE + 128) as u64
+        );
+
         let db = Database::open(dir.path(), test_cfg()).unwrap();
         let st = db.stats();
         assert_eq!(st.current_lsn, 2);
@@ -1404,13 +1419,22 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         );
         assert_eq!(
             st.torn_tail_reason,
-            Some("uncommitted data chunk without commit")
+            Some(TornTailReason::UncommittedDataChunk)
         );
         assert_eq!(fs::metadata(&log).unwrap().len(), orig_len);
         assert_eq!(db.get(b"k2").as_deref(), Some(b"v2".as_slice()));
         drop(db);
 
-        // Clean reopen after truncation reports zero truncated bytes and no reason.
+        // Clean reopen and verify_recoverable after truncation report zero bytes and None.
+        let clean_rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
+        assert_eq!(
+            clean_rep,
+            VerifyReport {
+                loaded_lsn: 2,
+                torn_tail_bytes: 0,
+                torn_tail_reason: None,
+            }
+        );
         let db2 = Database::open(dir.path(), test_cfg()).unwrap();
         assert_eq!(db2.stats().torn_tail_bytes_truncated, 0);
         assert_eq!(db2.stats().torn_tail_reason, None);
@@ -1478,12 +1502,30 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
             Database::verify(dir.path()),
             Err(Error::Corruption(_))
         ));
+        let rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
+        assert_eq!(
+            rep,
+            VerifyReport {
+                loaded_lsn: 1,
+                torn_tail_bytes: lsn2_bytes,
+                torn_tail_reason: Some(TornTailReason::CommitPayloadCrcMismatch),
+            }
+        );
+        // verify_recoverable leaves the damaged tail intact on disk for inspection/archival.
+        assert_eq!(fs::metadata(&log).unwrap().len(), raw.len() as u64);
 
         let db = Database::open(dir.path(), test_cfg()).unwrap();
         let st = db.stats();
         assert_eq!(st.current_lsn, 1);
         assert_eq!(st.torn_tail_bytes_truncated, lsn2_bytes);
-        assert_eq!(st.torn_tail_reason, Some("commit payload CRC mismatch"));
+        assert_eq!(
+            st.torn_tail_reason,
+            Some(TornTailReason::CommitPayloadCrcMismatch)
+        );
+        assert_eq!(
+            st.torn_tail_reason.unwrap().to_string(),
+            "commit payload CRC mismatch"
+        );
         assert_eq!(db.get(b"k1").as_deref(), Some(b"v1".as_slice()));
         assert_eq!(db.get(b"k2"), None);
         drop(db);
@@ -1493,6 +1535,66 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         assert_eq!(db2.stats().current_lsn, 1);
         assert_eq!(db2.stats().torn_tail_bytes_truncated, 0);
         assert_eq!(db2.stats().torn_tail_reason, None);
+    }
+
+    // 4. verify_recoverable still strictly rejects non-final WAL corruption.
+    {
+        let dir = TempDir::new("verify-recoverable-rejects-non-final");
+        let mut cfg = test_cfg();
+        cfg.wal_file_threshold = 64; // force WAL rollover between commits
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put(b"k1", b"val-one-padding").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        db.put(b"k2", b"val-two-padding").unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        drop(db);
+
+        let log0 = dir.path().join("0.log");
+        let mut raw0 = fs::read(&log0).unwrap();
+        let last = raw0.len() - 1;
+        raw0[last] ^= 0xFF;
+        fs::write(&log0, &raw0).unwrap();
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::verify_recoverable(dir.path(), &cfg),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 5. Both verify() and verify_recoverable() reject a torn/corrupt tail on the final WAL
+    //    when its last valid commit falls below max_snapshot_end_lsn (below-snapshot WAL gap).
+    {
+        let dir = TempDir::new("verify-recoverable-rejects-below-snap-tail-gap");
+        let mut cfg = test_cfg();
+        cfg.min_retained_lsn = Some(0);
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        db.put(b"a", b"2").unwrap();
+        let (lsn2, snap) = db.sync_and_snapshot().unwrap();
+        assert_eq!(lsn2, 2);
+        snap.wait().unwrap();
+        drop(db);
+
+        // Corrupt the final Commit frame in 0.log (LSN 1 -> commit for LSN 2, below 2.snap).
+        let log = dir.path().join("0.log");
+        let mut raw = fs::read(&log).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(&log, &raw).unwrap();
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::verify_recoverable(dir.path(), &cfg),
+            Err(Error::Corruption(_))
+        ));
     }
 }
 

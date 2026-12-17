@@ -1,5 +1,6 @@
 //! Recovery, verification, rollback truncation, and WAL/snapshot cleanup.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -183,6 +184,75 @@ pub struct WalFile {
     pub bytes: u64,
 }
 
+/// Reason why trailing bytes in the final WAL file were classified as a torn or corrupt tail
+/// during recovery or [`crate::Database::verify_recoverable`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TornTailReason {
+    /// Partial WAL file header at EOF on a freshly rolled trailing WAL file.
+    TruncatedWalFileHeader,
+    /// All-zero WAL file header on a freshly rolled trailing WAL file.
+    ZeroFilledWalFileHeader,
+    /// Truncated frame header at EOF on the final WAL file.
+    TruncatedFrameHeader,
+    /// All-zero trailing bytes at EOF on the final WAL file.
+    ZeroFilledTail,
+    /// All-zero frame header followed by non-zero trailing bytes with no later valid commit.
+    CorruptZeroHeaderTail,
+    /// Corrupt frame header (bad kind, reserved bytes, length, or CRC) with no later valid commit.
+    CorruptFrameHeader,
+    /// Truncated `DataChunk` payload at EOF on the final WAL file.
+    TruncatedDataChunkPayload,
+    /// One or more complete `DataChunk` frames without a following `Commit` frame.
+    UncommittedDataChunk,
+    /// Corrupt uncommitted `DataChunk` payload (during spilled-batch verification) with no later valid commit.
+    CorruptUncommittedDataChunk,
+    /// `DataChunk` payload CRC mismatch with no later valid commit.
+    DataChunkPayloadCrcMismatch,
+    /// Truncated `Commit` frame payload at EOF on the final WAL file.
+    TruncatedCommitPayload,
+    /// `Commit` frame payload CRC mismatch with no later valid commit.
+    CommitPayloadCrcMismatch,
+    /// `Commit` frame chunk count mismatch with no later valid commit.
+    CommitChunkCountMismatch,
+    /// `Commit` frame `chunks_crc` mismatch with no later valid commit.
+    CommitChunksCrcMismatch,
+}
+
+impl fmt::Display for TornTailReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::TruncatedWalFileHeader => "truncated WAL file header",
+            Self::ZeroFilledWalFileHeader => "zero-filled WAL file header",
+            Self::TruncatedFrameHeader => "truncated frame header",
+            Self::ZeroFilledTail => "zero-filled tail",
+            Self::CorruptZeroHeaderTail => "corrupt zero-header tail",
+            Self::CorruptFrameHeader => "corrupt frame header",
+            Self::TruncatedDataChunkPayload => "truncated data chunk payload",
+            Self::UncommittedDataChunk => "uncommitted data chunk without commit",
+            Self::CorruptUncommittedDataChunk => "corrupt uncommitted data chunk",
+            Self::DataChunkPayloadCrcMismatch => "data chunk payload CRC mismatch",
+            Self::TruncatedCommitPayload => "truncated commit payload",
+            Self::CommitPayloadCrcMismatch => "commit payload CRC mismatch",
+            Self::CommitChunkCountMismatch => "commit chunk count mismatch",
+            Self::CommitChunksCrcMismatch => "commit chunks CRC mismatch",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Diagnostic report returned by [`crate::Database::verify_recoverable`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// Highest valid committed exclusive LSN recoverable from disk.
+    pub loaded_lsn: u64,
+    /// Trailing WAL bytes on the final WAL file that [`crate::Database::open`] would truncate
+    /// (`0` if the database has no torn tail).
+    pub torn_tail_bytes: u64,
+    /// Reason the trailing WAL bytes would be truncated on [`crate::Database::open`], if any.
+    pub torn_tail_reason: Option<TornTailReason>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RecoveryInfo {
     pub loaded_lsn: u64,
@@ -192,17 +262,17 @@ pub(crate) struct RecoveryInfo {
     /// Exact uncovered on-disk WAL bytes remaining after recovery (excluding frames
     /// `< max_snapshot_end_lsn` inside a WAL file that straddles the snapshot boundary).
     pub uncovered_wal_bytes: u64,
-    /// Bytes truncated from a torn or corrupt final WAL tail during read-write recovery.
-    pub torn_tail_bytes_truncated: u64,
-    /// Short reason why the final WAL tail was truncated during recovery, if any.
-    pub torn_tail_reason: Option<&'static str>,
+    /// Trailing bytes detected (and truncated when `truncate_tail == true`) on the final WAL file.
+    pub torn_tail_bytes: u64,
+    /// Reason why the final WAL tail was classified as torn/corrupt, if any.
+    pub torn_tail_reason: Option<TornTailReason>,
 }
 
 struct WalLoadResult {
     end_lsn: u64,
     uncovered_bytes: u64,
-    torn_tail_bytes_truncated: u64,
-    torn_tail_reason: Option<&'static str>,
+    torn_tail_bytes: u64,
+    torn_tail_reason: Option<TornTailReason>,
 }
 
 /// List all canonical snapshot and WAL files in `dir`, sorted ascending by LSN.
@@ -376,12 +446,15 @@ fn rest_is_zero<R: Read>(r: &mut R) -> std::io::Result<bool> {
 ///   If `false` (`verify` / `open_at_lsn`), opens every file read-only and leaves tails untouched.
 /// - `verify_all`: if `true`, validates every snapshot and WAL file in `dir`, not just the active
 ///   recovery suffix.
+/// - `tolerate_final_tail`: if `true`, treats a torn or corrupt tail on the final WAL file (with
+///   no subsequent valid `Commit` frame) as recoverable instead of returning `Error::Corruption`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recover(
     dir: &Path,
     target_lsn: Option<u64>,
     truncate_tail: bool,
     verify_all: bool,
+    tolerate_final_tail: bool,
     max_item_bytes: usize,
     max_threads: usize,
     full_fsync: bool,
@@ -447,8 +520,8 @@ pub(crate) fn recover(
 
     let mut prev_wal_end_lsn: Option<u64> = None;
     let mut uncovered_wal_bytes = 0u64;
-    let mut torn_tail_bytes_truncated = 0u64;
-    let mut torn_tail_reason: Option<&'static str> = None;
+    let mut torn_tail_bytes = 0u64;
+    let mut torn_tail_reason: Option<TornTailReason> = None;
     for (i, wal) in wal_slice.iter().enumerate() {
         if target_lsn.is_some_and(|t| cur_lsn >= t) {
             break;
@@ -481,6 +554,7 @@ pub(crate) fn recover(
             is_last_file,
             truncate_tail,
             verify_all,
+            tolerate_final_tail,
             max_item_bytes,
             max_threads,
             full_fsync,
@@ -488,10 +562,19 @@ pub(crate) fn recover(
         )?;
         prev_wal_end_lsn = Some(wal_res.end_lsn);
         uncovered_wal_bytes = uncovered_wal_bytes.saturating_add(wal_res.uncovered_bytes);
-        if wal_res.torn_tail_bytes_truncated > 0 {
-            torn_tail_bytes_truncated = wal_res.torn_tail_bytes_truncated;
+        if wal_res.torn_tail_bytes > 0 {
+            torn_tail_bytes = wal_res.torn_tail_bytes;
             torn_tail_reason = wal_res.torn_tail_reason;
         }
+    }
+
+    if verify_all
+        && let Some(last_wal_end) = prev_wal_end_lsn
+        && last_wal_end < max_snapshot_end_lsn
+    {
+        return Err(Error::corruption(format!(
+            "WAL history ends at LSN {last_wal_end}, leaving a gap below snapshot LSN {max_snapshot_end_lsn}"
+        )));
     }
 
     if let Some(target) = target_lsn
@@ -506,7 +589,7 @@ pub(crate) fn recover(
         max_snapshot_bytes,
         oldest_recoverable_lsn,
         uncovered_wal_bytes,
-        torn_tail_bytes_truncated,
+        torn_tail_bytes,
         torn_tail_reason,
     })
 }
@@ -691,7 +774,7 @@ fn log_torn_tail_truncation(
     wal_name: &str,
     offset: u64,
     recovered_lsn: u64,
-    reason: &str,
+    reason: TornTailReason,
 ) {
     use std::io::Write;
     let _ = writeln!(
@@ -709,9 +792,9 @@ fn truncate_and_sync_tail(
     truncated: u64,
     wal_name: &str,
     recovered_lsn: u64,
-    reason: &'static str,
+    reason: TornTailReason,
     full_fsync: bool,
-) -> Result<(u64, Option<&'static str>)> {
+) -> Result<(u64, Option<TornTailReason>)> {
     file.set_len(new_len)?;
     if truncated > 0 {
         log_torn_tail_truncation(truncated, wal_name, new_len, recovered_lsn, reason);
@@ -734,12 +817,13 @@ fn load_wal_file(
     is_last_file: bool,
     truncate_tail: bool,
     verify_all: bool,
+    tolerate_final_tail: bool,
     max_item_bytes: usize,
     max_threads: usize,
     full_fsync: bool,
     map: &mut Option<&mut ShardedMap>,
 ) -> Result<WalLoadResult> {
-    let tolerate_corrupt_tail = is_last_file && !verify_all;
+    let tolerate_corrupt_tail = is_last_file && tolerate_final_tail;
     let path = dir.join(&wal.name);
     let file = if is_last_file && truncate_tail {
         OpenOptions::new().read(true).write(true).open(&path)?
@@ -756,24 +840,19 @@ fn load_wal_file(
             && wal.begin_lsn == *cur_lsn
             && (got == 0 || is_valid_partial_wal_file_header(&fhdr_raw[..got], wal.begin_lsn))
         {
-            let (torn_tail_bytes_truncated, torn_tail_reason) = if truncate_tail && got > 0 {
-                let f = reader.into_inner();
-                truncate_and_sync_tail(
-                    &f,
-                    0,
-                    wal.bytes,
-                    &wal.name,
-                    *cur_lsn,
-                    "truncated WAL file header",
-                    full_fsync,
-                )?
-            } else {
+            let reason = TornTailReason::TruncatedWalFileHeader;
+            let (torn_tail_bytes, torn_tail_reason) = if got == 0 {
                 (0, None)
+            } else if truncate_tail {
+                let f = reader.into_inner();
+                truncate_and_sync_tail(&f, 0, wal.bytes, &wal.name, *cur_lsn, reason, full_fsync)?
+            } else {
+                (wal.bytes, (wal.bytes > 0).then_some(reason))
             };
             return Ok(WalLoadResult {
                 end_lsn: wal.begin_lsn,
                 uncovered_bytes: 0,
-                torn_tail_bytes_truncated,
+                torn_tail_bytes,
                 torn_tail_reason,
             });
         }
@@ -787,24 +866,17 @@ fn load_wal_file(
         && fhdr_raw.iter().all(|&b| b == 0)
         && rest_is_zero(&mut reader)?
     {
-        let (torn_tail_bytes_truncated, torn_tail_reason) = if truncate_tail {
+        let reason = TornTailReason::ZeroFilledWalFileHeader;
+        let (torn_tail_bytes, torn_tail_reason) = if truncate_tail {
             let f = reader.into_inner();
-            truncate_and_sync_tail(
-                &f,
-                0,
-                wal.bytes,
-                &wal.name,
-                *cur_lsn,
-                "zero-filled WAL file header",
-                full_fsync,
-            )?
+            truncate_and_sync_tail(&f, 0, wal.bytes, &wal.name, *cur_lsn, reason, full_fsync)?
         } else {
-            (0, None)
+            (wal.bytes, (wal.bytes > 0).then_some(reason))
         };
         return Ok(WalLoadResult {
             end_lsn: wal.begin_lsn,
             uncovered_bytes: 0,
-            torn_tail_bytes_truncated,
+            torn_tail_bytes,
             torn_tail_reason,
         });
     }
@@ -891,7 +963,7 @@ fn load_wal_file(
     let mut expected_file_lsn: u64 = wal.begin_lsn;
     let mut applied_commits = false;
     let mut uncommitted = false;
-    let mut tail_reason: Option<&'static str> = None;
+    let mut tail_reason: Option<TornTailReason> = None;
     let mut pending_meta: Vec<PendingChunkMeta> = Vec::new();
     let mut arena: Vec<u8> = Vec::with_capacity((wal.bytes as usize).min(PARALLEL_WAVE_BYTES));
     let mut wave: Vec<WaveChunk> = Vec::new();
@@ -911,7 +983,7 @@ fn load_wal_file(
                 || (is_last_file && is_valid_partial_frame_header(&raw_hdr[..got]))
             {
                 uncommitted = true;
-                tail_reason = Some("truncated frame header");
+                tail_reason = Some(TornTailReason::TruncatedFrameHeader);
                 break;
             }
             return Err(Error::corruption(format!(
@@ -920,19 +992,19 @@ fn load_wal_file(
             )));
         }
 
-        // All-zero frame header: torn tail on last file if rest is zero, or (during open)
-        // if no valid Commit frame follows in the remainder of the final WAL file.
+        // All-zero frame header: torn tail on last file if rest is zero, or (when tolerating
+        // a corrupt final tail) if no valid Commit frame follows in the remainder of the file.
         if raw_hdr.iter().all(|&b| b == 0) {
             if is_last_file && rest_is_zero(&mut reader)? {
                 uncommitted = true;
-                tail_reason = Some("zero-filled tail");
+                tail_reason = Some(TornTailReason::ZeroFilledTail);
                 break;
             }
             if tolerate_corrupt_tail
                 && !contains_valid_commit_after(&mut reader, pos + 1, expected_file_lsn)?
             {
                 uncommitted = true;
-                tail_reason = Some("corrupt zero-header tail");
+                tail_reason = Some(TornTailReason::CorruptZeroHeaderTail);
                 break;
             }
             return Err(Error::corruption(format!(
@@ -948,7 +1020,7 @@ fn load_wal_file(
                     && !contains_valid_commit_after(&mut reader, pos + 1, expected_file_lsn)?
                 {
                     uncommitted = true;
-                    tail_reason = Some("corrupt frame header");
+                    tail_reason = Some(TornTailReason::CorruptFrameHeader);
                     break;
                 }
                 return Err(err);
@@ -970,7 +1042,7 @@ fn load_wal_file(
                         arena.truncate(start);
                         if is_last_file {
                             uncommitted = true;
-                            tail_reason = Some("truncated data chunk payload");
+                            tail_reason = Some(TornTailReason::TruncatedDataChunkPayload);
                             break;
                         }
                         return Err(Error::corruption(format!(
@@ -980,7 +1052,7 @@ fn load_wal_file(
                     }
                     pos += (FRAME_HEADER_SIZE + plen) as u64;
                     uncommitted = true;
-                    tail_reason = Some("uncommitted data chunk without commit");
+                    tail_reason = Some(TornTailReason::UncommittedDataChunk);
                     pending_bytes += plen;
                     pending_meta.push(PendingChunkMeta {
                         payload_offset,
@@ -1000,7 +1072,7 @@ fn load_wal_file(
                     if pgot < plen {
                         if is_last_file {
                             uncommitted = true;
-                            tail_reason = Some("truncated data chunk payload");
+                            tail_reason = Some(TornTailReason::TruncatedDataChunkPayload);
                             break;
                         }
                         return Err(Error::corruption(format!(
@@ -1010,7 +1082,7 @@ fn load_wal_file(
                     }
                     pos += (FRAME_HEADER_SIZE + plen) as u64;
                     uncommitted = true;
-                    tail_reason = Some("uncommitted data chunk without commit");
+                    tail_reason = Some(TornTailReason::UncommittedDataChunk);
                     pending_meta.push(PendingChunkMeta {
                         payload_offset,
                         payload_len: plen,
@@ -1050,7 +1122,7 @@ fn load_wal_file(
                                 wave.clear();
                                 pending_start_chunk = 0;
                                 uncommitted = true;
-                                tail_reason = Some("corrupt uncommitted data chunk");
+                                tail_reason = Some(TornTailReason::CorruptUncommittedDataChunk);
                                 break;
                             }
                             return Err(err);
@@ -1066,7 +1138,7 @@ fn load_wal_file(
                             && !contains_valid_commit_after(&mut reader, pos, expected_file_lsn)?
                         {
                             uncommitted = true;
-                            tail_reason = Some("data chunk payload CRC mismatch");
+                            tail_reason = Some(TornTailReason::DataChunkPayloadCrcMismatch);
                             break;
                         }
                         return Err(Error::corruption(format!(
@@ -1083,7 +1155,7 @@ fn load_wal_file(
                 if pgot < COMMIT_PAYLOAD_SIZE {
                     if is_last_file {
                         uncommitted = true;
-                        tail_reason = Some("truncated commit payload");
+                        tail_reason = Some(TornTailReason::TruncatedCommitPayload);
                         break;
                     }
                     return Err(Error::corruption(format!(
@@ -1097,7 +1169,7 @@ fn load_wal_file(
                         && !contains_valid_commit_after(&mut reader, pos + 1, expected_file_lsn)?
                     {
                         uncommitted = true;
-                        tail_reason = Some("commit payload CRC mismatch");
+                        tail_reason = Some(TornTailReason::CommitPayloadCrcMismatch);
                         break;
                     }
                     return Err(Error::corruption(format!(
@@ -1114,7 +1186,7 @@ fn load_wal_file(
                         && !contains_valid_commit_after(&mut reader, pos, expected_file_lsn)?
                     {
                         uncommitted = true;
-                        tail_reason = Some("commit chunk count mismatch");
+                        tail_reason = Some(TornTailReason::CommitChunkCountMismatch);
                         break;
                     }
                     return Err(Error::corruption(format!(
@@ -1135,7 +1207,7 @@ fn load_wal_file(
                         && !contains_valid_commit_after(&mut reader, pos, expected_file_lsn)?
                     {
                         uncommitted = true;
-                        tail_reason = Some("commit chunks CRC mismatch");
+                        tail_reason = Some(TornTailReason::CommitChunksCrcMismatch);
                         break;
                     }
                     return Err(Error::corruption(format!(
@@ -1316,10 +1388,10 @@ fn load_wal_file(
         )?;
     }
 
-    let (torn_tail_bytes_truncated, torn_tail_reason) = if uncommitted {
+    let (torn_tail_bytes, torn_tail_reason) = if uncommitted {
+        let truncated = wal.bytes.saturating_sub(last_commit_off);
+        let reason = tail_reason.unwrap_or(TornTailReason::UncommittedDataChunk);
         if truncate_tail {
-            let truncated = wal.bytes.saturating_sub(last_commit_off);
-            let reason = tail_reason.unwrap_or("uncommitted trailing WAL bytes");
             let f = reader.into_inner();
             truncate_and_sync_tail(
                 &f,
@@ -1331,7 +1403,7 @@ fn load_wal_file(
                 full_fsync,
             )?
         } else {
-            (0, None)
+            (truncated, (truncated > 0).then_some(reason))
         }
     } else {
         if is_last_file && truncate_tail && applied_commits {
@@ -1356,7 +1428,7 @@ fn load_wal_file(
     Ok(WalLoadResult {
         end_lsn: expected_file_lsn,
         uncovered_bytes: file_uncovered_bytes,
-        torn_tail_bytes_truncated,
+        torn_tail_bytes,
         torn_tail_reason,
     })
 }

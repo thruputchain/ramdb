@@ -29,6 +29,7 @@ use std::thread::{self, JoinHandle};
 
 pub use error::{Error, Result};
 pub use format::DEFAULT_MAX_ITEM_BYTES;
+pub use recovery::{TornTailReason, VerifyReport};
 pub use snapshot::{SnapshotStats, SnapshotWriter};
 pub use wal::SyncStats;
 
@@ -161,9 +162,9 @@ pub struct DbStats {
     /// Trailing WAL bytes truncated from a torn or corrupt final tail during [`Database::open`]
     /// (`0` after a clean open or [`Database::open_truncate`]).
     pub torn_tail_bytes_truncated: u64,
-    /// Short reason why trailing WAL bytes were truncated during [`Database::open`],
+    /// Reason why trailing WAL bytes were truncated during [`Database::open`],
     /// or `None` when recovery did not truncate a tail.
-    pub torn_tail_reason: Option<&'static str>,
+    pub torn_tail_reason: Option<TornTailReason>,
 }
 
 struct BgState {
@@ -203,7 +204,7 @@ struct Inner {
     last_snapshot_bytes: AtomicU64,
     snap_bytes_out: AtomicU64,
     torn_tail_bytes_truncated: u64,
-    torn_tail_reason: Option<&'static str>,
+    torn_tail_reason: Option<TornTailReason>,
 
     bg_wakeup: Arc<(Mutex<BgState>, Condvar)>,
     /// Serializes GC sweeps between `ramdb-bg` and manual `Database::collect_garbage()` so a
@@ -617,6 +618,7 @@ impl Database {
             Some(lsn),
             false,
             false,
+            true,
             format::MAX_CHUNK_BYTES,
             cfg.recovery_threads,
             cfg.full_fsync,
@@ -644,6 +646,11 @@ impl Database {
     }
 
     /// Verify the integrity of all database files using `cfg.recovery_threads`.
+    ///
+    /// Strict mode: rejects any non-zero trailing garbage or bad header/payload/commit CRC on
+    /// the final WAL file with [`Error::Corruption`]. Use [`Database::verify_recoverable`] for
+    /// a read-only post-crash health check that applies the same final-WAL torn-tail rules as
+    /// [`Database::open`].
     pub fn verify_with_config(dir: impl AsRef<Path>, cfg: &Config) -> Result<u64> {
         cfg.validate()?;
         let info = recovery::recover(
@@ -651,12 +658,41 @@ impl Database {
             None,
             false,
             true,
+            false,
             format::MAX_CHUNK_BYTES,
             cfg.recovery_threads,
             false,
             None,
         )?;
         Ok(info.loaded_lsn)
+    }
+
+    /// Read-only recovery check using the same final-WAL torn-tail rules as [`Database::open`].
+    ///
+    /// Validates every snapshot, every non-final WAL file, below-snapshot WAL continuity, and
+    /// all committed frames strictly without modifying files on disk. If the final WAL file ends
+    /// with a torn or corrupt uncommitted tail (with no subsequent valid `Commit` frame), returns
+    /// `Ok(VerifyReport)` with the recoverable `loaded_lsn`, `torn_tail_bytes`, and
+    /// `torn_tail_reason` so callers can inspect or archive the directory before [`Database::open`]
+    /// truncates the tail.
+    pub fn verify_recoverable(dir: impl AsRef<Path>, cfg: &Config) -> Result<VerifyReport> {
+        cfg.validate()?;
+        let info = recovery::recover(
+            dir.as_ref(),
+            None,
+            false,
+            true,
+            true,
+            format::MAX_CHUNK_BYTES,
+            cfg.recovery_threads,
+            false,
+            None,
+        )?;
+        Ok(VerifyReport {
+            loaded_lsn: info.loaded_lsn,
+            torn_tail_bytes: info.torn_tail_bytes,
+            torn_tail_reason: info.torn_tail_reason,
+        })
     }
 
     fn open_internal(
@@ -675,6 +711,7 @@ impl Database {
             target_lsn,
             !truncate,
             false,
+            true,
             format::MAX_CHUNK_BYTES,
             cfg.recovery_threads,
             cfg.full_fsync,
@@ -734,6 +771,11 @@ impl Database {
             .uncovered_wal_bytes
             .saturating_add(format::FILE_HEADER_SIZE as u64);
 
+        let (torn_tail_bytes_truncated, torn_tail_reason) = if truncate {
+            (0, None)
+        } else {
+            (info.torn_tail_bytes, info.torn_tail_reason)
+        };
         let min_retained_lsn = cfg.min_retained_lsn;
         let inner = Arc::new(Inner {
             dir,
@@ -751,8 +793,8 @@ impl Database {
             covered_wal_bytes: AtomicU64::new(0),
             last_snapshot_bytes: AtomicU64::new(info.max_snapshot_bytes),
             snap_bytes_out: AtomicU64::new(0),
-            torn_tail_bytes_truncated: info.torn_tail_bytes_truncated,
-            torn_tail_reason: info.torn_tail_reason,
+            torn_tail_bytes_truncated,
+            torn_tail_reason,
             bg_wakeup: Arc::clone(&bg_wakeup),
             gc_sweep_mu: Mutex::new(()),
             cleanup_mu: Mutex::new(()),
