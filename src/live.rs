@@ -1,14 +1,17 @@
-//! Opt-in live (uncommitted-inclusive) read handle and partitioned batch write API.
+//! Opt-in live (uncommitted-inclusive) read handle and parallel batch write APIs.
 //!
 //! Most applications should use [`crate::Reader`], [`crate::ReadView`], and [`crate::Epoch`],
 //! which isolate readers from uncommitted writes until [`crate::Database::sync`] completes.
 //!
 //! This module exists for embedders whose own concurrency protocol publishes uncommitted
-//! in-memory state to readers before `sync()` finishes, or that need to apply pre-partitioned,
-//! ordered operation batches in parallel across a single epoch.
+//! in-memory state to readers before `sync()` finishes, or that need to drive parallel writes
+//! across a single epoch via [`crate::Database::apply_parallel`] or
+//! [`crate::Database::apply_partitions`].
 
 use std::sync::Arc;
 
+use crate::Inner;
+use crate::error::Result;
 use crate::map::ShardedMap;
 
 /// A single write operation in an ordered partition passed to
@@ -41,10 +44,10 @@ pub enum PartitionOp<'a> {
 ///   target shard, before [`crate::Database::sync`] completes. Unlike [`crate::Reader`] and
 ///   [`crate::ReadView`], `LatestReader` provides no snapshot isolation across keys.
 /// - **Ignores database poison:** If a dirty [`crate::Epoch`] or a failed
-///   [`crate::Database::apply_partitions`] call poisons the parent [`crate::Database`],
-///   `LatestReader` still reads whatever in-memory mutations occurred prior to failure.
-///   Embedders that publish uncommitted state through `LatestReader` must fail-stop or stop
-///   serving reads if the writer poisons.
+///   [`crate::Database::apply_parallel`] / [`crate::Database::apply_partitions`] call poisons
+///   the parent [`crate::Database`], `LatestReader` still reads whatever in-memory mutations
+///   occurred prior to failure. Embedders that publish uncommitted state through `LatestReader`
+///   must fail-stop or stop serving reads if the writer poisons.
 /// - **Per-shard synchronization:** Each write acquires and releases the target key's shard
 ///   write lock, and each read acquires and releases that shard's read lock. Once a write
 ///   returns, any later read of that key (including cross-key visibility ordered by external
@@ -155,5 +158,56 @@ impl LatestReader {
             self.map.shard_count()
         );
         self.map.for_each_shard_latest_tagged(partition, f);
+    }
+}
+
+/// Shared (`Sync`) write handle scoped to [`crate::Database::apply_parallel`].
+///
+/// Allows embedders that already own a warm thread pool to drive parallel writes directly into
+/// the current uncommitted epoch without copying operations into temporary descriptors or
+/// spawning additional OS threads.
+///
+/// In safe Rust, the scoped borrow lifetime on [`crate::Database::apply_parallel`] enforces that
+/// workers cannot outlive the closure (for example with `std::thread::scope`). Embedders that
+/// erase the lifetime across `unsafe` or FFI to dispatch onto an external thread pool must join
+/// every worker using this handle before the closure exits on **every** path (normal return,
+/// early `Err`, or panic unwind).
+///
+/// Callers should partition keys disjointly across concurrent threads: if two threads mutate the
+/// same key concurrently, the final winner is nondeterministic, though in-memory state and WAL
+/// replay always agree.
+pub struct ParallelWriter<'a> {
+    inner: &'a Inner,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ParallelWriter<'_>>();
+};
+
+impl<'a> ParallelWriter<'a> {
+    pub(crate) fn new(inner: &'a Inner) -> Self {
+        Self { inner }
+    }
+
+    /// Insert or overwrite `key` with `value` (tag `0`) inside the current uncommitted epoch.
+    #[inline]
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.inner.put_internal(0, key, value)
+    }
+
+    /// Insert or overwrite `key` with a 1-byte `tag` and `value` inside the current uncommitted
+    /// epoch.
+    ///
+    /// The tag is stored alongside the value without changing key identity or item-size budget.
+    #[inline]
+    pub fn put_tagged(&self, key: &[u8], tag: u8, value: &[u8]) -> Result<()> {
+        self.inner.put_internal(tag, key, value)
+    }
+
+    /// Delete `key` inside the current uncommitted epoch.
+    #[inline]
+    pub fn remove(&self, key: &[u8]) -> Result<()> {
+        self.inner.remove_internal(key)
     }
 }

@@ -3044,3 +3044,250 @@ fn live_latest_reader_scan_partition_out_of_bounds_panics() {
     let count = live.scan_partition_count();
     live.scan_partition_tagged(count, |_, _, _| {});
 }
+
+#[test]
+fn live_apply_parallel_drives_external_threads_and_poisons_on_partial_error() {
+    let dir = TempDir::new("live-apply-parallel");
+    let mut cfg = test_cfg();
+    cfg.max_item_bytes = 128;
+    cfg.wal_write_ahead_bytes = 256;
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    let live = db.latest_reader();
+    let committed = db.reader();
+
+    // Seed a key to delete inside apply_parallel.
+    db.put(b"to-remove", b"bye").unwrap();
+    assert_eq!(db.sync().unwrap(), 1);
+
+    // Empty closure returns arbitrary R cleanly.
+    let val = db.apply_parallel(|_| Ok(42usize)).unwrap();
+    assert_eq!(val, 42);
+
+    // Multi-threaded external scope writes directly via &ParallelWriter (put, put_tagged, remove).
+    db.apply_parallel(|pw| {
+        thread::scope(|s| {
+            for t in 0..4usize {
+                s.spawn(move || {
+                    for i in 0..32usize {
+                        let k = format!("ext-{t}-{i}");
+                        let v = format!("val-{t}-{i}");
+                        if t == 0 {
+                            pw.put(k.as_bytes(), v.as_bytes()).unwrap();
+                        } else {
+                            pw.put_tagged(k.as_bytes(), (t as u8) + 1, v.as_bytes())
+                                .unwrap();
+                        }
+                    }
+                });
+            }
+            s.spawn(move || {
+                pw.remove(b"to-remove").unwrap();
+            });
+        });
+        Ok(())
+    })
+    .unwrap();
+
+    // Uncommitted writes are visible to LatestReader, hidden from committed Reader.
+    assert_eq!(live.get_tagged(b"ext-0-0"), Some((0, b"val-0-0".to_vec())));
+    assert_eq!(
+        live.get_tagged(b"ext-2-15"),
+        Some((3, b"val-2-15".to_vec()))
+    );
+    assert_eq!(live.get(b"to-remove"), None);
+    assert_eq!(committed.get(b"ext-0-0"), None);
+    assert_eq!(committed.get(b"ext-2-15"), None);
+    assert_eq!(
+        committed.get(b"to-remove").as_deref(),
+        Some(b"bye".as_slice())
+    );
+
+    assert_eq!(db.sync().unwrap(), 2);
+    assert_eq!(committed.get(b"to-remove"), None);
+
+    // Pre-mutation error after a prior uncommitted db.put() does NOT poison and preserves prior write.
+    db.put(b"still-healthy", b"yes").unwrap();
+    assert!(matches!(
+        db.apply_parallel(|_| Err::<(), _>(Error::invalid("pre-mutation abort"))),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(db.sync().unwrap(), 3);
+
+    // Multi-threaded error propagation where one worker hits TooBig while peers succeed poisons DB.
+    let err = db.apply_parallel(|pw| {
+        let first_err = std::sync::Mutex::new(None);
+        thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..32usize {
+                    let k = format!("partial-peer-{i}");
+                    let _ = pw.put_tagged(k.as_bytes(), 5, b"must-not-commit");
+                }
+            });
+            s.spawn(|| {
+                let huge = vec![0x5Au8; 256];
+                if let Err(e) = pw.put_tagged(b"too-big", 5, &huge) {
+                    *first_err.lock().unwrap() = Some(e);
+                }
+            });
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        Ok(())
+    });
+    assert!(matches!(err, Err(Error::TooBig { .. })));
+    assert!(matches!(db.sync(), Err(Error::Poisoned)));
+
+    // Calling apply_parallel on an already-poisoned DB returns Poisoned without running closure.
+    let mut ran = false;
+    assert!(matches!(
+        db.apply_parallel(|_| {
+            ran = true;
+            Ok(())
+        }),
+        Err(Error::Poisoned)
+    ));
+    assert!(!ran);
+    assert_eq!(committed.get(b"partial-peer-0"), None);
+
+    drop(committed);
+    drop(live);
+    drop(db);
+
+    let db2 = Database::open(dir.path(), cfg).unwrap();
+    assert_eq!(db2.stats().current_lsn, 3);
+    for t in 0..4usize {
+        for i in 0..32usize {
+            let k = format!("ext-{t}-{i}");
+            let v = format!("val-{t}-{i}");
+            let expected_tag = if t == 0 { 0 } else { (t as u8) + 1 };
+            assert_eq!(
+                db2.get_tagged(k.as_bytes()),
+                Some((expected_tag, v.into_bytes()))
+            );
+        }
+    }
+    assert_eq!(db2.get(b"to-remove"), None);
+    assert_eq!(
+        db2.get(b"still-healthy").as_deref(),
+        Some(b"yes".as_slice())
+    );
+    for i in 0..32usize {
+        assert_eq!(db2.get(format!("partial-peer-{i}").as_bytes()), None);
+    }
+}
+
+#[test]
+fn live_apply_parallel_unwind_and_forgotten_epoch_poison_semantics() {
+    let dir = TempDir::new("live-apply-parallel-unwind");
+    let cfg = test_cfg();
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+
+    // Panic BEFORE any mutation inside apply_parallel (even with a prior uncommitted db.put)
+    // must NOT poison the database, and the prior write must still commit cleanly.
+    db.put(b"prior", b"ok").unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = db.apply_parallel(|_| -> Result<(), Error> {
+            panic!("pre-mutation panic");
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(db.sync().unwrap(), 1);
+
+    // Panic AFTER a mutation inside a scoped worker thread must poison the database and discard
+    // partial writes on reopen.
+    let committed = db.reader();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = db.apply_parallel(|pw| -> Result<(), Error> {
+            thread::scope(|s| {
+                s.spawn(|| {
+                    pw.put(b"unwound-write", b"partial").unwrap();
+                });
+                s.spawn(|| {
+                    pw.put(b"unwound-other", b"partial").unwrap();
+                    panic!("worker panic after mutation");
+                });
+            });
+            Ok(())
+        });
+    }));
+    assert!(res.is_err());
+    assert!(matches!(db.sync(), Err(Error::Poisoned)));
+    assert_eq!(committed.get(b"unwound-write"), None);
+    drop(committed);
+    drop(db);
+
+    let mut db2 = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert_eq!(db2.stats().current_lsn, 1);
+    assert_eq!(db2.get(b"prior").as_deref(), Some(b"ok".as_slice()));
+    assert_eq!(db2.get(b"unwound-write"), None);
+    assert_eq!(db2.get(b"unwound-other"), None);
+
+    // Forgotten dirty Epoch must also cause apply_parallel to fail with Poisoned without running f.
+    let epoch = db2.begin_epoch();
+    epoch.put(b"forgotten", b"dirty").unwrap();
+    std::mem::forget(epoch);
+
+    let mut ran = false;
+    assert!(matches!(
+        db2.apply_parallel(|_| {
+            ran = true;
+            Ok(())
+        }),
+        Err(Error::Poisoned)
+    ));
+    assert!(!ran);
+}
+
+#[test]
+fn live_apply_parallel_concurrent_same_key_matches_wal_replay() {
+    let dir = TempDir::new("live-apply-parallel-same-key");
+    let cfg = test_cfg();
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+
+    // Multiple threads concurrently put/put_tagged/remove the same hot keys.
+    // Final winners are nondeterministic, but in-memory state and WAL replay must agree.
+    db.apply_parallel(|pw| {
+        thread::scope(|s| {
+            for t in 0..8usize {
+                s.spawn(move || {
+                    for round in 0..64usize {
+                        for k_idx in 0..4usize {
+                            let k = format!("hot-{k_idx}");
+                            match (t + round) % 3 {
+                                0 => {
+                                    let v = format!("t{t}-r{round}");
+                                    pw.put(k.as_bytes(), v.as_bytes()).unwrap();
+                                }
+                                1 => {
+                                    let v = format!("tag-t{t}-r{round}");
+                                    pw.put_tagged(k.as_bytes(), (t as u8) + 1, v.as_bytes())
+                                        .unwrap();
+                                }
+                                _ => {
+                                    pw.remove(k.as_bytes()).unwrap();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.sync().unwrap(), 1);
+
+    let mut mem_state = std::collections::BTreeMap::new();
+    for k_idx in 0..4usize {
+        let k = format!("hot-{k_idx}").into_bytes();
+        mem_state.insert(k.clone(), db.get_tagged(&k));
+    }
+    drop(db);
+
+    let db2 = Database::open(dir.path(), cfg).unwrap();
+    assert_eq!(db2.stats().current_lsn, 1);
+    for (k, expected) in mem_state {
+        assert_eq!(db2.get_tagged(&k), expected);
+    }
+}

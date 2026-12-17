@@ -34,7 +34,8 @@ pub enum Error {
     NotFound,
     /// Database handle was poisoned because a dirty [`crate::Epoch`] was dropped (or forgotten)
     /// without calling [`crate::Epoch::sync`] or [`crate::Epoch::sync_and_snapshot`], or because
-    /// a [`crate::Database::apply_partitions`] call failed or panicked after applying mutations.
+    /// a [`crate::Database::apply_parallel`] or [`crate::Database::apply_partitions`] call failed
+    /// or panicked after applying mutations.
     /// Committed [`crate::Reader`] and [`crate::ReadView`] handles never observe the poisoned
     /// epoch's writes, while read-your-own-writes `Database::get*`/`for_each` and
     /// [`crate::live::LatestReader`] still reflect in-memory state until the handle is dropped.

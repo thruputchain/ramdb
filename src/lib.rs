@@ -242,7 +242,7 @@ impl RetentionState {
     }
 }
 
-struct Inner {
+pub(crate) struct Inner {
     dir: PathBuf,
     cfg: Config,
     map: Arc<ShardedMap>,
@@ -264,10 +264,11 @@ struct Inner {
     /// leaked via `mem::forget`.
     epoch_open: AtomicBool,
     /// Set to `true` once a mutation enters a WAL head/shard; reset by `Database::begin_epoch`
-    /// and `Database::sync`, and swapped/restored around `Database::apply_partitions`.
+    /// and `Database::sync`, and swapped/restored around `Database::apply_parallel`.
     epoch_mutated: AtomicBool,
     /// Set to `true` if a dirty [`Epoch`] is dropped/forgotten or a mutating
-    /// [`Database::apply_partitions`] call aborts early (sticky fail-stop).
+    /// [`Database::apply_parallel`] (including [`Database::apply_partitions`]) call aborts early
+    /// (sticky fail-stop).
     epoch_poisoned: AtomicBool,
 
     bg_wakeup: Arc<(Mutex<BgState>, Condvar)>,
@@ -1155,35 +1156,31 @@ impl Database {
         self.inner.remove_internal(key)
     }
 
-    /// Apply pre-partitioned, ordered write batches into the current uncommitted epoch.
+    /// Execute a caller-driven parallel write closure against the current uncommitted epoch
+    /// using a scoped [`live::ParallelWriter`] (`Send + Sync`).
     ///
-    /// Operations within each partition execute strictly in slice order. Independent non-empty
-    /// partitions may execute in parallel across scoped worker threads (small batches run inline
-    /// on the calling thread without spawning threads). Callers should ensure keys are disjoint
-    /// across partitions; if two partitions write the same key, the final winner is
-    /// nondeterministic (though in-memory state and WAL replay always agree).
+    /// Unlike [`Database::apply_partitions`], this lets an embedder drive writes directly from
+    /// its own warm worker pool without copying operation descriptors or spawning extra threads.
+    /// Callers should partition keys disjointly across concurrent threads; if two threads mutate
+    /// the same key concurrently, the final winner is nondeterministic, though in-memory state
+    /// and WAL replay always agree.
     ///
-    /// All worker threads are joined before this method returns, including on error or panic.
-    /// If an error or panic occurs after at least one mutation from this batch has entered the
-    /// WAL/map, the [`Database`] is permanently poisoned (`Error::Poisoned`) so partial batch
-    /// writes can never commit under a later LSN. If an error occurs before any mutation from
-    /// this batch is applied, the database is not poisoned.
-    pub fn apply_partitions(&mut self, partitions: &[&[live::PartitionOp<'_>]]) -> Result<()> {
+    /// If the database or WAL is already poisoned, this returns `Err(Error::Poisoned)` or
+    /// `Err(Error::Io)` immediately without invoking `f`.
+    ///
+    /// If `f` returns `Err` or unwinds after at least one mutation from this call entered the
+    /// WAL/map, the [`Database`] is permanently poisoned (`Error::Poisoned`) so partial writes
+    /// can never commit under a later LSN: committed [`Reader`] and [`ReadView`] handles never
+    /// observe those partial writes, while `Database::get*` and [`live::LatestReader`] reflect
+    /// in-memory state until the handle is dropped and reopened. If `f` fails or unwinds before
+    /// mutating anything, the database is not poisoned.
+    pub fn apply_parallel<R>(
+        &mut self,
+        f: impl FnOnce(&live::ParallelWriter<'_>) -> Result<R>,
+    ) -> Result<R> {
         self.reap_forgotten_epoch();
         self.inner.check_not_poisoned()?;
         self.inner.wal.check_poisoned()?;
-
-        let mut non_empty_count = 0usize;
-        let mut total_ops = 0usize;
-        for part in partitions {
-            if !part.is_empty() {
-                non_empty_count += 1;
-                total_ops = total_ops.saturating_add(part.len());
-            }
-        }
-        if non_empty_count == 0 {
-            return Ok(());
-        }
 
         struct ApplyBatchGuard<'a> {
             inner: &'a Inner,
@@ -1210,115 +1207,145 @@ impl Database {
             succeeded: false,
         };
 
-        let apply_op = |inner: &Inner, op: &live::PartitionOp<'_>| match *op {
-            live::PartitionOp::Put { key, tag, value } => inner.put_internal(tag, key, value),
-            live::PartitionOp::Remove { key } => inner.remove_internal(key),
-        };
+        let writer = live::ParallelWriter::new(&self.inner);
+        let out = f(&writer)?;
+        guard.succeeded = true;
+        Ok(out)
+    }
 
-        if non_empty_count <= 1 || total_ops < PARALLEL_APPLY_MIN_OPS {
-            for part in partitions {
-                for op in *part {
-                    apply_op(&self.inner, op)?;
-                }
+    /// Apply pre-partitioned, ordered write batches into the current uncommitted epoch.
+    ///
+    /// Operations within each partition execute strictly in slice order. Independent non-empty
+    /// partitions may execute in parallel across scoped worker threads (small batches run inline
+    /// on the calling thread without spawning threads). Callers should ensure keys are disjoint
+    /// across partitions; if two partitions write the same key, the final winner is
+    /// nondeterministic (though in-memory state and WAL replay always agree).
+    ///
+    /// All worker threads are joined before this method returns, including on error or panic.
+    /// If an error or panic occurs after at least one mutation from this batch has entered the
+    /// WAL/map, the [`Database`] is permanently poisoned (`Error::Poisoned`) so partial batch
+    /// writes can never commit under a later LSN. If an error occurs before any mutation from
+    /// this batch is applied, the database is not poisoned.
+    pub fn apply_partitions(&mut self, partitions: &[&[live::PartitionOp<'_>]]) -> Result<()> {
+        let mut non_empty_count = 0usize;
+        let mut total_ops = 0usize;
+        for part in partitions {
+            if !part.is_empty() {
+                non_empty_count += 1;
+                total_ops = total_ops.saturating_add(part.len());
             }
-            guard.succeeded = true;
-            return Ok(());
         }
 
-        static CACHED_MAX_WORKERS: OnceLock<usize> = OnceLock::new();
-        let max_workers = *CACHED_MAX_WORKERS.get_or_init(|| {
-            thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .clamp(1, MAX_APPLY_WORKERS)
-        });
-        let workers = max_workers.min(non_empty_count);
-
-        if workers <= 1 {
-            for part in partitions {
-                for op in *part {
-                    apply_op(&self.inner, op)?;
-                }
-            }
-            guard.succeeded = true;
-            return Ok(());
-        }
-
-        let inner: &Inner = &self.inner;
-        let next_part = AtomicUsize::new(0);
-        let abort = AtomicBool::new(false);
-        let first_err: Mutex<Option<Error>> = Mutex::new(None);
-
-        let run_worker = || {
-            struct WorkerPanicGuard<'a> {
-                abort: &'a AtomicBool,
-                clean: bool,
-            }
-            impl Drop for WorkerPanicGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.clean {
-                        self.abort.store(true, Ordering::Release);
-                    }
-                }
+        self.apply_parallel(|writer| {
+            if non_empty_count == 0 {
+                return Ok(());
             }
 
-            let mut panic_guard = WorkerPanicGuard {
-                abort: &abort,
-                clean: false,
+            let apply_op = |op: &live::PartitionOp<'_>| match *op {
+                live::PartitionOp::Put { key, tag, value } => writer.put_tagged(key, tag, value),
+                live::PartitionOp::Remove { key } => writer.remove(key),
             };
 
-            loop {
-                if abort.load(Ordering::Acquire) {
-                    break;
-                }
-                let idx = next_part.fetch_add(1, Ordering::Relaxed);
-                if idx >= partitions.len() {
-                    break;
-                }
-                let part = partitions[idx];
-                if part.is_empty() {
-                    continue;
-                }
-                for op in part {
-                    if abort.load(Ordering::Relaxed) {
-                        panic_guard.clean = true;
-                        return;
+            if non_empty_count <= 1 || total_ops < PARALLEL_APPLY_MIN_OPS {
+                for part in partitions {
+                    for op in *part {
+                        apply_op(op)?;
                     }
-                    if let Err(e) = apply_op(inner, op) {
-                        abort.store(true, Ordering::Release);
-                        let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(e);
+                }
+                return Ok(());
+            }
+
+            static CACHED_MAX_WORKERS: OnceLock<usize> = OnceLock::new();
+            let max_workers = *CACHED_MAX_WORKERS.get_or_init(|| {
+                thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, MAX_APPLY_WORKERS)
+            });
+            let workers = max_workers.min(non_empty_count);
+
+            if workers <= 1 {
+                for part in partitions {
+                    for op in *part {
+                        apply_op(op)?;
+                    }
+                }
+                return Ok(());
+            }
+
+            let next_part = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let first_err: Mutex<Option<Error>> = Mutex::new(None);
+
+            let run_worker = || {
+                struct WorkerPanicGuard<'a> {
+                    abort: &'a AtomicBool,
+                    clean: bool,
+                }
+                impl Drop for WorkerPanicGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.clean {
+                            self.abort.store(true, Ordering::Release);
                         }
-                        panic_guard.clean = true;
-                        return;
                     }
                 }
-            }
-            panic_guard.clean = true;
-        };
 
-        thread::scope(|s| {
-            for _ in 1..workers {
-                // If the OS refuses to spawn a helper thread, stop spawning and let the
-                // calling thread + already-spawned workers drain all remaining partitions.
-                if thread::Builder::new()
-                    .name("ramdb-apply".into())
-                    .spawn_scoped(s, run_worker)
-                    .is_err()
-                {
-                    break;
+                let mut panic_guard = WorkerPanicGuard {
+                    abort: &abort,
+                    clean: false,
+                };
+
+                loop {
+                    if abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_part.fetch_add(1, Ordering::Relaxed);
+                    if idx >= partitions.len() {
+                        break;
+                    }
+                    let part = partitions[idx];
+                    if part.is_empty() {
+                        continue;
+                    }
+                    for op in part {
+                        if abort.load(Ordering::Relaxed) {
+                            panic_guard.clean = true;
+                            return;
+                        }
+                        if let Err(e) = apply_op(op) {
+                            abort.store(true, Ordering::Release);
+                            let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            panic_guard.clean = true;
+                            return;
+                        }
+                    }
                 }
+                panic_guard.clean = true;
+            };
+
+            thread::scope(|s| {
+                for _ in 1..workers {
+                    // If the OS refuses to spawn a helper thread, stop spawning and let the
+                    // calling thread + already-spawned workers drain all remaining partitions.
+                    if thread::Builder::new()
+                        .name("ramdb-apply".into())
+                        .spawn_scoped(s, run_worker)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                run_worker();
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                return Err(err);
             }
-            run_worker();
-        });
-
-        if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(err);
-        }
-
-        guard.succeeded = true;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Durably flush all pending writes to the WAL, atomically publish them to committed
