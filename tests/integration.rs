@@ -752,9 +752,23 @@ fn config_rejects_max_item_bytes_above_chunk_limit_and_dirty_dropped_epoch_poiso
         assert!(res.is_err());
         assert!(matches!(db.sync(), Err(Error::Poisoned)));
     }
-    let db = Database::open(dir.path(), cfg).unwrap();
+    let db = Database::open(dir.path(), cfg.clone()).unwrap();
     assert_eq!(db.stats().current_lsn, 2);
     assert_eq!(db.get(b"before_panic"), None);
+    drop(db);
+
+    // 4. Forgetting a dirty Epoch via mem::forget also poisons on next &mut Database call.
+    {
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        let epoch = db.begin_epoch();
+        epoch.put(b"forgotten_key", b"must_not_commit").unwrap();
+        std::mem::forget(epoch);
+        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+        assert!(matches!(db.put(b"k_after", b"v"), Err(Error::Poisoned)));
+    }
+    let db = Database::open(dir.path(), cfg).unwrap();
+    assert_eq!(db.stats().current_lsn, 2);
+    assert_eq!(db.get(b"forgotten_key"), None);
 }
 
 #[test]
@@ -1646,6 +1660,73 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
         fs::write(&log, &raw).unwrap();
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::verify_recoverable(dir.path(), &cfg),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 6. Both verify() and verify_recoverable() reject overlapping WAL ranges (e.g. 0.log
+    //    containing commits through LSN 2 alongside a header-only 1.log).
+    {
+        let dir = TempDir::new("verify-recoverable-rejects-overlapping-wal");
+        let mut cfg = test_cfg();
+        cfg.min_retained_lsn = Some(0);
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        let (lsn1, snap) = db.sync_and_snapshot().unwrap();
+        assert_eq!(lsn1, 1);
+        snap.wait().unwrap();
+        db.put(b"a", b"2").unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        drop(db);
+
+        // Write a valid header-only 1.log overlapping 0.log's LSN 1..2 commit.
+        let hdr = FileHeader {
+            kind: FileKind::Wal,
+            begin_lsn: 1,
+        }
+        .encode();
+        fs::write(dir.path().join("1.log"), hdr).unwrap();
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::verify_recoverable(dir.path(), &cfg),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 7. Both verify() and verify_recoverable() reject a missing WAL at the start of retained
+    //    snapshot history (e.g. 1.snap + 3.snap + 2.log + 3.log, missing coverage for LSN 1..2).
+    {
+        let dir = TempDir::new("verify-recoverable-rejects-oldest-snap-gap");
+        let mut cfg = test_cfg();
+        cfg.wal_file_threshold = 64;
+        cfg.min_retained_lsn = Some(0);
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put(b"a", &[b'1'; 64]).unwrap();
+        let (lsn1, s1) = db.sync_and_snapshot().unwrap();
+        assert_eq!(lsn1, 1);
+        s1.wait().unwrap();
+        db.put(b"b", &[b'2'; 64]).unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        db.put(b"c", &[b'3'; 64]).unwrap();
+        let (lsn3, s3) = db.sync_and_snapshot().unwrap();
+        assert_eq!(lsn3, 3);
+        s3.wait().unwrap();
+        drop(db);
+
+        // Delete 0.log and 1.log so 1.snap has no WAL coverage up to 2.log.
+        let _ = fs::remove_file(dir.path().join("0.log"));
+        fs::remove_file(dir.path().join("1.log")).unwrap();
 
         assert!(matches!(
             Database::verify(dir.path()),

@@ -205,9 +205,13 @@ struct Inner {
     snap_bytes_out: AtomicU64,
     torn_tail_bytes_truncated: u64,
     torn_tail_reason: Option<TornTailReason>,
-    /// Set to `true` once any mutation enters a WAL head/shard during an active [`Epoch`].
+    /// Set to `true` by `begin_epoch` and cleared by `Epoch::sync`, `Epoch::sync_and_snapshot`,
+    /// or `Epoch::drop`. If still `true` when `&mut Database` is re-acquired, an `Epoch` was
+    /// leaked via `mem::forget`.
+    epoch_open: AtomicBool,
+    /// Set to `true` once a mutation enters a WAL head/shard; reset by `Database::begin_epoch`.
     epoch_mutated: AtomicBool,
-    /// Set to `true` if a dirty [`Epoch`] is dropped without syncing (sticky fail-stop).
+    /// Set to `true` if a dirty [`Epoch`] is dropped or forgotten without syncing (sticky fail-stop).
     epoch_poisoned: AtomicBool,
 
     bg_wakeup: Arc<(Mutex<BgState>, Condvar)>,
@@ -524,14 +528,15 @@ impl Reader {
 /// with [`Epoch::sync`] or [`Epoch::sync_and_snapshot`] statically guarantees that all
 /// worker borrows have ended before the WAL heads are drained.
 ///
-/// **Drop semantics (poison-on-dirty-drop):** Dropping an `Epoch` without calling `sync()`
-/// or `sync_and_snapshot()` does not roll back in-memory mutations. Instead, if at least one
-/// mutation entered the epoch before it was dropped (for example after an early `?` or worker
-/// panic), the parent [`Database`] is permanently poisoned (`Error::Poisoned`) so partially
-/// applied mutations can never commit under a later LSN. Committed [`Reader`] and [`ReadView`]
-/// handles never observe the dropped epoch's writes; drop and reopen the [`Database`] to
-/// recover cleanly to the last committed LSN. Dropping an untouched `Epoch` (zero applied
-/// mutations) does not poison the database.
+/// **Drop semantics (poison-on-dirty-drop):** Dropping (or forgetting via `mem::forget`) an
+/// `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory
+/// mutations. Instead, if at least one mutation entered the epoch before it ended (for example
+/// after an early `?` or worker panic), the parent [`Database`] is permanently poisoned
+/// (`Error::Poisoned`) so partially applied mutations can never commit under a later LSN.
+/// Committed [`Reader`] and [`ReadView`] handles never observe the dropped epoch's writes
+/// (read-your-own-writes `Database::get*`/`for_each` still reflect in-memory state until the
+/// handle is dropped); drop and reopen the [`Database`] to recover cleanly to the last committed
+/// LSN. Dropping an untouched `Epoch` (zero applied mutations) does not poison the database.
 ///
 /// If two concurrent [`Writer`] handles mutate the **same key** within one epoch, the final
 /// winner is nondeterministic (though in-memory state and WAL replay always agree on the
@@ -565,6 +570,7 @@ impl<'db> Epoch<'db> {
     /// Durably commit all pending writes in this epoch and return the new exclusive LSN.
     pub fn sync(mut self) -> Result<u64> {
         self.committed = true;
+        self.db.inner.epoch_open.store(false, Ordering::Release);
         self.db.sync()
     }
 
@@ -572,12 +578,19 @@ impl<'db> Epoch<'db> {
     /// returned exclusive LSN.
     pub fn sync_and_snapshot(mut self) -> Result<(u64, SnapshotHandle)> {
         self.committed = true;
+        self.db.inner.epoch_open.store(false, Ordering::Release);
         self.db.sync_and_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_wal_poisoned(&self) -> bool {
+        self.db.inner.wal.check_poisoned().is_err()
     }
 }
 
 impl Drop for Epoch<'_> {
     fn drop(&mut self) {
+        self.db.inner.epoch_open.store(false, Ordering::Release);
         if !self.committed && self.db.inner.epoch_mutated.load(Ordering::Acquire) {
             self.db.inner.epoch_poisoned.store(true, Ordering::Release);
         }
@@ -835,6 +848,7 @@ impl Database {
             snap_bytes_out: AtomicU64::new(0),
             torn_tail_bytes_truncated,
             torn_tail_reason,
+            epoch_open: AtomicBool::new(false),
             epoch_mutated: AtomicBool::new(false),
             epoch_poisoned: AtomicBool::new(false),
             bg_wakeup: Arc::clone(&bg_wakeup),
@@ -879,9 +893,22 @@ impl Database {
         }
     }
 
+    /// If a previous `Epoch` was leaked via `mem::forget` while dirty, poison the database now
+    /// that `&mut self` proves no `Epoch` can still be borrowed.
+    #[inline]
+    fn reap_forgotten_epoch(&mut self) {
+        if self.inner.epoch_open.swap(false, Ordering::AcqRel)
+            && self.inner.epoch_mutated.load(Ordering::Acquire)
+        {
+            self.inner.epoch_poisoned.store(true, Ordering::Release);
+        }
+    }
+
     /// Begin a scoped write epoch that can spawn parallel per-worker [`Writer`] handles.
     pub fn begin_epoch(&mut self) -> Epoch<'_> {
+        self.reap_forgotten_epoch();
         self.inner.epoch_mutated.store(false, Ordering::Release);
+        self.inner.epoch_open.store(true, Ordering::Release);
         Epoch {
             db: self,
             committed: false,
@@ -915,17 +942,20 @@ impl Database {
 
     /// Insert or overwrite `key` with `value` in the current uncommitted epoch.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.reap_forgotten_epoch();
         self.inner.put_internal(key, value)
     }
 
     /// Delete `key` in the current uncommitted epoch.
     pub fn remove(&mut self, key: &[u8]) -> Result<()> {
+        self.reap_forgotten_epoch();
         self.inner.remove_internal(key)
     }
 
     /// Durably flush all pending writes to the WAL, atomically publish them to committed
     /// readers, and return the new exclusive LSN.
     pub fn sync(&mut self) -> Result<u64> {
+        self.reap_forgotten_epoch();
         self.inner.check_not_poisoned()?;
         let new_lsn = self.inner.wal.sync()?;
         self.inner.tracker.advance_committed(new_lsn);

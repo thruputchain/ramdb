@@ -1135,30 +1135,33 @@ mod tests {
         };
         let mut db = Database::open(&dir, cfg).unwrap();
 
-        // Inject EIO on writev; the first write flushes a write-ahead chunk asynchronously
-        // (marking the epoch dirty), a subsequent write observes EIO, and the caller drops `epoch`.
+        // Inject EIO on writev; the first write seals & enqueues a write-ahead chunk
+        // asynchronously (marking the epoch dirty). Wait deterministically for the WAL worker
+        // to observe the injected EIO, verify the next write reports EIO, and drop `epoch`.
         guard.set(Some(FaultSpec::FailWrite {
             skip: 0,
             partial_bytes: None,
             raw_os_error: libc::EIO,
         }));
-        let mut saw_eio = false;
         {
             let epoch = db.begin_epoch();
             let mut w = epoch.writer();
-            for i in 0u64..1024 {
-                match w.put(&i.to_le_bytes(), &[b'x'; 64]) {
-                    Ok(()) => std::thread::yield_now(),
-                    Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO) => {
-                        saw_eio = true;
-                        break;
-                    }
-                    Err(other) => panic!("unexpected error: {other:?}"),
-                }
+            w.put(b"k0", &[b'x'; 64]).unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !epoch.is_wal_poisoned() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for WAL worker to observe injected EIO"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            assert!(matches!(
+                w.put(b"k1", b"y"),
+                Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)
+            ));
             // Drop dirty `epoch` without calling `sync()`.
         }
-        assert!(saw_eio, "expected write-ahead EIO during epoch writes");
         guard.set(None);
 
         // Underlying WAL EIO must take precedence over Error::Poisoned on subsequent calls.

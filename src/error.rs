@@ -32,9 +32,12 @@ pub enum Error {
     Locked,
     /// Requested LSN or target record does not exist.
     NotFound,
-    /// Database handle was poisoned because a dirty [`crate::Epoch`] was dropped without calling
-    /// [`crate::Epoch::sync`] or [`crate::Epoch::sync_and_snapshot`]. Drop and reopen the database
-    /// to recover to the last durably committed LSN.
+    /// Database handle was poisoned because a dirty [`crate::Epoch`] was dropped (or forgotten)
+    /// without calling [`crate::Epoch::sync`] or [`crate::Epoch::sync_and_snapshot`].
+    /// Committed [`crate::Reader`] and [`crate::ReadView`] handles never observe the dropped
+    /// epoch's writes, while read-your-own-writes `Database::get*`/`for_each` still reflect
+    /// in-memory state until the handle is dropped. Drop and reopen the database to recover to
+    /// the last durably committed LSN.
     Poisoned,
 }
 

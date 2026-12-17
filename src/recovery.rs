@@ -518,6 +518,23 @@ pub(crate) fn recover(
         &[]
     };
 
+    if verify_all && let Some(first_snap) = snaps.first() {
+        if let Some(first_wal) = wal_slice.first() {
+            if first_wal.begin_lsn > first_snap.end_lsn {
+                return Err(Error::corruption(format!(
+                    "missing WAL coverage between oldest snapshot LSN {} and {}",
+                    first_snap.end_lsn, first_wal.name
+                )));
+            }
+        } else if snaps.len() > 1 {
+            return Err(Error::corruption(format!(
+                "missing WAL coverage between snapshots {} and {}",
+                first_snap.name,
+                snaps.last().unwrap().name
+            )));
+        }
+    }
+
     let mut prev_wal_end_lsn: Option<u64> = None;
     let mut uncovered_wal_bytes = 0u64;
     let mut torn_tail_bytes = 0u64;
@@ -533,16 +550,21 @@ pub(crate) fn recover(
                 wal.name
             )));
         }
-        // In full verification mode, also check continuity between consecutive retained WAL files
-        // even when their LSNs lie below the newest snapshot.
-        if verify_all
-            && let Some(prev_end) = prev_wal_end_lsn
-            && wal.begin_lsn > prev_end
-        {
-            return Err(Error::corruption(format!(
-                "missing WAL coverage between LSN {prev_end} and {}",
-                wal.name
-            )));
+        // In full verification mode, also check strict continuity (no gaps or overlaps) between
+        // consecutive retained WAL files even when their LSNs lie below the newest snapshot.
+        if verify_all && let Some(prev_end) = prev_wal_end_lsn {
+            if wal.begin_lsn > prev_end {
+                return Err(Error::corruption(format!(
+                    "missing WAL coverage between LSN {prev_end} and {}",
+                    wal.name
+                )));
+            }
+            if wal.begin_lsn < prev_end {
+                return Err(Error::corruption(format!(
+                    "overlapping WAL coverage: previous WAL ended at LSN {prev_end}, but {} begins at {}",
+                    wal.name, wal.begin_lsn
+                )));
+            }
         }
         let is_last_file = i + 1 == wal_slice.len();
         let wal_res = load_wal_file(
