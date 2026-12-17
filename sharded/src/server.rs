@@ -27,7 +27,9 @@ use std::time::Duration;
 
 use ramdb::{Config, Database, ReadView, SnapshotHandle, format::item_fits, recovery};
 
-use crate::meta::{ShardMeta, ShardRootLock, create_dir_all_durable, siphash24, sync_dir};
+use crate::meta::{
+    PartitionConfig, ShardMeta, ShardRootLock, create_dir_all_durable, siphash24, sync_dir,
+};
 use crate::proto::{
     ErrorCode, MAX_FRAME_BYTES, Request, Response, ShardStatus, WriteOp, read_request_checked,
     write_response,
@@ -42,6 +44,22 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum `ApplyBlock` frame size buffered on a connection that does not hold the active writer session.
 const MAX_UNAUTH_APPLY_FRAME_BYTES: usize = 64 * 1024;
+
+/// Assign an operation key to one of `workers` intra-shard apply buckets.
+///
+/// Mixes all 64 bits of the SipHash digest before modulo `workers` so worker assignment is
+/// independent of the low bits already constrained by `PartitionConfig::shard_for`
+/// (`h % num_shards == shard_id`), while deterministically mapping identical keys to the
+/// same worker bucket to preserve input order within an epoch.
+#[inline]
+pub fn apply_worker_bucket(partition: &PartitionConfig, key: &[u8], workers: usize) -> usize {
+    assert!(workers > 0, "workers must be > 0");
+    let h = siphash24(partition.seed_k0, partition.seed_k1, key);
+    let mut mixed = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    (mixed % (workers as u64)) as usize
+}
 
 /// Returns `true` if `db_dir` contains at least one canonical `ramdb` WAL (`*.log`) or
 /// snapshot (`*.snap`) regular file using the exact `ramdb::recovery::list_db_files` scan
@@ -482,15 +500,7 @@ impl ServerInner {
                         let k = match op {
                             WriteOp::Put { key, .. } | WriteOp::Remove { key } => key.as_slice(),
                         };
-                        // Mix all 64 bits of the SipHash digest before modulo `workers`.
-                        // Using raw `h % workers` directly collides with `shard_for`'s
-                        // `h % num_shards == shard_id` when `num_shards` and `workers` share
-                        // a common factor (for example 8 shards and 8 workers).
-                        let h = siphash24(meta.partition.seed_k0, meta.partition.seed_k1, k);
-                        let mut mixed = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                        mixed ^= mixed >> 31;
-                        buckets[(mixed % (workers as u64)) as usize].push(idx);
+                        buckets[apply_worker_bucket(&meta.partition, k, workers)].push(idx);
                     }
                     let mut errs: Vec<Option<ramdb::Error>> = (0..workers).map(|_| None).collect();
                     let mut unspawned_buckets: Vec<usize> = Vec::new();

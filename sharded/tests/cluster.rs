@@ -1015,7 +1015,6 @@ fn proto_rejects_oversized_frames_before_encoding() {
 
 #[test]
 fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
-    use ramdb_shard::meta::siphash24;
     use ramdb_shard::proto::{MAX_APPLY_OPS, MAX_GET_AT_KEYS, read_request, write_request};
     use std::io::Write;
     use std::net::TcpStream;
@@ -1135,33 +1134,7 @@ fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
         assert!(read_request(&mut wire2.as_slice()).is_err());
     }
 
-    // 7. Apply bucket mixing spreads keys routed to one shard evenly across 8 workers.
-    {
-        let mut counts = [0usize; 8];
-        let mut found = 0usize;
-        let mut i = 0u64;
-        while found < 8_000 {
-            let k = i.to_le_bytes();
-            i += 1;
-            if PART.shard_for(&k, 8) != 3 {
-                continue;
-            }
-            let h = siphash24(PART.seed_k0, PART.seed_k1, &k);
-            let mut mixed = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            mixed ^= mixed >> 31;
-            counts[(mixed % 8) as usize] += 1;
-            found += 1;
-        }
-        for (b, &c) in counts.iter().enumerate() {
-            assert!(
-                c > 700,
-                "apply bucket {b} severely unbalanced: counts={counts:?}"
-            );
-        }
-    }
-
-    // 8. Real Coordinator still connects cleanly at epoch 1 after all rejected probes/hellos.
+    // 7. Real Coordinator still connects cleanly at epoch 1 after all rejected probes/hellos.
     let mut coord = Coordinator::connect_and_recover(ClusterConfig {
         cluster_id: CLUSTER_ID,
         topology_gen: 0,
@@ -1288,4 +1261,84 @@ fn wiped_shard_db_fails_loudly_and_interrupted_truncate_to_zero_recovers() {
     assert_eq!(init_err.kind(), io::ErrorKind::Other);
     assert_eq!(fs::read(&victim).unwrap(), b"do-not-truncate");
     assert!(!sym_shard.join(ShardMeta::FILENAME).exists());
+}
+
+#[test]
+fn apply_worker_buckets_distribute_evenly_and_preserve_same_key_order() {
+    use ramdb_shard::server::apply_worker_bucket;
+
+    let bench_part = PartitionConfig {
+        seed_k0: 0x0123_4567_89ab_cdef,
+        seed_k1: 0xfedc_ba98_7654_3210,
+        prefix_len: 0,
+    };
+
+    // 1. Check 100,000 keys across both 4 shards x 8 workers and 8 shards x 8 workers:
+    //    every worker on every shard must receive a balanced share of keys.
+    for num_shards in [4u32, 8u32] {
+        let workers = 8usize;
+        let mut per_shard = vec![vec![0usize; workers]; num_shards as usize];
+        for k in 0u64..100_000 {
+            let key = k.to_le_bytes();
+            let s = bench_part.shard_for(&key, num_shards) as usize;
+            let w = apply_worker_bucket(&bench_part, &key, workers);
+            // Determinism check for identical key.
+            assert_eq!(w, apply_worker_bucket(&bench_part, &key, workers));
+            per_shard[s][w] += 1;
+        }
+        let expected_per_worker = 100_000.0 / (num_shards as f64 * workers as f64);
+        for (s, buckets) in per_shard.iter().enumerate() {
+            for (w, &count) in buckets.iter().enumerate() {
+                assert!(
+                    (count as f64) > expected_per_worker * 0.80
+                        && (count as f64) < expected_per_worker * 1.20,
+                    "unbalanced worker bucket for {num_shards} shards (shard {s}, worker {w}): count={count}, expected~{expected_per_worker:.1}, buckets={buckets:?}"
+                );
+            }
+        }
+    }
+
+    // 2. End-to-end parallel ApplyBlock (> 512 ops on one shard) preserves exact input order
+    //    when multiple Put/Remove ops touch the same keys inside one block.
+    let dir = TempDir::new("worker-bucket-order");
+    let shard_dirs = init_cluster(dir.path(), 1, 0, bench_part);
+    let srvs = start_cluster(&shard_dirs, 8);
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, bench_part)).unwrap();
+
+    let mut ops = Vec::with_capacity(1200);
+    for i in 0u64..600 {
+        ops.push(WriteOp::Put {
+            key: format!("k{i:04}").into_bytes(),
+            value: b"first".to_vec(),
+        });
+    }
+    // Overwrite even keys and remove keys divisible by 3 in the SAME block (> 512 ops triggers parallel buckets).
+    for i in 0u64..600 {
+        if i.is_multiple_of(3) {
+            ops.push(WriteOp::Remove {
+                key: format!("k{i:04}").into_bytes(),
+            });
+        } else if i.is_multiple_of(2) {
+            ops.push(WriteOp::Put {
+                key: format!("k{i:04}").into_bytes(),
+                value: b"second".to_vec(),
+            });
+        }
+    }
+    assert_eq!(coord.commit_block(&ops, false).unwrap(), 1);
+
+    let keys: Vec<Vec<u8>> = (0u64..600)
+        .map(|i| format!("k{i:04}").into_bytes())
+        .collect();
+    let vals = coord.get_multi_at(1, &keys).unwrap();
+    for (i, val) in vals.into_iter().enumerate() {
+        let i = i as u64;
+        if i.is_multiple_of(3) {
+            assert_eq!(val, None, "key {i} should be removed");
+        } else if i.is_multiple_of(2) {
+            assert_eq!(val.as_deref(), Some(b"second".as_slice()), "key {i}");
+        } else {
+            assert_eq!(val.as_deref(), Some(b"first".as_slice()), "key {i}");
+        }
+    }
 }
