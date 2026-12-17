@@ -4,7 +4,7 @@
 
 Embedded, persistent, RAM-resident hash key-value store in Rust with batched durable WAL writes, consistent committed-version reads, and online full snapshots.
 
-**Think of `ramdb` as a concurrent `HashMap` with a write-ahead log, MVCC snapshots, and crash recovery** — embedded like SQLite or `redb`, RAM-resident like Redis, and built for millions of batched durable writes per second without LSM compaction stalls.
+**Think of `ramdb` as a sharded `HashMap` committed in durable epochs, with MVCC snapshots and crash recovery** — embedded like SQLite or `redb`, RAM-resident like Redis, and built for millions of batched durable writes per second without LSM compaction stalls.
 
 ## What It's For
 
@@ -17,18 +17,24 @@ Embedded, persistent, RAM-resident hash key-value store in Rust with batched dur
 
 Typical workloads that fit this model:
 
-- **Ledgers, clearing, and accounting engines:** millions of batched durable balance updates per second, with `ReadView` providing atomic multi-key reads (for example, balance conservation) while new batches commit ([`examples/ledger.rs`](examples/ledger.rs)).
 - **Deterministic state machines and consensus / blockchain execution:** apply a block of mutations in parallel, commit with one `fdatasync`, serve concurrent committed reads to RPC/indexers, and roll back cleanly on reorgs or partial shard crashes via `open_truncate`.
+- **Ledgers, clearing, and accounting engines:** millions of batched durable balance updates per second, with `ReadView` providing atomic multi-key reads (for example, balance conservation) while new batches commit ([`examples/ledger.rs`](examples/ledger.rs)).
 - **Order books, matching engines, and risk / position state:** sub-microsecond in-memory lookups with batched WAL durability and fast snapshot recovery on restart.
-- **High-throughput counters, rate limiters, routing tables, and game-server state:** point-lookup state that outgrows an in-memory map because it must survive restarts and serve heavy concurrent reads without Redis network hops or compaction spikes.
-- **Custom stateful servers and sharded daemons:** pair `ramdb` with a thin group-commit loop ([`examples/group_commit.rs`](examples/group_commit.rs)) or the included `ramdb-shard` layer ([`sharded/`](sharded/)) to build a durable, horizontally sharded key-value service without two-phase commit.
+- **Custom stateful servers and sharded daemons:** pair `ramdb` with a thin group-commit loop ([`examples/group_commit.rs`](examples/group_commit.rs)) or the included `ramdb-shard` layer ([`sharded/`](sharded/)) to build a horizontally sharded key-value service using rollback-and-replay against an external deterministic block log instead of two-phase commit.
 
 | Compared to… | How `ramdb` differs |
 | --- | --- |
 | **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and online snapshots that drop shard locks before disk I/O. |
-| **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing. |
+| **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing — single-node, with no built-in replication. |
 | **RocksDB (LSM)** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no multi-level compaction stalls or LSM write amplification, and zero C++ toolchain (`libc`-only). |
 | **`redb` / LMDB / SQLite (B-tree)** | Trades disk-backed datasets and range/SQL queries for parallel multi-threaded writes inside an epoch and append-only WAL commits instead of copy-on-write B-tree page amplification. |
+
+**Tradeoffs to know up front:**
+
+- **No built-in replication or HA:** `ramdb` is a single-node storage engine; durability across machines comes from an external consensus/block log or backup layer.
+- **Recovery scales with live state size:** startup reads the latest snapshot and replays subsequent WAL files back into RAM.
+- **Full snapshots rewrite live state:** snapshots drop shard locks before CRC and disk I/O, so writes continue, but snapshot time and I/O bandwidth scale with live dataset size.
+- **Long-lived `ReadView`s retain old versions:** overwritten keys keep prior versions in memory until the pinning view drops.
 
 **When to use something else:** pick RocksDB, SQLite, `redb`, or Postgres if your working set does not fit in RAM, you need ordered range/prefix scans or secondary indexes, or you want interactive multi-statement SQL/ACID transactions out of the box.
 
@@ -72,15 +78,14 @@ println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, s
 
 ## Performance at a Glance
 
-Write throughput below is **batched durable throughput** (one `fdatasync` per epoch/block; single-commit latency is bounded by the storage `fdatasync` floor). Full benchmark tables, allocator comparisons, and reproduce commands live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+All numbers below are measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, `jemalloc`). Write throughput is **batched durable throughput** (one `fdatasync` per epoch/block; single-commit latency is bounded by the storage `fdatasync` floor). Full Linux and macOS tables, allocator comparisons, and reproduce commands live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 | Workload | Result | Context |
 | --- | --- | --- |
-| **Batched durable writes (Linux)** | **7.55M puts/s** | AMD EPYC 9554, `jemalloc`, 64 workers, 65,536 × 128B ops/epoch (`3.14 ms` put + `5.54 ms` `fdatasync`) |
-| **Concurrent committed reads (Linux)** | **295–307M reads/s** | AMD EPYC 9554, 64 reader threads, 262k spread keys (`Reader::get*`, no global mutex) |
-| **Batched writes + snapshot (M4 Max)** | **11.7M grow / 10.1M replace/s** | 8 workers, 65,536 × 128B ops/epoch (`full_fsync: false`); **58 ms** online snapshot (1M items, 144 MiB) |
-| **Sharded cluster (`ramdb-shard`, Linux)** | **1.69M durable ops/s** | 4 `shardd` processes over TCP loopback, 50k × 128B ops/block (`p50 = 29.7 ms`, zero 2PC) |
-| **Offline resharding (`4 → 8`, Linux)** | **1.07M items/s** | 1M × 128B items in **0.93 s** including full read-only CRC + XOR-digest verification |
+| **Batched durable writes** | **7.55M puts/s** | 64 workers, 65,536 × 128B ops/epoch (`3.14 ms` put + `5.54 ms` `fdatasync`, ~115 epochs/s) |
+| **Concurrent committed reads** | **295–307M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get*`, no global mutex) |
+| **Sharded cluster (`ramdb-shard`)** | **1.69M durable ops/s** | 4 `shardd` processes, single-host TCP loopback, 50k × 128B ops/block (`p50 = 29.7 ms`) |
+| **Offline resharding (`4 → 8`)** | **1.07M items/s** | 1M × 128B items in **0.93 s** including full read-only CRC + XOR-digest verification |
 
 ## Highlights
 
@@ -178,6 +183,7 @@ For pre-1.100 MSRV compatibility, `ramdb` allocates through `Global` today. Para
 
 - **Not range-ordered:** hash-indexed only (no prefix or ordered range scans).
 - **Dataset fits in RAM:** all live keys and values live in memory.
+- **No built-in replication or HA:** single-node storage engine (pair with consensus, an external block log, or a backup archiver for multi-machine durability).
 - **No built-in interactive transaction manager:** writes are batch-oriented (`Epoch` + `sync()`). For concurrent interactive client writes, layer a thin group-commit coordinator on top (see [`examples/group_commit.rs`](examples/group_commit.rs)).
 - **No empty keys:** empty keys are rejected on write and during recovery.
 
