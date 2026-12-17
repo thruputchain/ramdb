@@ -3,8 +3,8 @@
 Benchmarks live in the `ramdb-tools` workspace member (`tools/src/bin/`) and `ramdb-shard` (`sharded/src/bin/`).
 
 All write numbers below measure **batched durable throughput** (one `fdatasync` / `fsync` per epoch or block):
-- **`qualify`**: 1,048,576 keys × 128B values written in 16 epochs of **65,536 ops/epoch** across grow, replace, and hot-key passes, followed by an online full snapshot, reopen, and full verification.
-- **`churn`**: 200 epochs of **65,536 mixed-size ops/epoch** (8 writers × 8,192 ops, 16–1,400B values + ~19% removes) across 262,144 keys, with 2 continuous committed `Reader` threads and an online full snapshot every 25 epochs.
+- **`qualify`**: 1,048,576 keys × 128B values across 6 passes of 16 epochs × **65,536 ops/epoch** (1 grow, 4 replace, 1 hot-key = 96 write epochs total), with an online full snapshot after the 3rd replace pass, followed by pass 4 replace, hot-key, reopen, and full verification.
+- **`churn`**: 200 epochs of **65,536 mixed-size ops/epoch** (8 writers × 8,192 ops; discrete value sizes `16, 64, 200, 600, 1,400B` + ~19% removes) across 262,144 keys, with 2 continuous committed `Reader` threads and an online full snapshot every 25 epochs (7 snapshots total).
 - **`hotread`**: continuous concurrent `Reader` lookups across 262,144 keys (spread keys vs. single hot key).
 - **`shard_bench`**: multi-process `ramdb-shard` cluster over TCP loopback with per-block parallel `ApplyBlock` and cross-shard `GetAt`.
 
@@ -62,12 +62,19 @@ At **50,000 ops/block** (1M × 128B keys), steady replace reaches **1.80M durabl
 
 ## macOS — Apple M4 Max (16c, APFS, `full_fsync: false`)
 
-| Workload | Config | Grow | Replace | Hot Key | Snapshot | Reopen / Verify | Total | Max RSS |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `qualify` (1M × 128B, 65,536/epoch) | 8w, WA=0 | 4.93 / 0.68 ms (11.68M/s) | 5.87 / 0.62 ms (10.09M/s) | 1.01M/s | 58.0 ms (144 MiB) | 286 / 129 ms | 2.06 s | 395 MB |
-| `qualify` (1M × 128B, 65,536/epoch) | 8w, WA=16K | 5.65 / 0.54 ms (10.59M/s) | 6.51 / 0.44 ms (9.42M/s) | 0.92M/s | 61.4 ms (144 MiB) | 290 / 130 ms | 2.23 s | 409 MB |
-| `churn` (200 rounds, 65,536/epoch) | 8w + 2r, WA=0 | 8.50 ms p50 put | 1.45 ms p50 sync | 7/7 snaps ok | 7/7 ok | — | 2.60 s | 579–780 MB |
-| `churn` (200 rounds, 65,536/epoch) | 8w + 2r, WA=16K | 9.33 ms p50 put | 0.91 ms p50 sync | 7/7 snaps ok | 7/7 ok | — | 2.69 s | 579–780 MB |
+### `qualify` (1,048,576 × 128B, 65,536/epoch)
+
+| Config | Grow (put / sync, ops/s) | Replace (put / sync, ops/s) | Hot Key | Snapshot | Reopen / Verify | Total | Max RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 8w, `WA=0` | 4.93 / 0.68 ms (11.68M/s) | 5.87 / 0.62 ms (10.09M/s) | 1.01M/s | 58.0 ms (144 MiB) | 286 / 129 ms | 2.06 s | 395 MB |
+| 8w, `WA=16384` | 5.65 / 0.54 ms (10.59M/s) | 6.51 / 0.44 ms (9.42M/s) | 0.92M/s | 61.4 ms (144 MiB) | 290 / 130 ms | 2.23 s | 409 MB |
+
+### `churn` (200 rounds, 65,536/epoch, 8w + 2r)
+
+| Config | Put p50 | Sync p50 | Snapshots | Total | Max RSS |
+| --- | --- | --- | --- | --- | --- |
+| 8w + 2r, `WA=0` | 8.50 ms | 1.45 ms | 7/7 ok | 2.60 s | 579–780 MB |
+| 8w + 2r, `WA=16384` | 9.33 ms | 0.91 ms | 7/7 ok | 2.69 s | 579–780 MB |
 
 Caveats:
 - macOS numbers use `full_fsync: false` (`fsync(2)`). Enabling `F_FULLFSYNC` adds APFS flush latency per `sync()`.
@@ -75,10 +82,19 @@ Caveats:
 
 ## Reproducing
 
+`qualify`, `churn`, and `hotread` require a fresh directory path (remove `/tmp/ramdb-*` before re-running):
+
 ```bash
-cargo run --release -p ramdb-tools --bin qualify -- /tmp/ramdb-qualify 16384
+# qualify: NEW_DIR 0|16384 [WORKERS] (default 8)
+cargo run --release -p ramdb-tools --bin qualify -- /tmp/ramdb-qualify 16384 8
+
+# churn: NEW_DIR 0|16384 ROUNDS
 cargo run --release -p ramdb-tools --bin churn -- /tmp/ramdb-churn 16384 200
+
+# hotread: NEW_DIR [SECONDS_PER_STEP]
 cargo run --release -p ramdb-tools --bin hotread -- /tmp/ramdb-hotread 2
+
+# shard_bench: NEW_DIR SHARDS TOTAL_KEYS BATCH_OPS ROUNDS VAL_BYTES [RESHARD_TO]
 cargo build --release -p ramdb-shard --bins
 cargo run --release -p ramdb-shard --bin shard_bench -- /tmp/ramdb-shard-bench 4 200000 20000 30 128 8
 ```

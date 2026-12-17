@@ -13,11 +13,11 @@ A `ramdb` directory contains:
 | `LOCK` | Advisory exclusive process lock (`flock(LOCK_EX \| LOCK_NB)`). |
 | `{begin_lsn}.log` | Write-ahead log starting at inclusive `begin_lsn`. |
 | `{end_lsn}.snap` | Full point-in-time snapshot representing all live items strictly below exclusive `end_lsn` (`end_lsn >= 1`). |
-| `__{end_lsn}.snap.tmp` | Temporary staging file during snapshot creation; renamed atomically to `{end_lsn}.snap` after `fdatasync`. |
+| `__{end_lsn}.snap.tmp` | Temporary staging file during snapshot creation; renamed atomically to `{end_lsn}.snap` after `sync_file`. |
 
 ### Canonical Filename Rule
 
-Only exact canonical base-10 filenames are recognized (`format!("{lsn}.log")`, `format!("{end_lsn}.snap")`). Non-canonical aliases with leading zeros (such as `00.log` or `01.snap`) and temporary files are ignored during recovery and verification.
+Only exact canonical base-10 regular files are recognized (`format!("{lsn}.log")`, `format!("{end_lsn}.snap")`). Non-regular files (such as symlinks or subdirectories), non-canonical aliases with leading zeros (`00.log`, `01.snap`), and temporary files are ignored during recovery and verification. Read-write open (`Database::open` / `open_truncate`) unlinks leftover `__*.snap.tmp` files and calls `sync_dir`.
 
 ## File Header (24 Bytes)
 
@@ -33,7 +33,7 @@ Offset  Size  Field        Description
 20      4     header_crc   CRC32C of bytes [0..20]
 ```
 
-Any mismatch in magic, `file_kind`, reserved bytes, `begin_lsn`, or `header_crc` is rejected as `Error::Corruption` (with the sole exception of a torn or zero-filled header in the final empty rollover WAL file; see [Recovery Rules](#recovery-and-torn-tail-rules)).
+Any mismatch in magic, `file_kind`, reserved bytes, `begin_lsn`, or `header_crc` is rejected as `Error::Corruption` (with the sole exception of a valid partial prefix or all-zero trailing empty WAL file with `begin_lsn == cur_lsn`; see [Recovery Rules](#recovery-and-torn-tail-rules)).
 
 ## Frame Stream
 
@@ -71,7 +71,7 @@ Offset  Size      Field        Description
 Validation rules:
 - Empty keys (`key_len == 0`) are invalid and rejected as `Error::Corruption`.
 - `Remove` records are valid in WAL files only; a `Remove` record in a snapshot file is `Error::Corruption`.
-- Every record must satisfy `24 + key_len + val_len <= max_item_bytes` and `8 + key_len + val_len <= MAX_CHUNK_BYTES`.
+- On the write path (`put`, `remove`, `SnapshotWriter::put`), every record must satisfy `24 + key_len + val_len <= Config::max_item_bytes` (default `DEFAULT_MAX_ITEM_BYTES = 64 KiB`, valid range `25..=MAX_CHUNK_BYTES`). On-disk recovery and verification enforce the hard format ceiling `24 + key_len + val_len <= MAX_CHUNK_BYTES` (which also implies `8 + key_len + val_len <= MAX_CHUNK_BYTES`) regardless of `Config::max_item_bytes`.
 - The chunk must terminate cleanly on a record boundary with zero trailing bytes.
 
 ### `Commit` Payload (`frame_kind = 2`, 16 Bytes)
@@ -93,30 +93,30 @@ Offset  Size  Field        Description
 ## Durability Order
 
 ### WAL Commit (`sync()`)
-1. Producers encode records into cache-padded write heads and compute `payload_crc` when sealing chunks (`wal_write_ahead_bytes` or during `sync()`).
+1. Producers encode records into cache-padded write heads and compute `payload_crc` when sealing chunks (at `wal_write_ahead_bytes` when `> 0`, at `DEFAULT_HEAD_CHUNK_CAP = 256 KiB` when `wal_write_ahead_bytes == 0`, before exceeding `MAX_CHUNK_BYTES`, or during `sync()`).
 2. The WAL writer thread emits `DataChunk` frames and the `Commit` frame via `writev(2)`.
-3. The WAL writer calls `fdatasync(2)` on Linux (`fsync(2)` or `fcntl(F_FULLFSYNC)` on macOS).
+3. The WAL writer calls `sync_file` (`fdatasync(2)` on Linux, `fcntl(F_FULLFSYNC)` or `fsync(2)` on macOS, `fsync(2)` elsewhere).
 4. Only after sync succeeds does `Database::sync()` advance `committed_lsn` in memory.
-5. If the active WAL file reaches `wal_file_threshold`, the WAL writer creates `{synced_lsn}.log`, writes its 24-byte `FileHeader`, calls `sync_file` on the new file, and calls `sync_dir` on the database directory.
+5. On initial open and whenever the active WAL file reaches `wal_file_threshold`, the WAL writer creates `{synced_lsn}.log` with `O_NOFOLLOW`, writes its 24-byte `FileHeader`, calls `sync_file` on the new file, and calls `sync_dir` on the database directory.
 
 ### Online Full Snapshot (`sync_and_snapshot()`)
 1. `sync()` durably commits `end_lsn` and pins an MVCC `ReadView` at `end_lsn`.
-2. Background thread `ramdb-snap` writes `__{end_lsn}.snap.tmp` (`FileHeader`, `DataChunk` frames of live items visible at `end_lsn`, `Commit` frame).
-3. `ReadView` is dropped before flushing to disk.
-4. `sync_file` on `__{end_lsn}.snap.tmp` → atomic `rename` to `{end_lsn}.snap` → `sync_dir` on the database directory.
+2. Background thread `ramdb-snap` creates `__{end_lsn}.snap.tmp`, writes `FileHeader`, and streams full 256 KiB `DataChunk` frames of live items visible at `end_lsn`.
+3. `ReadView` is dropped before finishing and flushing to disk.
+4. `SnapshotWriter::finish()` flushes any final partial `DataChunk`, writes the `Commit` frame, and runs `sync_file` on `__{end_lsn}.snap.tmp` → atomic `rename` to `{end_lsn}.snap` → `sync_dir` on the database directory.
 5. Only after `sync_dir` succeeds does `max_snapshot_end_lsn` advance and obsolete file cleanup run (bounded by `min_retained_lsn`).
 
 ## Recovery and Torn-Tail Rules
 
-On `Database::open` (and `open_at_lsn` / `open_truncate` / `verify`):
+On `Database::open` (and `open_at_lsn` / `open_truncate` / `verify` / `verify_recoverable`):
 
-1. **Snapshot selection:** Choose the highest valid `{end_lsn}.snap` with `end_lsn <= target_lsn` (if any). Load it in bounded 32 MiB waves, verifying CRCs, hashing keys, and inserting into disjoint `ShardedMap` slices in parallel while preserving exact sequential record order.
-2. **WAL chain continuity:** Replay WAL files covering `cur_lsn` upward. Every WAL file in the chain must begin at `begin_lsn <= cur_lsn` (no missing middle WAL), and commits inside each file must increment `expected_file_lsn` strictly by 1 with no duplicates or skips.
-3. **Bounded-memory parallel replay:** Committed chunks accumulate in a contiguous wave arena (flushed at 32 MiB or 65,536 chunks), and an uncommitted single-epoch batch caches up to 32 MiB before spilling to two-pass offset replay (re-reading chunks from disk in 32 MiB waves and re-verifying CRC32C after `Commit` validates). Peak raw payload memory stays bounded (~64 MiB plus bounded per-chunk and 16-byte per-record index metadata for the active wave) regardless of database or epoch size. Set `Config::recovery_threads` to cap or disable (`1`) worker threads during recovery and verification.
+1. **Snapshot selection:** Choose the highest `{end_lsn}.snap` by filename with `end_lsn <= target_lsn` (if any) and load it in bounded waves (32 MiB or 65,536 chunks), verifying CRCs, hashing keys, and inserting into disjoint `ShardedMap` slices in parallel while preserving exact sequential record order. If the selected snapshot is corrupt, recovery returns `Error::Corruption` immediately (it does not fall back to an older snapshot).
+2. **WAL chain continuity:** Replay WAL files covering `cur_lsn` upward. Every WAL file in the recovery chain must begin at `begin_lsn <= cur_lsn` (no missing middle WAL), commits inside each file must increment `expected_file_lsn` strictly by 1 with no duplicates or skips, and a WAL file may not repeat a commit `>= snap_end_lsn` already applied from an earlier WAL. Under full verification (`verify`, `verify_with_config`, `verify_recoverable`), every snapshot and every retained WAL file is validated: consecutive WALs must satisfy `wal.begin_lsn == prev_wal_end_lsn` (no gaps or overlaps), retained WALs must start at `<= oldest_snapshot.end_lsn` (and multiple snapshots cannot exist with zero WALs), and the final WAL must end at `>= max_snapshot_end_lsn`.
+3. **Bounded-memory parallel replay:** Committed chunks accumulate in a contiguous wave arena (flushed at 32 MiB or 65,536 chunks), and an uncommitted single-epoch batch caches up to 32 MiB or 65,536 chunks before spilling to two-pass offset replay (re-reading chunks from disk in 32 MiB / 65,536-chunk waves and re-verifying CRC32C after `Commit` validates). Peak raw payload memory stays bounded (~64 MiB plus bounded per-chunk and 16-byte per-record index metadata for the active wave) regardless of database or epoch size. Set `Config::recovery_threads` to cap or disable (`1`) worker threads during recovery and verification.
 4. **Torn tails (final WAL file only):**
-   - A partial or all-zero `FileHeader` on a trailing empty rollover file (`begin_lsn == cur_lsn`) is accepted and truncated to 0 bytes on writable open.
-   - On `Database::open` / `open_at_lsn` / `open_truncate`, any truncated, zero-filled, or CRC-mismatched uncommitted tail after `last_commit_off` on the **final** WAL file is treated as a torn write (such as unsynced write-ahead sectors or a commit frame split across a sector boundary) **only if no valid `Commit` frame appears later in that file**; on writable open it is truncated back to `last_commit_off` and synced via `sync_file`.
+   - On the final WAL file with `begin_lsn == cur_lsn`, a partial `< 24`-byte header that is all-zero or an exact prefix of the expected WAL `FileHeader`, or a `>= 24`-byte file that is entirely all-zero, is accepted (including by `verify`) and truncated to 0 bytes on writable `Database::open`. Non-prefix corrupt header bytes or non-zero bytes after an all-zero file header return `Error::Corruption`.
+   - On `Database::open` and `open_at_lsn`, any truncated, zero-filled, or CRC/chunk-mismatch uncommitted tail after `last_commit_off` on the **final** WAL file is treated as a torn write (such as unsynced write-ahead sectors or a commit frame split across a sector boundary) **only if no valid `Commit` frame with `lsn >= expected_file_lsn` appears later in that file** (a structurally valid `Commit` with non-contiguous `commit.lsn != expected_file_lsn` is always `Error::Corruption`). On writable `Database::open`, the tail is truncated back to `last_commit_off`, synced via `sync_file`, reported via `DbStats::torn_tail_bytes_truncated` / `torn_tail_reason`, and logged once (best-effort) to `stderr`.
    - `Database::verify` stays strict: it accepts clean EOF truncation or an all-zero trailing region, and rejects any non-zero trailing garbage or bad header/payload/commit CRC with `Error::Corruption`.
-   - `Database::verify_recoverable` provides a read-only post-crash check: it validates every snapshot, every non-final WAL, and below-snapshot continuity strictly while applying the same final-WAL torn-tail rule as `Database::open`, returning `VerifyReport { loaded_lsn, torn_tail_bytes, torn_tail_reason }` without mutating files on disk.
-   - Any corruption in a non-final WAL file, any snapshot file, or any interior corruption followed by a later valid `Commit` frame always returns `Error::Corruption`.
-5. **Rollback (`open_truncate`):** Two-phase validate-then-delete. Computes and verifies exact truncation offsets for all kept WAL files (stopping immediately once `commit.lsn + 1 == target_lsn` so a torn tail above `target_lsn` never blocks rollback) before unlinking newer snapshots (newest first), unlinking newer WALs (newest first), and truncating + syncing every kept WAL file.
+   - `Database::verify_recoverable` provides a read-only post-crash check: it validates every snapshot, every non-final WAL, and full below-snapshot WAL continuity strictly while applying the same final-WAL torn-tail rule as `Database::open`, returning `VerifyReport { loaded_lsn, torn_tail_bytes, torn_tail_reason }` without mutating files on disk.
+   - Any corruption in an active recovery-chain non-final WAL or selected snapshot, any corruption in *any* snapshot or non-final WAL under `verify`/`verify_recoverable`, or any interior corruption followed by a later valid `Commit` frame always returns `Error::Corruption`. (`open`, `open_at_lsn`, and `open_truncate` skip reading superseded snapshots/WALs below the active chain and commits above `target_lsn`.)
+5. **Rollback (`open_truncate`):** Runs `recover()` read-only (`truncate_tail = false`) up to `target_lsn`, then runs two-phase validate-then-delete in `discard_from`: scans and verifies exact truncation offsets for all kept WAL files (stopping immediately once `commit.lsn + 1 == target_lsn` so a torn tail above `target_lsn` never blocks rollback), unlinks snapshots with `end_lsn > target_lsn` (newest first, with `sync_dir`), unlinks WALs with `begin_lsn >= target_lsn` (newest first, with `sync_dir` — except `open_truncate(0)` keeps `0.log` and truncates it in place to 0 bytes so the directory never becomes empty mid-crash), and truncates + syncs every kept WAL file.

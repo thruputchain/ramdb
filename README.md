@@ -41,36 +41,39 @@ Pick RocksDB, SQLite, `redb`, or Postgres if your working set exceeds RAM or you
 use std::thread;
 use ramdb::{Config, Database};
 
-let mut db = Database::open("/tmp/my-ramdb", Config::default())?;
-let reader = db.reader();
+fn main() -> ramdb::Result<()> {
+    let mut db = Database::open("/tmp/my-ramdb", Config::default())?;
+    let reader = db.reader();
 
-// Write in parallel across worker threads inside one scoped epoch.
-let epoch = db.begin_epoch();
-thread::scope(|s| {
-    for shard in 0..4u64 {
-        let mut writer = epoch.writer();
-        s.spawn(move || {
-            for i in 0..1000u64 {
-                let k = (shard * 1000 + i).to_le_bytes();
-                writer.put(&k, b"value").unwrap();
-            }
-        });
-    }
-});
+    // Write in parallel across worker threads inside one scoped epoch.
+    let epoch = db.begin_epoch();
+    thread::scope(|s| {
+        for shard in 0..4u64 {
+            let mut writer = epoch.writer();
+            s.spawn(move || {
+                for i in 0..1000u64 {
+                    let k = (shard * 1000 + i).to_le_bytes();
+                    writer.put(&k, b"value").unwrap();
+                }
+            });
+        }
+    });
 
-// Uncommitted writes are invisible to `reader` until `sync()` completes.
-assert_eq!(reader.get(&0u64.to_le_bytes()), None);
+    // Uncommitted writes are invisible to `reader` until `sync()` completes.
+    assert_eq!(reader.get(&0u64.to_le_bytes()), None);
 
-let (lsn, snap) = epoch.sync_and_snapshot()?;
-assert_eq!(lsn, 1);
+    let (lsn, snap) = epoch.sync_and_snapshot()?;
+    assert_eq!(lsn, 1);
 
-// Pin a consistent multi-key view while later epochs proceed.
-let view = reader.snapshot();
-assert_eq!(view.lsn(), 1);
-assert_eq!(view.get(&0u64.to_le_bytes()).as_deref(), Some(b"value".as_slice()));
+    // Pin a consistent multi-key view while later epochs proceed.
+    let view = reader.snapshot();
+    assert_eq!(view.lsn(), 1);
+    assert_eq!(view.get(&0u64.to_le_bytes()).as_deref(), Some(b"value".as_slice()));
 
-let stats = snap.wait()?;
-println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
+    let stats = snap.wait()?;
+    println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
+    Ok(())
+}
 ```
 
 > **Note on `Epoch` drop semantics & allocators:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). On multi-core Linux, configure `jemalloc` or `mimalloc` in your application binary to avoid glibc `malloc` contention. See [docs/architecture.md](docs/architecture.md) for the full durability, failure, and allocator guide.
@@ -111,9 +114,9 @@ Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, `jemall
 
 | Workload | Result | Context |
 | --- | --- | --- |
-| **Batched durable writes** | **7.55M puts/s** | 64 workers, 65,536 × 128B ops/epoch (`3.14 ms` put + `5.54 ms` `fdatasync`, ~115 epochs/s) |
-| **Concurrent committed reads** | **295–307M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get*`, no global mutex) |
-| **Sharded cluster (`ramdb-shard`)** | **2.12M durable ops/s** | 8 `shardd` processes, single-host TCP loopback, 50k × 128B ops/block (`p50 = 23.9 ms`; 1.80M/s on 4 shards) |
+| **Batched durable writes** | **7.55M puts/s** | 64 workers, steady replace, 65,536 × 128B ops/epoch (`3.14 ms` put + `5.54 ms` `sync()`, ~115 epochs/s; grow `7.46M/s`) |
+| **Concurrent committed reads** | **295–307M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get_into`, no global mutex) |
+| **Sharded cluster (`ramdb-shard`)** | **2.12M durable ops/s** | 8 `shardd` processes, steady replace, single-host TCP loopback, 50k × 128B ops/block (`p50 = 23.9 ms`; `1.80M/s` on 4 shards) |
 | **Offline resharding (`4 → 8`)** | **1.07M items/s** | 1M × 128B items in **0.93 s** including full read-only CRC + XOR-digest verification |
 
 ## License

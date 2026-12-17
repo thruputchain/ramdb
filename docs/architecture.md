@@ -16,7 +16,7 @@ This document describes the architecture, lock hierarchy, durability and failure
      ├─ Epoch<'_> ──► N × Writer<'_> (Send, !Sync)
      │                    │
      │                    ├─ 1. Lock WriteHead[hash & mask], encode record
-     │                    │     (seal & CRC32C chunk on producer if >= write_ahead)
+     │                    │     (seal & CRC32C chunk on producer at write_ahead, 256 KiB cap, or 4 MiB max)
      │                    ├─ 2. Lock Shard[hash & mask].write()
      │                    ├─ 3. Drop WriteHead (lock handoff)
      │                    └─ 4. Apply MVCC mutation + inline piggyback GC
@@ -38,14 +38,14 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 1. **Write path (handoff, never held simultaneously in reverse):**
    `WriteHead[h]` → `Shard[s].write()` (then `WriteHead[h]` is dropped before mutating the shard).
 2. **WAL queue:**
-   `WriteHead[h]` → `WalShared.queue_mu` (when sealing a chunk). `sync()` drains all `WriteHead`s after all `Writer`s have ended (enforced statically by consuming `Epoch<'_>`), then acquires `queue_mu`.
+   `WriteHead[h]` → `wal::Shared.queue_mu` (and `wal::Shared.free_bufs` when sealing a chunk). `sync()` drains all `WriteHead`s after all `Writer`s have ended (enforced statically by consuming `Epoch<'_>`), then acquires `queue_mu`.
 3. **MVCC GC:**
    `gc_sweep_mu` → `VersionTracker.mu` (to snapshot watermark) → `Shard[s].write()` (one shard at a time).
 4. **File cleanup & retention:**
    `cleanup_mu` → `retention` (`RetentionState`).
    - `set_min_retained_lsn` takes `retention` alone when raising the floor (monotonic hot path), and acquires `cleanup_mu` before `retention` when lowering the floor so lowering never races an in-flight cleanup.
 5. **Callback rule:** `get_with` and `for_each` invoke user callbacks while holding a shard read lock; callbacks must not re-enter the database.
-6. **Fail-stop lock poisoning:** `ramdb` intentionally uses standard lock poisoning (`.lock().unwrap()`) rather than silently recovering poisoned locks. If a thread panics while mutating a shard, write head, or version tracker (or inside a `get_with`/`for_each` callback), subsequent calls fail-stop via poison panic instead of risking partial or divergent in-memory state being committed to the WAL. Callers that need recovery after a worker panic must restart/reopen the `Database` from its durable WAL and snapshots.
+6. **Fail-stop lock poisoning:** `ramdb` intentionally uses standard lock poisoning (`.lock().unwrap()` / `.write().unwrap()`) rather than silently recovering poisoned locks. If a thread panics while holding a mutex or shard write lock (for example while mutating a shard, write head, or version tracker), subsequent calls fail-stop via poison panic instead of risking partial or divergent in-memory state being committed to the WAL. (In Rust `std::sync::RwLock`, panics while holding a read lock — such as inside a `get_with`/`for_each` callback — unwind without poisoning the lock; `SnapshotFinishGuard` also recovers `SnapshotResultSlot::result` on panic so `SnapshotHandle::wait()` never hangs.) Callers that need recovery after a worker panic must restart/reopen the `Database` from its durable WAL and snapshots.
 
 ## Durability & Failure Contract (`src/lib.rs`, `src/wal.rs`, `src/recovery.rs`)
 
@@ -53,7 +53,7 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 - **Same-key concurrent writers:** If two concurrent `Writer` handles mutate the same key inside one `Epoch`, the winning value is nondeterministic (though in-memory state and WAL replay always agree). Deterministic state machines should partition keys across writers or serialize conflicting keys before applying.
 - **`Epoch` drop semantics (poison-on-dirty-drop):** Dropping (or leaking via `mem::forget`) an `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations. If at least one mutation entered the epoch, the `Database` is permanently poisoned (`Error::Poisoned`) so partial batches can never commit under a later LSN. Committed `Reader` and `ReadView` handles never observe the dropped epoch (read-your-own-writes `Database::get*`/`for_each` still reflect in-memory state until the handle drops). Drop and reopen the `Database` to recover cleanly to the last committed LSN. Dropping an untouched `Epoch` (zero applied mutations) is harmless.
 - **WAL write/sync errors & Linux page-cache limit:** A WAL write or sync error poisons `WalWriter` (preserving the original OS errno / `ErrorKind`, which also takes precedence over `Error::Poisoned`), returns `Error::Io`, and does not advance in-process `committed_lsn`. When `sync_file` fails during a commit, `ramdb-wal` issues a best-effort `ftruncate` back to the last durably synced commit offset before poisoning so a writable filesystem invalidates the unacked commit frame in the page cache; on writable open, `load_wal_file` also syncs the final retained WAL file (even when all surviving commits are snapshot-covered) so any prior unsynced truncation is durable before a replacement WAL is created. This is defense-in-depth, not a cure for storage faults: on Linux, failed writeback marks the affected page-cache pages clean while per-fd error reporting (`errseq_t`) allows a freshly opened fd's re-`fsync` to return `0`. If `ftruncate` fails (for example `EROFS`) or the host crashes before the next open syncs it, a restart can still accept that commit — treat storage `EIO` as a host/disk fault rather than blindly auto-restarting, and always reopen and inspect `current_lsn` before retrying.
-- **WAL rollover errors:** Rollover runs *after* the preceding commit is durable, so that `sync()` succeeds and advances `committed_lsn`, while all subsequent writes, syncs, and snapshots fail with `Error::Io`.
+- **WAL rollover errors:** Rollover runs asynchronously *after* the preceding commit is durable and `commit_cv` wakes `sync()`, so that `sync()` succeeds and advances `committed_lsn`, while `sync()` (and any subsequent writes/snapshots once `poisoned` is published) fail with `Error::Io`.
 - **Snapshot failures & overlap:** `sync_and_snapshot()` always commits the epoch first; if another snapshot is already running, it returns `Ok((end_lsn, handle))` where `handle.wait()` yields `Err(Error::Busy)`. Failed snapshots remove temp files, unpin their `ReadView`, clear `snapshot_running`, and preserve prior WAL/snapshot coverage.
 - **Recovery, verification & rollback:** See [docs/storage-format.md](storage-format.md#recovery-and-torn-tail-rules) for the exact torn-tail rules, strict `Database::verify`, read-only post-crash `Database::verify_recoverable`, `Database::open_at_lsn`, and two-phase `Database::open_truncate`. Read-write `Database::open` surfaces any truncated torn tail via `DbStats::torn_tail_bytes_truncated` / `torn_tail_reason` and a best-effort `stderr` diagnostic.
 - **Exclusive directory lock:** `Database::open` holds a non-blocking `flock` on `LOCK`. Surviving `Reader` and `ReadView` handles hold only in-memory references and never delay WAL shutdown or `LOCK` release when `Database` drops.
@@ -64,7 +64,7 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 
 - **Single-hash routing:** Each key is hashed once with keyed SipHash-2-4 (random 128-bit OS entropy key generated on open). Low bits select the shard; middle bits index the open-addressed table; top 7 bits form a 1-byte `ctrl` fingerprint (`0x80..=0xFF`, 64 tags per cache line; `0x00` = empty, `0x01` = deleted slot).
 - **Single contiguous allocation:** Each live `Entry` stores `key || value` in one `Box<[u8]>`. Same-size overwrites copy in place with zero heap allocations.
-- **No global atomic contention on writes:** Per-shard `live_len` and `retained_count` mirrors live on each `ShardSlot` and are stored relaxed under the shard write lock.
+- **No global atomic contention on writes:** Per-shard `live_len` and `retained` mirrors live on each `ShardSlot` (mirroring `ShardTable::retained_count`) and are stored relaxed under the shard write lock.
 - **Per-shard version recycling:** Inline piggyback GC recycles dead `Box<OldVersion>` nodes (preserving their `Vec<u8>` value buffers up to 4 KiB, capped at 16 nodes/shard) into a shard-local free list, avoiding cross-thread allocator contention on multi-socket servers.
 - **Iterative chain drop:** `OldVersion` implements iterative `Drop` via `prev.take()` so dropping an arbitrarily long version chain on a small thread stack never overflows.
 
@@ -73,7 +73,7 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 The original C++ `ramdb` uses an `mmap`-backed moving slab allocator with a parallel background compactor. Benchmarking our 100% safe `ShardTable` on both Apple M4 Max and Linux AMD EPYC 9554 (64c/128t) showed:
 - Lower RSS than C++ `ramdb` under `qualify` and `churn` without pre-reserving >1 GiB virtual arenas.
 - Linear read scaling to ~300M spread reads/sec at 64 threads with flat hot-key performance (~22M/sec).
-- With `jemalloc`, 64-worker `grow` / `replace` hits 3.1 ms per 64k batch (7.5M ops/sec including ext4 `fdatasync`).
+- With `jemalloc`, 64-worker `qualify` hits `3.16 / 3.14 ms` put (`5.62 / 5.54 ms` sync) per 65,536-op batch (`7.46M / 7.55M ops/sec` grow / replace including ext4 `fdatasync`).
 - Zero slab fragmentation stalls and 100% snapshot completion under mixed-size `churn`.
 
 ### Allocator Recommendation
@@ -89,7 +89,7 @@ On multi-core Linux systems, glibc `malloc` becomes the primary bottleneck on hi
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 ```
 
-On high-core-count Linux hosts (64–128 threads), tuning `MALLOC_CONF` (for example `narenas:32,dirty_decay_ms:500,muzzy_decay_ms:0`) keeps peak RSS lower while preserving full `jemalloc` write throughput.
+On high-core-count Linux hosts (64–128 threads), capping arena count (`MALLOC_CONF=narenas:32`) lowered peak RSS on 64-worker `qualify` (`593.9 MB` vs `679.1 MB`), while aggressive decay settings (`dirty_decay_ms:500,muzzy_decay_ms:0`) increased RSS and reopen time on mixed-size `churn` (see [docs/benchmarks.md](benchmarks.md)). Benchmark `MALLOC_CONF` against your workload before overriding `jemalloc` defaults.
 
 For pre-1.100 MSRV compatibility, `ramdb` allocates through `Global` today. Parameterizing `Database<A: Allocator = Global>` on Rust 1.100's stabilized `std::alloc::Allocator` (for per-instance arenas or enforced `heap_bytes` caps) is a clean future path without writing a custom moving slab.
 
@@ -123,10 +123,10 @@ Snapshotting requires no write hooks, no writer mutex, and no drain barrier:
 
 ## Zero-2PC Multi-Shard Rollback (`min_retained_lsn`)
 
-For multi-shard or multi-host deployments executing a deterministic block log (`LSN == height + 1`):
-- Each shard commits block `H` with a single local `sync()` (no distributed prepare/commit round-trip).
-- The coordinator advances `Database::set_min_retained_lsn(Some(H))` on every shard only *after* all shards confirm `H`.
-- Post-snapshot and background cleanup are bounded by `min(max_snapshot_end_lsn, min_retained_lsn)`. A shard that snapshots at `H` while a peer shard crashes at `H - 1` keeps the snapshot/WAL chain needed to recover `H - 1`.
+For multi-shard or multi-host deployments executing a deterministic block log (where committing 0-based block `height` advances exclusive `current_lsn` to `H = height + 1`):
+- Each shard commits block `H - 1` (reaching exclusive LSN `H`) with a single local `sync()` (no distributed prepare/commit round-trip).
+- The coordinator advances `Database::set_min_retained_lsn(Some(H))` on every shard only *after* all shards confirm exclusive LSN `H`.
+- Post-snapshot and background cleanup are bounded by `min(max_snapshot_end_lsn, min_retained_lsn)`. A shard that snapshots at LSN `H` while a peer shard crashes at LSN `H - 1` keeps the snapshot/WAL chain needed to recover LSN `H - 1`.
 - On restart, once all shards report height skew `<= 1` block, ahead shards call `Database::open_truncate(dir, common_lsn, cfg)` and replay from the block log.
 
 ## Dependency Footprint & `unsafe` Audit
@@ -141,6 +141,6 @@ Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with p
 
 | Module | Scope | Justification |
 | --- | --- | --- |
-| `src/os.rs` | POSIX syscalls (`fdatasync`, `fsync`, `fcntl(F_FULLFSYNC)`, `flock`, `writev`, `arc4random_buf`/`getrandom`) | Direct libc FFI wrappers with checked return values and valid borrowed descriptors/buffers. |
-| `src/crc32c.rs` | ARMv8 (`__crc32c*`) and x86_64 SSE4.2 (`_mm_crc32_*`) intrinsics | Guarded by runtime feature detection (`is_aarch64_feature_detected!` / `is_x86_feature_detected!`) with alignment and length bounds checks; pure-safe fallback otherwise. |
+| `src/os.rs` | Unix/OS syscalls (`fdatasync`, `fsync`, `fcntl(F_FULLFSYNC)`, `flock`, `writev`, `arc4random_buf`/`getrandom`) | Direct libc FFI wrappers over valid borrowed descriptors/buffers with checked return values (except `void` `arc4random_buf` and best-effort `flock(LOCK_UN)` on drop). |
+| `src/crc32c.rs` | ARMv8 (`__crc32c*`) and x86_64 SSE4.2 (`_mm_crc32_*`) intrinsics plus aligned `*const u64` loads | Guarded by runtime feature detection (`is_aarch64_feature_detected!` / `is_x86_feature_detected!`) with alignment and length bounds checks; pure-safe fallback otherwise. |
 | All other modules (`lib.rs`, `map.rs`, `version.rs`, `wal.rs`, `snapshot.rs`, `recovery.rs`, `format.rs`, `siphash.rs`, `error.rs`) | **0 lines of `unsafe`** | 100% safe Rust. |
