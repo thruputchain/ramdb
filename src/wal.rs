@@ -1174,7 +1174,50 @@ mod tests {
             db.put(b"after", b"v"),
             Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)
         ));
+        assert!(matches!(
+            db.apply_partitions(&[]),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)
+        ));
         drop(db);
+
+        // Also verify apply_partitions preserves WAL EIO even when epoch_poisoned is false
+        // (e.g., after a failed sync()) for both empty and non-empty batches.
+        let dir2 = fresh_dir("apply-partitions-preserves-wal-eio");
+        let mut db2 = Database::open(
+            &dir2,
+            Config {
+                lock_shards: 16,
+                write_heads: 1,
+                full_fsync: false,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        db2.put(b"k0", b"v0").unwrap();
+        guard.set(Some(FaultSpec::FailSyncFile {
+            skip: 0,
+            raw_os_error: libc::EIO,
+        }));
+        assert!(matches!(
+            db2.sync(),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)
+        ));
+        guard.set(None);
+        assert!(matches!(
+            db2.apply_partitions(&[]),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)
+        ));
+        let bad_op = [crate::live::PartitionOp::Put {
+            key: b"",
+            tag: 0,
+            value: b"v",
+        }];
+        assert!(matches!(
+            db2.apply_partitions(&[&bad_op]),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)
+        ));
+        drop(db2);
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

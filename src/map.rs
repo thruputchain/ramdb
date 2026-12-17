@@ -879,6 +879,17 @@ impl ShardedMap {
         }
     }
 
+    pub fn for_each_shard_latest_tagged(
+        &self,
+        shard_idx: usize,
+        mut f: impl FnMut(&[u8], u8, &[u8]),
+    ) {
+        let table = self.shards[shard_idx].lock.read().unwrap();
+        for (k, tag, v) in table.iter_latest_tagged() {
+            f(k, tag, v);
+        }
+    }
+
     // --- Global-mutex-free committed single-key reads for Reader ---
 
     #[inline]

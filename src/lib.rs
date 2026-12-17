@@ -62,6 +62,7 @@ mod crash_sim;
 pub mod crc32c;
 pub mod error;
 pub mod format;
+pub mod live;
 pub(crate) mod map;
 pub(crate) mod os;
 pub mod recovery;
@@ -72,8 +73,8 @@ pub(crate) mod wal;
 
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 pub use error::{Error, Result};
@@ -90,6 +91,8 @@ use wal::WalWriter;
 
 const DEFAULT_WAL_FILE_THRESHOLD: u64 = 128 * 1024 * 1024;
 const WAL_CLEANUP_RATIO: u64 = 4;
+const PARALLEL_APPLY_MIN_OPS: usize = 64;
+const MAX_APPLY_WORKERS: usize = 32;
 
 /// Configuration for opening a `Database`.
 #[derive(Clone, Debug)]
@@ -260,9 +263,11 @@ struct Inner {
     /// or `Epoch::drop`. If still `true` when `&mut Database` is re-acquired, an `Epoch` was
     /// leaked via `mem::forget`.
     epoch_open: AtomicBool,
-    /// Set to `true` once a mutation enters a WAL head/shard; reset by `Database::begin_epoch`.
+    /// Set to `true` once a mutation enters a WAL head/shard; reset by `Database::begin_epoch`
+    /// and `Database::sync`, and swapped/restored around `Database::apply_partitions`.
     epoch_mutated: AtomicBool,
-    /// Set to `true` if a dirty [`Epoch`] is dropped or forgotten without syncing (sticky fail-stop).
+    /// Set to `true` if a dirty [`Epoch`] is dropped/forgotten or a mutating
+    /// [`Database::apply_partitions`] call aborts early (sticky fail-stop).
     epoch_poisoned: AtomicBool,
 
     bg_wakeup: Arc<(Mutex<BgState>, Condvar)>,
@@ -1041,6 +1046,15 @@ impl Database {
         }
     }
 
+    /// Create an opt-in cloneable [`live::LatestReader`] that observes the latest in-memory
+    /// state, **including uncommitted writes** in the current epoch.
+    ///
+    /// Most applications should use [`Database::reader`] or [`Database::snapshot`] instead.
+    /// See [`live::LatestReader`] for visibility, poison, and synchronization semantics.
+    pub fn latest_reader(&self) -> live::LatestReader {
+        live::LatestReader::new(Arc::clone(&self.inner.map))
+    }
+
     /// Pin a consistent multi-key [`ReadView`] at the current durable committed LSN.
     pub fn snapshot(&self) -> ReadView {
         let view_lsn = self.inner.tracker.pin_view();
@@ -1141,12 +1155,179 @@ impl Database {
         self.inner.remove_internal(key)
     }
 
+    /// Apply pre-partitioned, ordered write batches into the current uncommitted epoch.
+    ///
+    /// Operations within each partition execute strictly in slice order. Independent non-empty
+    /// partitions may execute in parallel across scoped worker threads (small batches run inline
+    /// on the calling thread without spawning threads). Callers should ensure keys are disjoint
+    /// across partitions; if two partitions write the same key, the final winner is
+    /// nondeterministic (though in-memory state and WAL replay always agree).
+    ///
+    /// All worker threads are joined before this method returns, including on error or panic.
+    /// If an error or panic occurs after at least one mutation from this batch has entered the
+    /// WAL/map, the [`Database`] is permanently poisoned (`Error::Poisoned`) so partial batch
+    /// writes can never commit under a later LSN. If an error occurs before any mutation from
+    /// this batch is applied, the database is not poisoned.
+    pub fn apply_partitions(&mut self, partitions: &[&[live::PartitionOp<'_>]]) -> Result<()> {
+        self.reap_forgotten_epoch();
+        self.inner.check_not_poisoned()?;
+        self.inner.wal.check_poisoned()?;
+
+        let mut non_empty_count = 0usize;
+        let mut total_ops = 0usize;
+        for part in partitions {
+            if !part.is_empty() {
+                non_empty_count += 1;
+                total_ops = total_ops.saturating_add(part.len());
+            }
+        }
+        if non_empty_count == 0 {
+            return Ok(());
+        }
+
+        struct ApplyBatchGuard<'a> {
+            inner: &'a Inner,
+            had_prior_mutations: bool,
+            succeeded: bool,
+        }
+
+        impl Drop for ApplyBatchGuard<'_> {
+            fn drop(&mut self) {
+                let batch_mutated = self.inner.epoch_mutated.load(Ordering::Acquire);
+                if self.had_prior_mutations {
+                    self.inner.epoch_mutated.store(true, Ordering::Release);
+                }
+                if !self.succeeded && batch_mutated {
+                    self.inner.epoch_poisoned.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let had_prior_mutations = self.inner.epoch_mutated.swap(false, Ordering::AcqRel);
+        let mut guard = ApplyBatchGuard {
+            inner: &self.inner,
+            had_prior_mutations,
+            succeeded: false,
+        };
+
+        let apply_op = |inner: &Inner, op: &live::PartitionOp<'_>| match *op {
+            live::PartitionOp::Put { key, tag, value } => inner.put_internal(tag, key, value),
+            live::PartitionOp::Remove { key } => inner.remove_internal(key),
+        };
+
+        if non_empty_count <= 1 || total_ops < PARALLEL_APPLY_MIN_OPS {
+            for part in partitions {
+                for op in *part {
+                    apply_op(&self.inner, op)?;
+                }
+            }
+            guard.succeeded = true;
+            return Ok(());
+        }
+
+        static CACHED_MAX_WORKERS: OnceLock<usize> = OnceLock::new();
+        let max_workers = *CACHED_MAX_WORKERS.get_or_init(|| {
+            thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, MAX_APPLY_WORKERS)
+        });
+        let workers = max_workers.min(non_empty_count);
+
+        if workers <= 1 {
+            for part in partitions {
+                for op in *part {
+                    apply_op(&self.inner, op)?;
+                }
+            }
+            guard.succeeded = true;
+            return Ok(());
+        }
+
+        let inner: &Inner = &self.inner;
+        let next_part = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+
+        let run_worker = || {
+            struct WorkerPanicGuard<'a> {
+                abort: &'a AtomicBool,
+                clean: bool,
+            }
+            impl Drop for WorkerPanicGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.clean {
+                        self.abort.store(true, Ordering::Release);
+                    }
+                }
+            }
+
+            let mut panic_guard = WorkerPanicGuard {
+                abort: &abort,
+                clean: false,
+            };
+
+            loop {
+                if abort.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = next_part.fetch_add(1, Ordering::Relaxed);
+                if idx >= partitions.len() {
+                    break;
+                }
+                let part = partitions[idx];
+                if part.is_empty() {
+                    continue;
+                }
+                for op in part {
+                    if abort.load(Ordering::Relaxed) {
+                        panic_guard.clean = true;
+                        return;
+                    }
+                    if let Err(e) = apply_op(inner, op) {
+                        abort.store(true, Ordering::Release);
+                        let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        panic_guard.clean = true;
+                        return;
+                    }
+                }
+            }
+            panic_guard.clean = true;
+        };
+
+        thread::scope(|s| {
+            for _ in 1..workers {
+                // If the OS refuses to spawn a helper thread, stop spawning and let the
+                // calling thread + already-spawned workers drain all remaining partitions.
+                if thread::Builder::new()
+                    .name("ramdb-apply".into())
+                    .spawn_scoped(s, run_worker)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            run_worker();
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+
+        guard.succeeded = true;
+        Ok(())
+    }
+
     /// Durably flush all pending writes to the WAL, atomically publish them to committed
     /// readers, and return the new exclusive LSN.
     pub fn sync(&mut self) -> Result<u64> {
         self.reap_forgotten_epoch();
         self.inner.check_not_poisoned()?;
         let new_lsn = self.inner.wal.sync()?;
+        self.inner.epoch_mutated.store(false, Ordering::Release);
         self.inner.tracker.advance_committed(new_lsn);
         Ok(new_lsn)
     }

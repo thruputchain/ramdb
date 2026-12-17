@@ -33,11 +33,12 @@ pub enum Error {
     /// Requested LSN or target record does not exist.
     NotFound,
     /// Database handle was poisoned because a dirty [`crate::Epoch`] was dropped (or forgotten)
-    /// without calling [`crate::Epoch::sync`] or [`crate::Epoch::sync_and_snapshot`].
-    /// Committed [`crate::Reader`] and [`crate::ReadView`] handles never observe the dropped
-    /// epoch's writes, while read-your-own-writes `Database::get*`/`for_each` still reflect
-    /// in-memory state until the handle is dropped. Drop and reopen the database to recover to
-    /// the last durably committed LSN.
+    /// without calling [`crate::Epoch::sync`] or [`crate::Epoch::sync_and_snapshot`], or because
+    /// a [`crate::Database::apply_partitions`] call failed or panicked after applying mutations.
+    /// Committed [`crate::Reader`] and [`crate::ReadView`] handles never observe the poisoned
+    /// epoch's writes, while read-your-own-writes `Database::get*`/`for_each` and
+    /// [`crate::live::LatestReader`] still reflect in-memory state until the handle is dropped.
+    /// Drop and reopen the database to recover to the last durably committed LSN.
     Poisoned,
 }
 
@@ -71,9 +72,9 @@ impl fmt::Display for Error {
             Self::Busy => f.write_str("operation already in progress"),
             Self::Locked => f.write_str("database directory is locked by another process"),
             Self::NotFound => f.write_str("target not found"),
-            Self::Poisoned => {
-                f.write_str("database poisoned by dropped uncommitted epoch; reopen to recover")
-            }
+            Self::Poisoned => f.write_str(
+                "database poisoned by aborted uncommitted epoch or batch; reopen to recover",
+            ),
         }
     }
 }

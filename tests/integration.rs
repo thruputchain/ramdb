@@ -2561,3 +2561,486 @@ fn tagged_scans_callbacks_version_reuse_delete_rollback_and_snapshot_writer() {
     assert_eq!(db_reopen.stats().current_lsn, 2);
     assert_eq!(collect_db(&db_reopen), expected2);
 }
+
+#[test]
+fn live_latest_reader_uncommitted_visibility_and_lifecycle() {
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("live-latest-reader");
+    let cfg = test_cfg();
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    let committed = db.reader();
+    let live = db.latest_reader();
+
+    // Commit baseline key.
+    db.put_tagged(b"base", 1, b"v0").unwrap();
+    assert_eq!(db.sync().unwrap(), 1);
+    assert_eq!(committed.get_tagged(b"base"), Some((1, b"v0".to_vec())));
+    assert_eq!(live.get_tagged(b"base"), Some((1, b"v0".to_vec())));
+
+    // Uncommitted writes: visible on LatestReader, invisible on committed Reader.
+    db.put_tagged(b"base", 2, b"v1-uncommitted").unwrap();
+    db.put_tagged(b"new-key", 42, b"hello").unwrap();
+    db.put_tagged(b"empty-val", 99, b"").unwrap();
+    db.put_tagged(b"to-del", 7, b"bye").unwrap();
+    db.remove(b"to-del").unwrap();
+
+    assert_eq!(committed.get_tagged(b"base"), Some((1, b"v0".to_vec())));
+    assert_eq!(committed.get_tagged(b"new-key"), None);
+    assert_eq!(committed.get_tagged(b"empty-val"), None);
+
+    assert_eq!(
+        live.get(b"base").as_deref(),
+        Some(b"v1-uncommitted".as_slice())
+    );
+    assert_eq!(live.get_tagged(b"new-key"), Some((42, b"hello".to_vec())));
+    assert_eq!(live.get_tagged(b"empty-val"), Some((99, Vec::new())));
+    assert_eq!(live.get(b"to-del"), None);
+    assert_eq!(live.get_size(b"new-key"), Some(5));
+    assert_eq!(live.get_size(b"empty-val"), Some(0));
+    assert_eq!(live.get_size(b"missing"), None);
+
+    let mut buf = b"sentinel".to_vec();
+    assert!(!live.get_into(b"missing", &mut buf));
+    assert_eq!(buf, b"sentinel");
+    assert_eq!(live.get_tagged_into(b"missing", &mut buf), None);
+    assert_eq!(buf, b"sentinel");
+    assert!(live.get_into(b"new-key", &mut buf));
+    assert_eq!(buf, b"hello");
+    assert_eq!(live.get_tagged_into(b"empty-val", &mut buf), Some(99));
+    assert!(buf.is_empty());
+
+    assert_eq!(live.get_with(b"new-key", |v| v.len()), Some(5));
+    assert_eq!(
+        live.get_tagged_with(b"base", |t, v| (t, v.to_vec())),
+        Some((2, b"v1-uncommitted".to_vec()))
+    );
+
+    // Parallel partitioned scan must match for_each / for_each_tagged exactly once per key.
+    let mut seq_untagged = BTreeMap::new();
+    live.for_each(|k, v| {
+        assert!(seq_untagged.insert(k.to_vec(), v.to_vec()).is_none());
+    });
+    let mut seq_tagged = BTreeMap::new();
+    live.for_each_tagged(|k, t, v| {
+        assert!(seq_tagged.insert(k.to_vec(), (t, v.to_vec())).is_none());
+    });
+    assert_eq!(seq_untagged.len(), 3);
+    assert_eq!(seq_tagged.len(), 3);
+
+    let part_count = live.scan_partition_count();
+    assert!(part_count > 0);
+    let par_seen = std::sync::Mutex::new(BTreeMap::new());
+    let num_threads = 4usize;
+    thread::scope(|s| {
+        for tid in 0..num_threads {
+            let live_clone = live.clone();
+            let par_seen = &par_seen;
+            s.spawn(move || {
+                let mut p = tid;
+                while p < part_count {
+                    live_clone.scan_partition_tagged(p, |k, t, v| {
+                        let prev = par_seen.lock().unwrap().insert(k.to_vec(), (t, v.to_vec()));
+                        assert!(prev.is_none(), "duplicate key visited across partitions");
+                    });
+                    p += num_threads;
+                }
+            });
+        }
+    });
+    assert_eq!(par_seen.into_inner().unwrap(), seq_tagged);
+
+    // Sync makes writes visible to committed Reader as well.
+    assert_eq!(db.sync().unwrap(), 2);
+    assert_eq!(
+        committed.get_tagged(b"base"),
+        Some((2, b"v1-uncommitted".to_vec()))
+    );
+
+    // Dropping Database while `live` survives must still release DirLock cleanly so reopen works.
+    let surviving_live = live.clone();
+    drop(committed);
+    drop(live);
+    drop(db);
+
+    let db2 = Database::open(dir.path(), cfg).unwrap();
+    assert_eq!(db2.stats().current_lsn, 2);
+    assert_eq!(db2.get_tagged(b"new-key"), Some((42, b"hello".to_vec())));
+    // Surviving handle still safely reads its detached map without UB or lock interference.
+    assert_eq!(
+        surviving_live.get_tagged(b"new-key"),
+        Some((42, b"hello".to_vec()))
+    );
+}
+
+#[test]
+fn live_apply_partitions_ordering_parallelism_and_concurrency() {
+    use ramdb::live::PartitionOp;
+
+    let dir = TempDir::new("live-apply-partitions");
+    let cfg = test_cfg();
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    let live = db.latest_reader();
+    let committed = db.reader();
+
+    // Empty inputs are valid no-ops.
+    db.apply_partitions(&[]).unwrap();
+    db.apply_partitions(&[&[], &[]]).unwrap();
+
+    // Small batch (inline path): verifies same-key overwrite + remove ordering within partition.
+    let small = [
+        PartitionOp::Put {
+            key: b"seq",
+            tag: 1,
+            value: b"first",
+        },
+        PartitionOp::Put {
+            key: b"seq",
+            tag: 2,
+            value: b"second",
+        },
+        PartitionOp::Put {
+            key: b"gone",
+            tag: 3,
+            value: b"temp",
+        },
+        PartitionOp::Remove { key: b"gone" },
+    ];
+    db.apply_partitions(&[&small]).unwrap();
+    assert_eq!(live.get_tagged(b"seq"), Some((2, b"second".to_vec())));
+    assert_eq!(live.get(b"gone"), None);
+    assert_eq!(committed.get(b"seq"), None);
+
+    // Parallel batch (>= 64 ops across 8 partitions): each partition writes chunk before head
+    // (modeling chunked contract writes). Concurrent LatestReader threads verify that whenever a
+    // head key is visible, its chunk key is already visible.
+    let num_parts = 8usize;
+    let items_per_part = 64usize;
+    let mut owned_keys: Vec<Vec<Vec<u8>>> = Vec::with_capacity(num_parts);
+    let mut owned_vals: Vec<Vec<Vec<u8>>> = Vec::with_capacity(num_parts);
+    for p in 0..num_parts {
+        let mut p_keys = Vec::with_capacity(items_per_part * 3);
+        let mut p_vals = Vec::with_capacity(items_per_part * 3);
+        for i in 0..items_per_part {
+            p_keys.push(format!("p{p}-chunk-{i}").into_bytes());
+            p_vals.push(format!("chunk-data-{p}-{i}").into_bytes());
+            p_keys.push(format!("p{p}-head-{i}").into_bytes());
+            p_vals.push(format!("head-meta-{p}-{i}").into_bytes());
+            p_keys.push(format!("p{p}-tmp-{i}").into_bytes());
+            p_vals.push(b"ephemeral".to_vec());
+        }
+        owned_keys.push(p_keys);
+        owned_vals.push(p_vals);
+    }
+
+    let mut part_ops: Vec<Vec<PartitionOp<'_>>> = Vec::with_capacity(num_parts);
+    for p in 0..num_parts {
+        let mut ops = Vec::with_capacity(items_per_part * 4);
+        for i in 0..items_per_part {
+            let base = i * 3;
+            // Write chunk BEFORE head within the same partition.
+            ops.push(PartitionOp::Put {
+                key: &owned_keys[p][base],
+                tag: 10,
+                value: &owned_vals[p][base],
+            });
+            ops.push(PartitionOp::Put {
+                key: &owned_keys[p][base + 1],
+                tag: 20,
+                value: &owned_vals[p][base + 1],
+            });
+            // Write then remove ephemeral key in order.
+            ops.push(PartitionOp::Put {
+                key: &owned_keys[p][base + 2],
+                tag: 30,
+                value: &owned_vals[p][base + 2],
+            });
+            ops.push(PartitionOp::Remove {
+                key: &owned_keys[p][base + 2],
+            });
+        }
+        part_ops.push(ops);
+    }
+    // Interleave empty slices into the parallel batch to exercise empty-partition skipping.
+    let mut part_slices: Vec<&[PartitionOp<'_>]> = Vec::with_capacity(part_ops.len() * 2 + 1);
+    part_slices.push(&[]);
+    for ops in &part_ops {
+        part_slices.push(ops.as_slice());
+        part_slices.push(&[]);
+    }
+
+    let start_barrier = std::sync::Barrier::new(3);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let head_hits = std::sync::atomic::AtomicUsize::new(0);
+    thread::scope(|s| {
+        for reader_id in 0..2usize {
+            let live = live.clone();
+            let start_barrier = &start_barrier;
+            let stop = &stop;
+            let head_hits = &head_hits;
+            s.spawn(move || {
+                start_barrier.wait();
+                loop {
+                    let stopping = stop.load(Ordering::Acquire);
+                    for p in (reader_id..num_parts).step_by(2) {
+                        for i in 0..items_per_part {
+                            let head_k = format!("p{p}-head-{i}");
+                            if live.get_tagged(head_k.as_bytes()).is_some() {
+                                let chunk_k = format!("p{p}-chunk-{i}");
+                                let chunk = live.get_tagged(chunk_k.as_bytes());
+                                assert_eq!(
+                                    chunk,
+                                    Some((10, format!("chunk-data-{p}-{i}").into_bytes())),
+                                    "head visible before its preceding chunk in same partition!"
+                                );
+                                head_hits.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if stopping {
+                        break;
+                    }
+                }
+            });
+        }
+
+        start_barrier.wait();
+        db.apply_partitions(&part_slices).unwrap();
+        stop.store(true, Ordering::Release);
+    });
+    assert!(
+        head_hits.load(Ordering::Relaxed) >= num_parts * items_per_part,
+        "expected concurrent + final scans to verify every head->chunk pair"
+    );
+
+    // Committed Reader still sees nothing until sync().
+    assert_eq!(committed.get(b"p0-head-0"), None);
+
+    assert_eq!(db.sync().unwrap(), 1);
+    assert_eq!(committed.get_tagged(b"seq"), Some((2, b"second".to_vec())));
+    assert_eq!(committed.get(b"p0-tmp-0"), None);
+
+    drop(committed);
+    drop(live);
+    drop(db);
+
+    // Reopen and verify full durability and ordering on disk.
+    let db_reopen = Database::open(dir.path(), cfg).unwrap();
+    assert_eq!(db_reopen.stats().current_lsn, 1);
+    assert_eq!(db_reopen.get_tagged(b"seq"), Some((2, b"second".to_vec())));
+    assert_eq!(db_reopen.get(b"gone"), None);
+    for p in 0..num_parts {
+        for i in 0..items_per_part {
+            assert_eq!(
+                db_reopen.get_tagged(format!("p{p}-chunk-{i}").as_bytes()),
+                Some((10, format!("chunk-data-{p}-{i}").into_bytes()))
+            );
+            assert_eq!(
+                db_reopen.get_tagged(format!("p{p}-head-{i}").as_bytes()),
+                Some((20, format!("head-meta-{p}-{i}").into_bytes()))
+            );
+            assert_eq!(db_reopen.get(format!("p{p}-tmp-{i}").as_bytes()), None);
+        }
+    }
+}
+
+#[test]
+fn live_apply_partitions_poison_semantics() {
+    use ramdb::live::PartitionOp;
+
+    let mut cfg = test_cfg();
+    cfg.max_item_bytes = 128;
+    let oversized = vec![b'x'; 200];
+
+    // Case A: Op #0 TooBig on a clean epoch does NOT poison.
+    {
+        let dir = TempDir::new("live-apply-clean-toobig");
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put_tagged(b"init", 1, b"ok").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+
+        let bad = [PartitionOp::Put {
+            key: b"too-big",
+            tag: 2,
+            value: &oversized,
+        }];
+        assert!(matches!(
+            db.apply_partitions(&[&bad]),
+            Err(Error::TooBig { .. })
+        ));
+        // DB remains usable and healthy.
+        db.put_tagged(b"after", 3, b"still-good").unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+    }
+
+    // Case B: Op #0 TooBig AFTER an earlier valid put() in the same epoch does NOT poison.
+    {
+        let dir = TempDir::new("live-apply-prior-put-toobig");
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put_tagged(b"prior", 5, b"keep-me").unwrap();
+
+        let bad = [PartitionOp::Put {
+            key: b"too-big",
+            tag: 2,
+            value: &oversized,
+        }];
+        assert!(matches!(
+            db.apply_partitions(&[&bad]),
+            Err(Error::TooBig { .. })
+        ));
+        assert_eq!(db.sync().unwrap(), 1);
+        assert_eq!(db.get_tagged(b"prior"), Some((5, b"keep-me".to_vec())));
+    }
+
+    // Case C: Inline mid-batch failure (op #0 succeeds, op #1 TooBig) poisons the Database.
+    {
+        let dir = TempDir::new("live-apply-inline-poison");
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        let committed = db.reader();
+        let live = db.latest_reader();
+        db.put_tagged(b"base", 1, b"v0").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+
+        let partial = [
+            PartitionOp::Put {
+                key: b"partial",
+                tag: 9,
+                value: b"leaked-in-mem",
+            },
+            PartitionOp::Put {
+                key: b"boom",
+                tag: 9,
+                value: &oversized,
+            },
+        ];
+        assert!(matches!(
+            db.apply_partitions(&[&partial]),
+            Err(Error::TooBig { .. })
+        ));
+
+        // Every subsequent writer operation returns Poisoned (even empty apply_partitions).
+        assert!(matches!(db.apply_partitions(&[]), Err(Error::Poisoned)));
+        assert!(matches!(db.put(b"k", b"v"), Err(Error::Poisoned)));
+        assert!(matches!(db.remove(b"base"), Err(Error::Poisoned)));
+        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+        assert!(matches!(db.sync_and_snapshot(), Err(Error::Poisoned)));
+
+        // Documented behavior: committed Reader hides partial write, LatestReader ignores poison.
+        assert_eq!(committed.get(b"partial"), None);
+        assert_eq!(
+            live.get_tagged(b"partial"),
+            Some((9, b"leaked-in-mem".to_vec()))
+        );
+
+        drop(committed);
+        drop(live);
+        drop(db);
+
+        // Reopen recovers cleanly to LSN 1 without the partial write.
+        let db2 = Database::open(dir.path(), cfg.clone()).unwrap();
+        assert_eq!(db2.stats().current_lsn, 1);
+        assert_eq!(db2.get_tagged(b"base"), Some((1, b"v0".to_vec())));
+        assert_eq!(db2.get(b"partial"), None);
+    }
+
+    // Case D: Parallel mid-batch failure with write-ahead enabled poisons the Database,
+    // joins all workers, and discards uncommitted write-ahead chunks on reopen.
+    {
+        let dir = TempDir::new("live-apply-parallel-poison");
+        let mut wa_cfg = cfg.clone();
+        wa_cfg.wal_write_ahead_bytes = 256;
+        let mut db = Database::open(dir.path(), wa_cfg.clone()).unwrap();
+        db.put_tagged(b"base", 1, b"v0").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+
+        let num_parts = 4usize;
+        let ops_per_part = 32usize; // 128 total ops -> parallel path
+        let mut keys: Vec<Vec<Vec<u8>>> = Vec::with_capacity(num_parts);
+        for p in 0..num_parts {
+            keys.push(
+                (0..ops_per_part)
+                    .map(|i| format!("par-{p}-{i}").into_bytes())
+                    .collect(),
+            );
+        }
+        let mut part_ops: Vec<Vec<PartitionOp<'_>>> = Vec::with_capacity(num_parts);
+        for (p, part_keys) in keys.iter().enumerate() {
+            let mut ops = Vec::with_capacity(ops_per_part);
+            for (i, key) in part_keys.iter().enumerate() {
+                // Partition 3 writes valid ops first so batch_mutated is guaranteed true before
+                // hitting TooBig at i == 16.
+                let val: &[u8] = if p == 3 && i == 16 { &oversized } else { b"ok" };
+                ops.push(PartitionOp::Put {
+                    key,
+                    tag: 4,
+                    value: val,
+                });
+            }
+            part_ops.push(ops);
+        }
+        let slices: Vec<&[PartitionOp<'_>]> = part_ops.iter().map(|v| v.as_slice()).collect();
+
+        assert!(matches!(
+            db.apply_partitions(&slices),
+            Err(Error::TooBig { .. })
+        ));
+        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+        drop(db);
+
+        let db2 = Database::open(dir.path(), wa_cfg).unwrap();
+        assert_eq!(db2.stats().current_lsn, 1);
+        assert_eq!(db2.get_tagged(b"base"), Some((1, b"v0".to_vec())));
+        assert_eq!(db2.get(b"par-3-0"), None);
+    }
+
+    // Case E: Forgotten dirty Epoch is reaped by apply_partitions(&[]) -> Err(Error::Poisoned).
+    {
+        let dir = TempDir::new("live-apply-reaps-forgotten-epoch");
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        let epoch = db.begin_epoch();
+        epoch.put(b"leaked", b"v").unwrap();
+        std::mem::forget(epoch);
+        assert!(matches!(db.apply_partitions(&[]), Err(Error::Poisoned)));
+    }
+
+    // Case F: Empty-key InvalidArgument before vs after a mutation.
+    {
+        let dir = TempDir::new("live-apply-empty-key");
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        let bad_first = [PartitionOp::Remove { key: b"" }];
+        assert!(matches!(
+            db.apply_partitions(&[&bad_first]),
+            Err(Error::InvalidArgument(_))
+        ));
+        // Clean failure did not poison.
+        assert_eq!(db.sync().unwrap(), 1);
+
+        let bad_second = [
+            PartitionOp::Put {
+                key: b"good",
+                tag: 1,
+                value: b"v",
+            },
+            PartitionOp::Put {
+                key: b"",
+                tag: 1,
+                value: b"v",
+            },
+        ];
+        assert!(matches!(
+            db.apply_partitions(&[&bad_second]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+    }
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn live_latest_reader_scan_partition_out_of_bounds_panics() {
+    let dir = TempDir::new("live-scan-oob");
+    let db = Database::open(dir.path(), test_cfg()).unwrap();
+    let live = db.latest_reader();
+    let count = live.scan_partition_count();
+    live.scan_partition_tagged(count, |_, _, _| {});
+}
