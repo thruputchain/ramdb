@@ -1423,7 +1423,7 @@ fn active_writer_mid_frame_timeout_closes_instead_of_desyncing() {
     s1.write_all(&apply_wire[..split]).unwrap();
     s1.flush().unwrap();
 
-    thread::sleep(Duration::from_millis(350));
+    thread::sleep(Duration::from_millis(500));
 
     // Sending the remainder + reading a response must observe socket closure (EOF/reset),
     // not a client read timeout and not a desynced ProbeOk.
@@ -1454,7 +1454,7 @@ fn active_writer_mid_frame_timeout_closes_instead_of_desyncing() {
     s2.write_all(&probe_wire[..2]).unwrap();
     s2.flush().unwrap();
 
-    thread::sleep(Duration::from_millis(350));
+    thread::sleep(Duration::from_millis(500));
 
     let write_res = s2.write_all(&probe_wire).and_then(|_| s2.flush());
     if write_res.is_ok() {

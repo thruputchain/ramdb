@@ -700,6 +700,30 @@ fn log_torn_tail_truncation(
     );
 }
 
+/// Truncate `file` to `new_len`, emit the best-effort stderr diagnostic as soon as the
+/// truncation takes effect (even if the subsequent `sync_file` fails with `EIO`), and
+/// return `(truncated, Some(reason))` when `truncated > 0`.
+fn truncate_and_sync_tail(
+    file: &File,
+    new_len: u64,
+    truncated: u64,
+    wal_name: &str,
+    recovered_lsn: u64,
+    reason: &'static str,
+    full_fsync: bool,
+) -> Result<(u64, Option<&'static str>)> {
+    file.set_len(new_len)?;
+    if truncated > 0 {
+        log_torn_tail_truncation(truncated, wal_name, new_len, recovered_lsn, reason);
+    }
+    sync_file(file, full_fsync)?;
+    if truncated > 0 {
+        Ok((truncated, Some(reason)))
+    } else {
+        Ok((0, None))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_wal_file(
     dir: &Path,
@@ -732,20 +756,20 @@ fn load_wal_file(
             && wal.begin_lsn == *cur_lsn
             && (got == 0 || is_valid_partial_wal_file_header(&fhdr_raw[..got], wal.begin_lsn))
         {
-            let mut torn_tail_bytes_truncated = 0;
-            let mut torn_tail_reason = None;
-            if truncate_tail && got > 0 {
-                let truncated = wal.bytes;
+            let (torn_tail_bytes_truncated, torn_tail_reason) = if truncate_tail && got > 0 {
                 let f = reader.into_inner();
-                f.set_len(0)?;
-                sync_file(&f, full_fsync)?;
-                if truncated > 0 {
-                    let reason = "truncated WAL file header";
-                    log_torn_tail_truncation(truncated, &wal.name, 0, *cur_lsn, reason);
-                    torn_tail_bytes_truncated = truncated;
-                    torn_tail_reason = Some(reason);
-                }
-            }
+                truncate_and_sync_tail(
+                    &f,
+                    0,
+                    wal.bytes,
+                    &wal.name,
+                    *cur_lsn,
+                    "truncated WAL file header",
+                    full_fsync,
+                )?
+            } else {
+                (0, None)
+            };
             return Ok(WalLoadResult {
                 end_lsn: wal.begin_lsn,
                 uncovered_bytes: 0,
@@ -763,20 +787,20 @@ fn load_wal_file(
         && fhdr_raw.iter().all(|&b| b == 0)
         && rest_is_zero(&mut reader)?
     {
-        let mut torn_tail_bytes_truncated = 0;
-        let mut torn_tail_reason = None;
-        if truncate_tail {
-            let truncated = wal.bytes;
+        let (torn_tail_bytes_truncated, torn_tail_reason) = if truncate_tail {
             let f = reader.into_inner();
-            f.set_len(0)?;
-            sync_file(&f, full_fsync)?;
-            if truncated > 0 {
-                let reason = "zero-filled WAL file header";
-                log_torn_tail_truncation(truncated, &wal.name, 0, *cur_lsn, reason);
-                torn_tail_bytes_truncated = truncated;
-                torn_tail_reason = Some(reason);
-            }
-        }
+            truncate_and_sync_tail(
+                &f,
+                0,
+                wal.bytes,
+                &wal.name,
+                *cur_lsn,
+                "zero-filled WAL file header",
+                full_fsync,
+            )?
+        } else {
+            (0, None)
+        };
         return Ok(WalLoadResult {
             end_lsn: wal.begin_lsn,
             uncovered_bytes: 0,
@@ -1295,16 +1319,17 @@ fn load_wal_file(
     let (torn_tail_bytes_truncated, torn_tail_reason) = if uncommitted {
         if truncate_tail {
             let truncated = wal.bytes.saturating_sub(last_commit_off);
+            let reason = tail_reason.unwrap_or("uncommitted trailing WAL bytes");
             let f = reader.into_inner();
-            f.set_len(last_commit_off)?;
-            sync_file(&f, full_fsync)?;
-            if truncated > 0 {
-                let reason = tail_reason.unwrap_or("uncommitted trailing WAL bytes");
-                log_torn_tail_truncation(truncated, &wal.name, last_commit_off, *cur_lsn, reason);
-                (truncated, Some(reason))
-            } else {
-                (0, None)
-            }
+            truncate_and_sync_tail(
+                &f,
+                last_commit_off,
+                truncated,
+                &wal.name,
+                *cur_lsn,
+                reason,
+                full_fsync,
+            )?
         } else {
             (0, None)
         }
