@@ -167,11 +167,13 @@ impl Shared {
     }
 
     fn signal_io_error(&self, err: &std::io::Error) {
-        self.poisoned.store(true, Ordering::Release);
         let mut st = self.queue_mu.lock().unwrap();
         if st.io_error.is_none() {
             st.io_error = Some(StoredIoError::from_io(err));
         }
+        // Publish `poisoned` only after `io_error` is populated so Acquire readers of
+        // `poisoned` always observe the stored OS errno under `queue_mu`.
+        self.poisoned.store(true, Ordering::Release);
         self.commit_cv.notify_all();
         self.space_cv.notify_all();
     }
@@ -197,11 +199,7 @@ pub struct WalHeadGuard<'a> {
 
 impl<'a> WalHeadGuard<'a> {
     pub fn append_put(&mut self, tag: u8, key: &[u8], val: &[u8]) -> Result<()> {
-        if self.wal.shared.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Io(std::io::Error::other(
-                "WAL writer poisoned by earlier I/O error",
-            )));
-        }
+        self.wal.check_poisoned()?;
         let record_len = crate::format::RECORD_HEADER_SIZE + key.len() + val.len();
         if !self.guard.buf.is_empty() && self.guard.buf.len() + record_len > MAX_CHUNK_BYTES {
             self.flush_head()?;
@@ -214,11 +212,7 @@ impl<'a> WalHeadGuard<'a> {
     }
 
     pub fn append_remove(&mut self, key: &[u8]) -> Result<()> {
-        if self.wal.shared.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Io(std::io::Error::other(
-                "WAL writer poisoned by earlier I/O error",
-            )));
-        }
+        self.wal.check_poisoned()?;
         let record_len = crate::format::RECORD_HEADER_SIZE + key.len();
         if !self.guard.buf.is_empty() && self.guard.buf.len() + record_len > MAX_CHUNK_BYTES {
             self.flush_head()?;
@@ -359,11 +353,9 @@ impl WalWriter {
         WalHeadGuard { wal: self, guard }
     }
 
-    /// Drain all dirty write heads, append a Commit frame for `cur_lsn`, wait until durable,
-    /// and return the new exclusive LSN (`cur_lsn + 1`).
-    ///
-    /// Caller must ensure no concurrent `lock_head` writers are active (enforced by `Epoch`/`&mut Database`).
-    pub fn sync(&self) -> Result<u64> {
+    /// Returns `Err(Error::Io)` with the original OS error if the background WAL writer is poisoned.
+    #[inline]
+    pub(crate) fn check_poisoned(&self) -> Result<()> {
         if self.shared.poisoned.load(Ordering::Acquire) {
             let st = self.shared.queue_mu.lock().unwrap();
             let err = st
@@ -373,6 +365,15 @@ impl WalWriter {
                 .unwrap_or_else(|| std::io::Error::other("WAL writer poisoned"));
             return Err(Error::Io(err));
         }
+        Ok(())
+    }
+
+    /// Drain all dirty write heads, append a Commit frame for `cur_lsn`, wait until durable,
+    /// and return the new exclusive LSN (`cur_lsn + 1`).
+    ///
+    /// Caller must ensure no concurrent `lock_head` writers are active (enforced by `Epoch`/`&mut Database`).
+    pub fn sync(&self) -> Result<u64> {
+        self.check_poisoned()?;
 
         let collect = self.shared.collect_sync_stats;
         let t_start = if collect { Some(Instant::now()) } else { None };
@@ -1112,6 +1113,64 @@ mod tests {
         assert_eq!(reopened.get(b"k").as_deref(), Some([0x55; 512].as_slice()));
         assert_eq!(reopened.get(b"k2"), None);
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_dirty_epoch_preserves_underlying_wal_io_error() {
+        let dir = fresh_dir("dirty-epoch-preserves-wal-eio");
+        let guard = FaultGuard::install(FaultSpec::FailWrite {
+            skip: 0,
+            partial_bytes: None,
+            raw_os_error: libc::EIO,
+        });
+        guard.set(None);
+
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 1,
+            wal_write_ahead_bytes: 32,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+
+        // Inject EIO on writev; the first write flushes a write-ahead chunk asynchronously
+        // (marking the epoch dirty), a subsequent write observes EIO, and the caller drops `epoch`.
+        guard.set(Some(FaultSpec::FailWrite {
+            skip: 0,
+            partial_bytes: None,
+            raw_os_error: libc::EIO,
+        }));
+        let mut saw_eio = false;
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            for i in 0u64..1024 {
+                match w.put(&i.to_le_bytes(), &[b'x'; 64]) {
+                    Ok(()) => std::thread::yield_now(),
+                    Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO) => {
+                        saw_eio = true;
+                        break;
+                    }
+                    Err(other) => panic!("unexpected error: {other:?}"),
+                }
+            }
+            // Drop dirty `epoch` without calling `sync()`.
+        }
+        assert!(saw_eio, "expected write-ahead EIO during epoch writes");
+        guard.set(None);
+
+        // Underlying WAL EIO must take precedence over Error::Poisoned on subsequent calls.
+        assert!(matches!(
+            db.sync(),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)
+        ));
+        assert!(matches!(
+            db.put(b"after", b"v"),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)
+        ));
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

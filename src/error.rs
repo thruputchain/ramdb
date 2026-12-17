@@ -32,6 +32,10 @@ pub enum Error {
     Locked,
     /// Requested LSN or target record does not exist.
     NotFound,
+    /// Database handle was poisoned because a dirty [`crate::Epoch`] was dropped without calling
+    /// [`crate::Epoch::sync`] or [`crate::Epoch::sync_and_snapshot`]. Drop and reopen the database
+    /// to recover to the last durably committed LSN.
+    Poisoned,
 }
 
 impl Error {
@@ -64,6 +68,9 @@ impl fmt::Display for Error {
             Self::Busy => f.write_str("operation already in progress"),
             Self::Locked => f.write_str("database directory is locked by another process"),
             Self::NotFound => f.write_str("target not found"),
+            Self::Poisoned => {
+                f.write_str("database poisoned by dropped uncommitted epoch; reopen to recover")
+            }
         }
     }
 }

@@ -205,6 +205,10 @@ struct Inner {
     snap_bytes_out: AtomicU64,
     torn_tail_bytes_truncated: u64,
     torn_tail_reason: Option<TornTailReason>,
+    /// Set to `true` once any mutation enters a WAL head/shard during an active [`Epoch`].
+    epoch_mutated: AtomicBool,
+    /// Set to `true` if a dirty [`Epoch`] is dropped without syncing (sticky fail-stop).
+    epoch_poisoned: AtomicBool,
 
     bg_wakeup: Arc<(Mutex<BgState>, Condvar)>,
     /// Serializes GC sweeps between `ramdb-bg` and manual `Database::collect_garbage()` so a
@@ -273,13 +277,32 @@ impl Inner {
         Ok(())
     }
 
+    #[inline]
+    fn check_not_poisoned(&self) -> Result<()> {
+        if self.epoch_poisoned.load(Ordering::Acquire) {
+            // Preserve any underlying WAL storage error instead of masking it as Epoch poison.
+            self.wal.check_poisoned()?;
+            return Err(Error::Poisoned);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn mark_epoch_mutated(&self) {
+        if !self.epoch_mutated.load(Ordering::Relaxed) {
+            self.epoch_mutated.store(true, Ordering::Release);
+        }
+    }
+
     fn put_internal(&self, key: &[u8], val: &[u8]) -> Result<()> {
+        self.check_not_poisoned()?;
         self.validate_key_val(key, val)?;
         let hash = self.map.hash_key(key);
 
         // Lock handoff: WriteHead -> ShardWriteLock (drop WriteHead before mutating shard).
         let mut head = self.wal.lock_head(hash);
         head.append_put(0, key, val)?;
+        self.mark_epoch_mutated();
         let write_lsn = self.wal.current_lsn();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
         let mut shard = self.map.lock_shard_write(hash);
@@ -290,11 +313,13 @@ impl Inner {
     }
 
     fn remove_internal(&self, key: &[u8]) -> Result<()> {
+        self.check_not_poisoned()?;
         self.validate_key(key)?;
         let hash = self.map.hash_key(key);
 
         let mut head = self.wal.lock_head(hash);
         head.append_remove(key)?;
+        self.mark_epoch_mutated();
         let write_lsn = self.wal.current_lsn();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
         let mut shard = self.map.lock_shard_write(hash);
@@ -499,10 +524,14 @@ impl Reader {
 /// with [`Epoch::sync`] or [`Epoch::sync_and_snapshot`] statically guarantees that all
 /// worker borrows have ended before the WAL heads are drained.
 ///
-/// Note: Dropping an `Epoch` without calling `sync()` does NOT roll back writes already
-/// performed in that epoch; they remain invisible to `Reader`/`ReadView` and buffered for
-/// the next `sync()`. Callers that need all-or-nothing rollback on mid-block failure should
-/// stage and validate mutations before opening an `Epoch`.
+/// **Drop semantics (poison-on-dirty-drop):** Dropping an `Epoch` without calling `sync()`
+/// or `sync_and_snapshot()` does not roll back in-memory mutations. Instead, if at least one
+/// mutation entered the epoch before it was dropped (for example after an early `?` or worker
+/// panic), the parent [`Database`] is permanently poisoned (`Error::Poisoned`) so partially
+/// applied mutations can never commit under a later LSN. Committed [`Reader`] and [`ReadView`]
+/// handles never observe the dropped epoch's writes; drop and reopen the [`Database`] to
+/// recover cleanly to the last committed LSN. Dropping an untouched `Epoch` (zero applied
+/// mutations) does not poison the database.
 ///
 /// If two concurrent [`Writer`] handles mutate the **same key** within one epoch, the final
 /// winner is nondeterministic (though in-memory state and WAL replay always agree on the
@@ -511,6 +540,7 @@ impl Reader {
 #[must_use = "an Epoch must be committed with sync() or sync_and_snapshot()"]
 pub struct Epoch<'db> {
     db: &'db mut Database,
+    committed: bool,
 }
 
 impl<'db> Epoch<'db> {
@@ -533,14 +563,24 @@ impl<'db> Epoch<'db> {
     }
 
     /// Durably commit all pending writes in this epoch and return the new exclusive LSN.
-    pub fn sync(self) -> Result<u64> {
+    pub fn sync(mut self) -> Result<u64> {
+        self.committed = true;
         self.db.sync()
     }
 
     /// Durably commit this epoch and launch an asynchronous full snapshot up to the
     /// returned exclusive LSN.
-    pub fn sync_and_snapshot(self) -> Result<(u64, SnapshotHandle)> {
+    pub fn sync_and_snapshot(mut self) -> Result<(u64, SnapshotHandle)> {
+        self.committed = true;
         self.db.sync_and_snapshot()
+    }
+}
+
+impl Drop for Epoch<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.db.inner.epoch_mutated.load(Ordering::Acquire) {
+            self.db.inner.epoch_poisoned.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -795,6 +835,8 @@ impl Database {
             snap_bytes_out: AtomicU64::new(0),
             torn_tail_bytes_truncated,
             torn_tail_reason,
+            epoch_mutated: AtomicBool::new(false),
+            epoch_poisoned: AtomicBool::new(false),
             bg_wakeup: Arc::clone(&bg_wakeup),
             gc_sweep_mu: Mutex::new(()),
             cleanup_mu: Mutex::new(()),
@@ -839,7 +881,11 @@ impl Database {
 
     /// Begin a scoped write epoch that can spawn parallel per-worker [`Writer`] handles.
     pub fn begin_epoch(&mut self) -> Epoch<'_> {
-        Epoch { db: self }
+        self.inner.epoch_mutated.store(false, Ordering::Release);
+        Epoch {
+            db: self,
+            committed: false,
+        }
     }
 
     /// Read latest value (including uncommitted writes in the current epoch).
@@ -880,6 +926,7 @@ impl Database {
     /// Durably flush all pending writes to the WAL, atomically publish them to committed
     /// readers, and return the new exclusive LSN.
     pub fn sync(&mut self) -> Result<u64> {
+        self.inner.check_not_poisoned()?;
         let new_lsn = self.inner.wal.sync()?;
         self.inner.tracker.advance_committed(new_lsn);
         Ok(new_lsn)

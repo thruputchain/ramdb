@@ -548,7 +548,7 @@ impl ServerInner {
                 };
 
                 if let Some(e) = apply_err {
-                    let _ = epoch;
+                    drop(epoch);
                     return self.fail_stop(&mut st, format!("epoch write failed: {e}"));
                 }
 

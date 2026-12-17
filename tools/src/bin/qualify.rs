@@ -46,8 +46,7 @@ fn max_rss_bytes() -> u64 {
     }
 }
 
-fn write_batch(db: &mut Database, offset: usize, pass: usize, workers: usize) {
-    let epoch = db.begin_epoch();
+fn write_batch(epoch: &ramdb::Epoch<'_>, offset: usize, pass: usize, workers: usize) {
     thread::scope(|s| {
         for w in 0..workers {
             let mut writer = epoch.writer();
@@ -117,9 +116,10 @@ fn main() {
             };
             for b in 0..BATCHES {
                 let t0 = Instant::now();
-                write_batch(&mut db, b * BATCH, pass, workers);
+                let epoch = db.begin_epoch();
+                write_batch(&epoch, b * BATCH, pass, workers);
                 let put_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let synced = db.sync().expect("sync failed");
+                let synced = epoch.sync().expect("sync failed");
                 let stats = db.last_sync_stats().expect("missing sync stats");
                 assert_eq!(stats.lsn, synced);
                 let live = if pass > 0 { KEYS } else { (b + 1) * BATCH };

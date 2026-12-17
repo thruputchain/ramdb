@@ -662,7 +662,7 @@ fn recovery_rejects_missing_middle_wal_and_duplicate_commit() {
 }
 
 #[test]
-fn config_rejects_max_item_bytes_above_chunk_limit_and_dropped_epoch_commits_next_sync() {
+fn config_rejects_max_item_bytes_above_chunk_limit_and_dirty_dropped_epoch_poisons_db() {
     let dir = TempDir::new("cfg_and_epoch");
     let mut bad_cfg = test_cfg();
     bad_cfg.max_item_bytes = ramdb::format::MAX_CHUNK_BYTES + 1;
@@ -671,26 +671,90 @@ fn config_rejects_max_item_bytes_above_chunk_limit_and_dropped_epoch_commits_nex
         Err(Error::InvalidArgument(_))
     ));
 
-    // Dropped unsynced epoch stays buffered and is committed by the next sync().
+    // 1. Dropping an untouched Epoch (including after an upfront validation error) does NOT poison.
+    let mut cfg = test_cfg();
+    cfg.wal_write_ahead_bytes = 32; // force write-ahead chunk flush in step 2
     {
-        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        let reader = db.reader();
+        db.put(b"committed", b"v1").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+
         {
             let epoch = db.begin_epoch();
-            epoch.put(b"dropped_epoch_key", b"persisted_later").unwrap();
-            // intentionally drop `epoch` without syncing
+            assert!(matches!(
+                epoch.put(b"", b"bad"),
+                Err(Error::InvalidArgument(_))
+            ));
+            // Drop untouched epoch without syncing.
         }
-        assert_eq!(
-            db.get(b"dropped_epoch_key").as_deref(),
-            Some(b"persisted_later".as_slice())
-        );
-        assert_eq!(db.sync().unwrap(), 1);
+        {
+            let epoch = db.begin_epoch();
+            epoch.put(b"still_ok", b"v2").unwrap();
+            assert_eq!(epoch.sync().unwrap(), 2);
+        }
+
+        // 2. Dropping a dirty Epoch poisons the Database so partial writes cannot commit later.
+        {
+            let epoch = db.begin_epoch();
+            epoch.put(b"partial_1", &[b'p'; 64]).unwrap();
+            let too_big = vec![0u8; cfg.max_item_bytes + 1];
+            assert!(matches!(
+                epoch.put(b"partial_2", &too_big),
+                Err(Error::TooBig { .. })
+            ));
+            // Caller returns early on TooBig, dropping the dirty Epoch without syncing.
+        }
+
+        // Committed reader never sees the dropped epoch's mutation.
+        assert_eq!(reader.get(b"partial_1"), None);
+        assert_eq!(reader.get(b"still_ok").as_deref(), Some(b"v2".as_slice()));
+
+        // Every subsequent mutation or sync fails with Error::Poisoned (direct or via new Epoch).
+        assert!(matches!(db.put(b"after", b"x"), Err(Error::Poisoned)));
+        assert!(matches!(db.remove(b"still_ok"), Err(Error::Poisoned)));
+        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+        assert!(matches!(db.sync_and_snapshot(), Err(Error::Poisoned)));
+        {
+            let epoch = db.begin_epoch();
+            assert!(matches!(epoch.put(b"after2", b"y"), Err(Error::Poisoned)));
+            assert!(matches!(epoch.sync(), Err(Error::Poisoned)));
+        }
     }
 
-    let db = Database::open(dir.path(), test_cfg()).unwrap();
-    assert_eq!(
-        db.get(b"dropped_epoch_key").as_deref(),
-        Some(b"persisted_later".as_slice())
-    );
+    // Reopening recovers cleanly to LSN 2, discarding any uncommitted write-ahead chunk from the
+    // dropped dirty epoch.
+    let db = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert_eq!(db.stats().current_lsn, 2);
+    assert_eq!(db.get(b"committed").as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(db.get(b"still_ok").as_deref(), Some(b"v2".as_slice()));
+    assert_eq!(db.get(b"partial_1"), None);
+    drop(db);
+
+    // 3. A worker panic mid-epoch caught via catch_unwind also leaves the Database poisoned.
+    {
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let epoch = db.begin_epoch();
+            thread::scope(|s| {
+                let mut w1 = epoch.writer();
+                let w2 = epoch.writer();
+                s.spawn(move || {
+                    w1.put(b"before_panic", b"must_not_commit").unwrap();
+                });
+                s.spawn(move || {
+                    let _ = w2;
+                    panic!("simulated worker panic");
+                });
+            });
+            let _ = epoch.sync();
+        }));
+        assert!(res.is_err());
+        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+    }
+    let db = Database::open(dir.path(), cfg).unwrap();
+    assert_eq!(db.stats().current_lsn, 2);
+    assert_eq!(db.get(b"before_panic"), None);
 }
 
 #[test]
@@ -712,13 +776,9 @@ fn reader_hides_uncommitted_writes_until_sync() {
     assert_eq!(reader.get(b"k1").as_deref(), Some(b"v1".as_slice()));
     assert_eq!(v0.get(b"k1"), None); // pinned view stays at LSN 0
 
-    // Uncommitted overwrite + remove + new key in epoch 1 (including dropped epoch).
-    {
-        let ep = db.begin_epoch();
-        ep.put(b"k1", b"v2_bigger").unwrap();
-        ep.put(b"k2", b"new_uncommitted").unwrap();
-        // drop epoch without sync
-    }
+    // Uncommitted overwrite + new key via direct Database::put (still invisible to Reader).
+    db.put(b"k1", b"v2_bigger").unwrap();
+    db.put(b"k2", b"new_uncommitted").unwrap();
     assert_eq!(db.get(b"k1").as_deref(), Some(b"v2_bigger".as_slice()));
     assert_eq!(
         db.get(b"k2").as_deref(),

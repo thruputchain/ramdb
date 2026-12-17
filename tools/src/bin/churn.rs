@@ -190,35 +190,33 @@ fn main() {
         for round in 0..rounds {
             let t0 = Instant::now();
             let seed = mix((round + 1) as u64).wrapping_mul((OPS * WRITERS) as u64);
-            {
-                let epoch = db.begin_epoch();
-                thread::scope(|s| {
-                    for (w, versions) in writer_versions.iter_mut().enumerate() {
-                        let mut writer = epoch.writer();
-                        s.spawn(move || {
-                            let mut val_buf = Vec::with_capacity(1400);
-                            for i in 0..OPS {
-                                let r = mix(seed.wrapping_add((i * WRITERS + w) as u64));
-                                let slot = (r as usize) % keys_per_writer;
-                                let key = (slot * WRITERS + w) as u64;
-                                if (r >> 60) < 3 {
-                                    writer.remove(&key.to_le_bytes()).expect("remove failed");
-                                    versions[slot] = 0;
-                                } else {
-                                    let version = (mix(r) as u32) | 1;
-                                    make_value(key, version, &mut val_buf);
-                                    writer
-                                        .put(&key.to_le_bytes(), &val_buf)
-                                        .expect("put failed");
-                                    versions[slot] = version;
-                                }
+            let epoch = db.begin_epoch();
+            thread::scope(|s| {
+                for (w, versions) in writer_versions.iter_mut().enumerate() {
+                    let mut writer = epoch.writer();
+                    s.spawn(move || {
+                        let mut val_buf = Vec::with_capacity(1400);
+                        for i in 0..OPS {
+                            let r = mix(seed.wrapping_add((i * WRITERS + w) as u64));
+                            let slot = (r as usize) % keys_per_writer;
+                            let key = (slot * WRITERS + w) as u64;
+                            if (r >> 60) < 3 {
+                                writer.remove(&key.to_le_bytes()).expect("remove failed");
+                                versions[slot] = 0;
+                            } else {
+                                let version = (mix(r) as u32) | 1;
+                                make_value(key, version, &mut val_buf);
+                                writer
+                                    .put(&key.to_le_bytes(), &val_buf)
+                                    .expect("put failed");
+                                versions[slot] = version;
                             }
-                        });
-                    }
-                });
-            }
+                        }
+                    });
+                }
+            });
             let put_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            db.sync().expect("sync failed");
+            epoch.sync().expect("sync failed");
             let stats = db.last_sync_stats().expect("missing stats");
             println!(
                 "{round},{put_ms:.4},{:.4},{},{}",
