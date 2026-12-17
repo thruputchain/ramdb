@@ -13,7 +13,7 @@ use crate::format::{
     FileHeader, FileKind, FrameHeader, FrameKind, MAX_CHUNK_BYTES, decode_chunk_records,
 };
 use crate::map::ShardedMap;
-use crate::os::{sync_dir, sync_file};
+use crate::os::{remove_file, set_len, sync_dir, sync_file, trace_file_opened};
 
 /// Target raw payload bytes per parallel recovery wave (caps temporary recovery scratch RAM).
 const PARALLEL_WAVE_BYTES: usize = 32 * 1024 * 1024;
@@ -34,6 +34,7 @@ pub(crate) struct WaveChunk {
     pub file_offset: u64,
     pub expected_crc: u32,
     pub mode: ChunkMode,
+    pub crc_verified: bool,
 }
 
 pub(crate) fn recovery_worker_count(
@@ -79,7 +80,7 @@ fn verify_recovery_wave(
     if workers <= 1 {
         for chunk in chunks {
             let payload = &arena[chunk.start..chunk.start + chunk.len];
-            if crc32c(payload) != chunk.expected_crc {
+            if !chunk.crc_verified && crc32c(payload) != chunk.expected_crc {
                 return Err(Error::corruption(format!(
                     "payload CRC mismatch at offset {} in {file_label}",
                     chunk.file_offset
@@ -106,7 +107,7 @@ fn verify_recovery_wave(
             if let Err(e) = thread::Builder::new().spawn_scoped(s, move || {
                 for chunk in c_slice {
                     let payload = &arena[chunk.start..chunk.start + chunk.len];
-                    if crc32c(payload) != chunk.expected_crc {
+                    if !chunk.crc_verified && crc32c(payload) != chunk.expected_crc {
                         *err_slot = Some(Error::corruption(format!(
                             "payload CRC mismatch at offset {} in {file_label}",
                             chunk.file_offset
@@ -604,7 +605,7 @@ pub(crate) fn recover(
         }
     }
 
-    if verify_all
+    if target_lsn.is_none()
         && let Some(last_wal_end) = prev_wal_end_lsn
         && last_wal_end < max_snapshot_end_lsn
     {
@@ -723,6 +724,7 @@ fn load_snapshot_file(
                     file_offset: frame_offset,
                     expected_crc: fhdr.payload_crc,
                     mode,
+                    crc_verified: false,
                 });
                 if arena.len() >= PARALLEL_WAVE_BYTES || wave.len() >= PARALLEL_WAVE_MAX_CHUNKS {
                     process_wave(
@@ -831,7 +833,7 @@ fn truncate_and_sync_tail(
     reason: TornTailReason,
     full_fsync: bool,
 ) -> Result<(u64, Option<TornTailReason>)> {
-    file.set_len(new_len)?;
+    set_len(file, new_len)?;
     if truncated > 0 {
         log_torn_tail_truncation(truncated, wal_name, new_len, recovered_lsn, reason);
     }
@@ -862,7 +864,9 @@ fn load_wal_file(
     let tolerate_corrupt_tail = is_last_file && tolerate_final_tail;
     let path = dir.join(&wal.name);
     let file = if is_last_file && truncate_tail {
-        OpenOptions::new().read(true).write(true).open(&path)?
+        let f = OpenOptions::new().read(true).write(true).open(&path)?;
+        trace_file_opened(&path, &f);
+        f
     } else {
         File::open(&path)?
     };
@@ -961,6 +965,7 @@ fn load_wal_file(
                 file_offset: meta.payload_offset - FRAME_HEADER_SIZE as u64,
                 expected_crc: meta.payload_crc,
                 mode,
+                crc_verified: false,
             });
             if arena.len() >= MAX_BUFFERED_BATCH_BYTES || wave.len() >= PARALLEL_WAVE_MAX_CHUNKS {
                 process_wave(
@@ -1028,16 +1033,24 @@ fn load_wal_file(
             )));
         }
 
+        // Commits strictly below `*cur_lsn` are already covered by a durable snapshot,
+        // so they were fsynced before that snapshot existed and can never be a torn tail.
+        let can_tolerate_tail = tolerate_corrupt_tail && expected_file_lsn >= *cur_lsn;
+
         // All-zero frame header: torn tail on last file if rest is zero, or (when tolerating
-        // a corrupt final tail) if no valid Commit frame follows in the remainder of the file.
+        // a corrupt final tail) if no valid Commit frame for a subsequent epoch follows.
         if raw_hdr.iter().all(|&b| b == 0) {
-            if is_last_file && rest_is_zero(&mut reader)? {
+            if is_last_file && expected_file_lsn >= *cur_lsn && rest_is_zero(&mut reader)? {
                 uncommitted = true;
                 tail_reason = Some(TornTailReason::ZeroFilledTail);
                 break;
             }
-            if tolerate_corrupt_tail
-                && !contains_valid_commit_after(&mut reader, pos + 1, expected_file_lsn)?
+            if can_tolerate_tail
+                && !contains_valid_commit_after(
+                    &mut reader,
+                    pos + 1,
+                    expected_file_lsn.saturating_add(1),
+                )?
             {
                 uncommitted = true;
                 tail_reason = Some(TornTailReason::CorruptZeroHeaderTail);
@@ -1052,8 +1065,12 @@ fn load_wal_file(
         let frame_hdr = match FrameHeader::decode(&raw_hdr) {
             Ok(h) => h,
             Err(err) => {
-                if tolerate_corrupt_tail
-                    && !contains_valid_commit_after(&mut reader, pos + 1, expected_file_lsn)?
+                if can_tolerate_tail
+                    && !contains_valid_commit_after(
+                        &mut reader,
+                        pos + 1,
+                        expected_file_lsn.saturating_add(1),
+                    )?
                 {
                     uncommitted = true;
                     tail_reason = Some(TornTailReason::CorruptFrameHeader);
@@ -1101,6 +1118,7 @@ fn load_wal_file(
                         file_offset: payload_offset - FRAME_HEADER_SIZE as u64,
                         expected_crc: frame_hdr.payload_crc,
                         mode: ChunkMode::VerifyCrcOnly,
+                        crc_verified: false,
                     });
                 } else {
                     spilled_scratch.resize(plen, 0);
@@ -1147,11 +1165,12 @@ fn load_wal_file(
                                 &wal.name,
                             )
                         {
-                            if tolerate_corrupt_tail
+                            if can_tolerate_tail
+                                && matches!(err, Error::Corruption(_))
                                 && !contains_valid_commit_after(
                                     &mut reader,
                                     pos,
-                                    expected_file_lsn,
+                                    expected_file_lsn.saturating_add(1),
                                 )?
                             {
                                 arena.clear();
@@ -1170,8 +1189,12 @@ fn load_wal_file(
                         spilled = true;
                     }
                     if crc32c(&spilled_scratch) != frame_hdr.payload_crc {
-                        if tolerate_corrupt_tail
-                            && !contains_valid_commit_after(&mut reader, pos, expected_file_lsn)?
+                        if can_tolerate_tail
+                            && !contains_valid_commit_after(
+                                &mut reader,
+                                pos,
+                                expected_file_lsn.saturating_add(1),
+                            )?
                         {
                             uncommitted = true;
                             tail_reason = Some(TornTailReason::DataChunkPayloadCrcMismatch);
@@ -1201,8 +1224,12 @@ fn load_wal_file(
                 }
                 let actual_crc = crc32c(&raw_commit);
                 if actual_crc != frame_hdr.payload_crc {
-                    if tolerate_corrupt_tail
-                        && !contains_valid_commit_after(&mut reader, pos + 1, expected_file_lsn)?
+                    if can_tolerate_tail
+                        && !contains_valid_commit_after(
+                            &mut reader,
+                            pos + 1,
+                            expected_file_lsn.saturating_add(1),
+                        )?
                     {
                         uncommitted = true;
                         tail_reason = Some(TornTailReason::CommitPayloadCrcMismatch);
@@ -1218,8 +1245,12 @@ fn load_wal_file(
                 let commit = CommitPayload::decode(&raw_commit);
 
                 if commit.chunk_count as usize != pending_meta.len() {
-                    if tolerate_corrupt_tail
-                        && !contains_valid_commit_after(&mut reader, pos, expected_file_lsn)?
+                    if can_tolerate_tail
+                        && !contains_valid_commit_after(
+                            &mut reader,
+                            pos,
+                            expected_file_lsn.saturating_add(1),
+                        )?
                     {
                         uncommitted = true;
                         tail_reason = Some(TornTailReason::CommitChunkCountMismatch);
@@ -1239,8 +1270,12 @@ fn load_wal_file(
                 }
                 let expected_chunks_crc = crc32c(&crc_bytes);
                 if commit.chunks_crc != expected_chunks_crc {
-                    if tolerate_corrupt_tail
-                        && !contains_valid_commit_after(&mut reader, pos, expected_file_lsn)?
+                    if can_tolerate_tail
+                        && !contains_valid_commit_after(
+                            &mut reader,
+                            pos,
+                            expected_file_lsn.saturating_add(1),
+                        )?
                     {
                         uncommitted = true;
                         tail_reason = Some(TornTailReason::CommitChunksCrcMismatch);
@@ -1328,10 +1363,14 @@ fn load_wal_file(
                 }
 
                 if target_lsn.is_some_and(|t| commit.lsn >= t) {
-                    // Reached point-in-time limit; pending chunks already have VerifyCrcOnly.
+                    // Reached point-in-time limit; drop chunks belonging to this unneeded
+                    // future commit so an unsynced torn commit above `target_lsn` cannot
+                    // fail historical recovery.
+                    wave.truncate(pending_start_chunk);
                     pending_meta.clear();
                     uncommitted = false;
                     tail_reason = None;
+                    expected_file_lsn = commit.lsn;
                     break;
                 }
 
@@ -1366,6 +1405,42 @@ fn load_wal_file(
                         &mut wave,
                     )?;
                 } else {
+                    // On the final WAL under torn-tail recovery, verify this commit's
+                    // chunk payload CRCs (while mode is still VerifyCrcOnly) before
+                    // accepting it: an un-fsynced `writev` can land a later sector
+                    // containing `Commit(lsn)` while an earlier sector of the same
+                    // commit's `DataChunk` payload stayed zeroed on power loss. Mark
+                    // verified chunks so `process_wave` skips hashing them again.
+                    if can_tolerate_tail && pending_start_chunk < wave.len() {
+                        match verify_recovery_wave(
+                            &arena,
+                            &wave[pending_start_chunk..],
+                            max_item_bytes,
+                            max_threads,
+                            &wal.name,
+                        ) {
+                            Ok(()) => {
+                                for c in &mut wave[pending_start_chunk..] {
+                                    c.crc_verified = true;
+                                }
+                            }
+                            Err(err) => {
+                                if matches!(err, Error::Corruption(_))
+                                    && !contains_valid_commit_after(
+                                        &mut reader,
+                                        pos,
+                                        commit.lsn.saturating_add(1),
+                                    )?
+                                {
+                                    expected_file_lsn = commit.lsn;
+                                    uncommitted = true;
+                                    tail_reason = Some(TornTailReason::DataChunkPayloadCrcMismatch);
+                                    break;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                     for c in &mut wave[pending_start_chunk..] {
                         c.mode = apply_mode;
                     }
@@ -1539,7 +1614,7 @@ pub(crate) fn cleanup_stale_temp_files(dir: &Path, full_fsync: bool) -> Result<u
             continue;
         };
         if name_str.starts_with("__") && name_str.ends_with(".snap.tmp") {
-            match fs::remove_file(entry.path()) {
+            match remove_file(&entry.path()) {
                 Ok(()) => removed += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::Io(e)),
@@ -1588,7 +1663,7 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
     let oldest_recoverable = compute_oldest_recoverable_lsn(&snaps, &wals, None);
     for snap in snaps.iter().rev() {
         if snap.end_lsn > target_lsn || snap.end_lsn < oldest_recoverable {
-            fs::remove_file(dir.join(&snap.name))?;
+            remove_file(&dir.join(&snap.name))?;
             sync_dir(dir, full_fsync)?;
         }
     }
@@ -1597,7 +1672,7 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
     // when truncating to LSN 0 so it is truncated in-place in Phase 4 instead of unlinked.
     for wal in wals.iter().rev() {
         if wal.begin_lsn >= target_lsn && !(target_lsn == 0 && wal.begin_lsn == 0) {
-            fs::remove_file(dir.join(&wal.name))?;
+            remove_file(&dir.join(&wal.name))?;
             sync_dir(dir, full_fsync)?;
         }
     }
@@ -1606,8 +1681,9 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
     // before an earlier process's fdatasync is durable before new commits are accepted.
     for (path, keep_bytes, needs_truncate) in kept_wals {
         let f = OpenOptions::new().read(true).write(true).open(&path)?;
+        trace_file_opened(&path, &f);
         if needs_truncate {
-            f.set_len(keep_bytes)?;
+            set_len(&f, keep_bytes)?;
         }
         sync_file(&f, full_fsync)?;
     }
@@ -1729,7 +1805,7 @@ pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool
     let mut snaps_removed = 0usize;
     if durable_snaps.len() > 1 {
         for snap in &durable_snaps[..durable_snaps.len() - 1] {
-            match crate::os::remove_file(&dir.join(&snap.name)) {
+            match remove_file(&dir.join(&snap.name)) {
                 Ok(()) => snaps_removed += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::Io(e)),
@@ -1741,8 +1817,9 @@ pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool
     }
     removed += snaps_removed;
 
-    // Phase 2: delete WAL files completely superseded by a newer WAL file starting at or
-    // before `retained_snap_end`, then sync the directory.
+    // Phase 2: delete superseded WAL files strictly oldest-first, syncing the directory
+    // after each unlink so power loss can never persist a later WAL unlink (e.g. `1.log`)
+    // without an earlier one (`0.log`) and create a middle gap in retained WAL history.
     let mut wals_removed = 0usize;
     if wals.len() > 1 {
         let mut keep_from = 0usize;
@@ -1750,14 +1827,14 @@ pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool
             keep_from += 1;
         }
         for wal in &wals[..keep_from] {
-            match crate::os::remove_file(&dir.join(&wal.name)) {
-                Ok(()) => wals_removed += 1,
+            match remove_file(&dir.join(&wal.name)) {
+                Ok(()) => {
+                    wals_removed += 1;
+                    sync_dir(dir, full_fsync)?;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::Io(e)),
             }
-        }
-        if wals_removed > 0 {
-            sync_dir(dir, full_fsync)?;
         }
     }
     removed += wals_removed;

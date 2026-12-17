@@ -16,7 +16,10 @@ use crate::format::{
     FrameHeader, FrameKind, MAX_CHUNK_BYTES, RECORD_HEADER_SIZE, encode_put, item_fits,
 };
 use crate::map::ShardedMap;
-use crate::os::{DirLock, create_dir_exclusive_durable, sync_dir, sync_file, write_all_vectored};
+use crate::os::{
+    DirLock, create_dir_exclusive_durable, remove_file, rename, sync_dir, sync_file,
+    trace_file_created, write_all_vectored,
+};
 use crate::{Config, ReadView};
 
 const SNAP_CHUNK_BYTES: usize = 256 * 1024;
@@ -147,6 +150,7 @@ impl SnapshotWriter {
             opts.create(true).truncate(true);
         }
         let file = opts.open(&tmp_path)?;
+        trace_file_created(&tmp_path, &file);
 
         let hdr = FileHeader {
             kind: FileKind::Snapshot,
@@ -155,7 +159,7 @@ impl SnapshotWriter {
         .encode();
         if let Err(e) = write_all_vectored(&file, &[&hdr]) {
             drop(file);
-            let _ = fs::remove_file(&tmp_path);
+            let _ = remove_file(&tmp_path);
             return Err(Error::Io(e));
         }
 
@@ -292,7 +296,7 @@ impl SnapshotWriter {
             self.poisoned = true;
             return Err(Error::Io(e));
         }
-        if let Err(e) = fs::rename(&self.tmp_path, &self.final_path) {
+        if let Err(e) = rename(&self.tmp_path, &self.final_path) {
             self.poisoned = true;
             return Err(Error::Io(e));
         }
@@ -331,7 +335,7 @@ impl SnapshotWriter {
 impl Drop for SnapshotWriter {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = fs::remove_file(&self.tmp_path);
+            let _ = remove_file(&self.tmp_path);
         }
     }
 }

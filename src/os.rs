@@ -13,6 +13,13 @@ use crate::error::{Error, Result};
 pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
     #[cfg(test)]
     fault::check_sync_file()?;
+    sync_file_raw(file, full_fsync)?;
+    #[cfg(test)]
+    trace::record_sync_file(file);
+    Ok(())
+}
+
+fn sync_file_raw(file: &File, full_fsync: bool) -> io::Result<()> {
     let fd = file.as_raw_fd();
     #[cfg(target_os = "macos")]
     {
@@ -55,17 +62,61 @@ pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
     }
 }
 
+/// Truncate or extend `file` to `new_len` bytes.
+pub fn set_len(file: &File, new_len: u64) -> io::Result<()> {
+    file.set_len(new_len)?;
+    #[cfg(test)]
+    trace::record_truncate(file, new_len);
+    Ok(())
+}
+
+/// Atomically rename `from` to `to` within the same filesystem.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
+    #[cfg(test)]
+    trace::record_rename(from, to);
+    Ok(())
+}
+
 /// Unlink a file from disk.
 pub fn remove_file(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     fault::check_remove_file()?;
-    fs::remove_file(path)
+    fs::remove_file(path)?;
+    #[cfg(test)]
+    trace::record_unlink(path);
+    Ok(())
+}
+
+/// Record a newly created or truncated-on-open file for test power-loss tracing (no-op outside tests).
+#[inline]
+pub(crate) fn trace_file_created(path: &Path, file: &File) {
+    #[cfg(test)]
+    trace::record_file_created(path, file);
+    #[cfg(not(test))]
+    let _ = (path, file);
+}
+
+/// Register an existing file opened for write/sync for test power-loss tracing (no-op outside tests).
+#[inline]
+pub(crate) fn trace_file_opened(path: &Path, file: &File) {
+    #[cfg(test)]
+    trace::record_file_opened(path, file);
+    #[cfg(not(test))]
+    let _ = (path, file);
 }
 
 /// Sync a directory entry table to durable storage.
 pub fn sync_dir(dir: &Path, full_fsync: bool) -> io::Result<()> {
     #[cfg(test)]
     fault::check_sync_dir()?;
+    sync_dir_raw(dir, full_fsync)?;
+    #[cfg(test)]
+    trace::record_sync_dir(dir);
+    Ok(())
+}
+
+fn sync_dir_raw(dir: &Path, full_fsync: bool) -> io::Result<()> {
     let f = File::open(dir)?;
     #[cfg(target_os = "macos")]
     {
@@ -207,6 +258,8 @@ impl Drop for DirLock {
 /// and `EINTR` until all bytes are written.
 pub fn write_all_vectored(file: &File, slices: &[&[u8]]) -> io::Result<()> {
     #[cfg(test)]
+    let trace_off = trace::file_offset_if_active(file);
+    #[cfg(test)]
     if let Some(action) = fault::take_write_action() {
         match action {
             fault::WriteAction::Fail {
@@ -221,11 +274,16 @@ pub fn write_all_vectored(file: &File, slices: &[&[u8]]) -> io::Result<()> {
                 return Err(io::Error::from_raw_os_error(raw_os_error));
             }
             fault::WriteAction::ShortLimit(max_bytes) => {
-                return write_all_vectored_limited(file, slices, max_bytes);
+                write_all_vectored_limited(file, slices, max_bytes)?;
+                trace::record_write(file, trace_off, slices);
+                return Ok(());
             }
         }
     }
-    write_all_vectored_limited(file, slices, usize::MAX)
+    write_all_vectored_limited(file, slices, usize::MAX)?;
+    #[cfg(test)]
+    trace::record_write(file, trace_off, slices);
+    Ok(())
 }
 
 fn write_all_vectored_limited(
@@ -501,6 +559,338 @@ pub(crate) mod fault {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod trace {
+    use std::collections::{BTreeMap, HashMap};
+    use std::fs::{self, File};
+    use std::io::Seek;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::fault::io_test_lock;
+
+    /// OS file identity `(st_dev, st_ino)`.
+    type OsFileKey = (u64, u64);
+
+    /// Monotonic logical inode ID immune to OS inode reuse after unlink.
+    pub(crate) type SimInode = u64;
+
+    /// Reference key-value state snapshot used by the deterministic crash oracle.
+    pub(crate) type StateSnapshot = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    #[derive(Clone, Debug)]
+    pub(crate) enum TraceEvent {
+        Create {
+            file: SimInode,
+            name: String,
+        },
+        Write {
+            file: SimInode,
+            offset: u64,
+            bytes: Vec<u8>,
+        },
+        Truncate {
+            file: SimInode,
+            new_len: u64,
+        },
+        SyncFile {
+            file: SimInode,
+        },
+        Rename {
+            from: String,
+            to: String,
+        },
+        Unlink {
+            name: String,
+        },
+        SyncDir,
+        /// Logical validity bounds updated by the workload driver around commits/truncates.
+        Bounds {
+            min_valid_lsn: u64,
+            max_valid_lsn: u64,
+            set_state: Option<(u64, StateSnapshot)>,
+            trim_above: Option<u64>,
+            label: &'static str,
+        },
+    }
+
+    struct TraceState {
+        dir: PathBuf,
+        next_sim_ino: SimInode,
+        active_inodes: HashMap<OsFileKey, SimInode>,
+        live_dir: BTreeMap<String, (OsFileKey, SimInode)>,
+        events: Vec<TraceEvent>,
+    }
+
+    static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+    static STATE: Mutex<Option<TraceState>> = Mutex::new(None);
+
+    #[inline]
+    fn is_active() -> bool {
+        ACTIVE_FLAG.load(Ordering::Acquire)
+    }
+
+    fn os_file_key(file: &File) -> Option<OsFileKey> {
+        let meta = file.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+
+    fn dir_entry_name(trace_dir: &Path, path: &Path) -> Option<String> {
+        let parent = path.parent()?;
+        let matches = if parent == trace_dir {
+            true
+        } else {
+            fs::canonicalize(parent).ok().as_deref() == Some(trace_dir)
+        };
+        if !matches {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?.to_owned();
+        if name == "LOCK" {
+            return None;
+        }
+        Some(name)
+    }
+
+    pub(crate) struct TraceGuard {
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl TraceGuard {
+        pub(crate) fn start(dir: &Path) -> Self {
+            let serial = io_test_lock();
+            fs::create_dir_all(dir).expect("create trace dir");
+            let canon = fs::canonicalize(dir).expect("canonicalize trace dir");
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TraceState {
+                dir: canon,
+                next_sim_ino: 1,
+                active_inodes: HashMap::new(),
+                live_dir: BTreeMap::new(),
+                events: Vec::new(),
+            });
+            ACTIVE_FLAG.store(true, Ordering::Release);
+            Self { _serial: serial }
+        }
+
+        pub(crate) fn record_bounds(
+            &self,
+            min_valid_lsn: u64,
+            max_valid_lsn: u64,
+            set_state: Option<(u64, StateSnapshot)>,
+            trim_above: Option<u64>,
+            label: &'static str,
+        ) {
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(st) = guard.as_mut() {
+                st.events.push(TraceEvent::Bounds {
+                    min_valid_lsn,
+                    max_valid_lsn,
+                    set_state,
+                    trim_above,
+                    label,
+                });
+            }
+        }
+
+        pub(crate) fn finish(self) -> Vec<TraceEvent> {
+            ACTIVE_FLAG.store(false, Ordering::Release);
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take().map(|s| s.events).unwrap_or_default()
+        }
+    }
+
+    impl Drop for TraceGuard {
+        fn drop(&mut self) {
+            ACTIVE_FLAG.store(false, Ordering::Release);
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(crate) fn file_offset_if_active(file: &File) -> Option<u64> {
+        if !is_active() {
+            return None;
+        }
+        (&*file).stream_position().ok()
+    }
+
+    pub(crate) fn record_file_created(path: &Path, file: &File) {
+        if !is_active() {
+            return;
+        }
+        let Some(os_key) = os_file_key(file) else {
+            return;
+        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let Some(name) = dir_entry_name(&st.dir, path) else {
+            return;
+        };
+        if let Some(&(existing_key, sim_ino)) = st.live_dir.get(&name)
+            && existing_key == os_key
+        {
+            // Existing file truncated in place via OpenOptions::truncate(true).
+            st.active_inodes.insert(os_key, sim_ino);
+            st.events.push(TraceEvent::Truncate {
+                file: sim_ino,
+                new_len: 0,
+            });
+            return;
+        }
+        let sim_ino = st.next_sim_ino;
+        st.next_sim_ino += 1;
+        st.active_inodes.insert(os_key, sim_ino);
+        st.live_dir.insert(name.clone(), (os_key, sim_ino));
+        st.events.push(TraceEvent::Create {
+            file: sim_ino,
+            name,
+        });
+    }
+
+    pub(crate) fn record_file_opened(path: &Path, file: &File) {
+        if !is_active() {
+            return;
+        }
+        let Some(os_key) = os_file_key(file) else {
+            return;
+        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let Some(name) = dir_entry_name(&st.dir, path) else {
+            return;
+        };
+        if let Some(&(_, sim_ino)) = st.live_dir.get(&name) {
+            st.active_inodes.insert(os_key, sim_ino);
+        }
+    }
+
+    pub(crate) fn record_write(file: &File, offset: Option<u64>, slices: &[&[u8]]) {
+        if !is_active() {
+            return;
+        }
+        let Some(offset) = offset else {
+            return;
+        };
+        let Some(os_key) = os_file_key(file) else {
+            return;
+        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let Some(&sim_ino) = st.active_inodes.get(&os_key) else {
+            return;
+        };
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        let mut bytes = Vec::with_capacity(total);
+        for s in slices {
+            bytes.extend_from_slice(s);
+        }
+        st.events.push(TraceEvent::Write {
+            file: sim_ino,
+            offset,
+            bytes,
+        });
+    }
+
+    pub(crate) fn record_truncate(file: &File, new_len: u64) {
+        if !is_active() {
+            return;
+        }
+        let Some(os_key) = os_file_key(file) else {
+            return;
+        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let Some(&sim_ino) = st.active_inodes.get(&os_key) else {
+            return;
+        };
+        st.events.push(TraceEvent::Truncate {
+            file: sim_ino,
+            new_len,
+        });
+    }
+
+    pub(crate) fn record_sync_file(file: &File) {
+        if !is_active() {
+            return;
+        }
+        let Some(os_key) = os_file_key(file) else {
+            return;
+        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let Some(&sim_ino) = st.active_inodes.get(&os_key) else {
+            return;
+        };
+        st.events.push(TraceEvent::SyncFile { file: sim_ino });
+    }
+
+    pub(crate) fn record_rename(from: &Path, to: &Path) {
+        if !is_active() {
+            return;
+        }
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let (Some(from_name), Some(to_name)) =
+            (dir_entry_name(&st.dir, from), dir_entry_name(&st.dir, to))
+        else {
+            return;
+        };
+        if let Some(entry) = st.live_dir.remove(&from_name) {
+            st.live_dir.insert(to_name.clone(), entry);
+        }
+        st.events.push(TraceEvent::Rename {
+            from: from_name,
+            to: to_name,
+        });
+    }
+
+    pub(crate) fn record_unlink(path: &Path) {
+        if !is_active() {
+            return;
+        }
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let Some(name) = dir_entry_name(&st.dir, path) else {
+            return;
+        };
+        st.live_dir.remove(&name);
+        st.events.push(TraceEvent::Unlink { name });
+    }
+
+    pub(crate) fn record_sync_dir(dir: &Path) {
+        if !is_active() {
+            return;
+        }
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let matches = if dir == st.dir {
+            true
+        } else {
+            fs::canonicalize(dir).ok().as_deref() == Some(st.dir.as_path())
+        };
+        if matches {
+            st.events.push(TraceEvent::SyncDir);
+        }
     }
 }
 

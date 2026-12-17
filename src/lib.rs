@@ -57,6 +57,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(test)]
+mod crash_sim;
 pub mod crc32c;
 pub mod error;
 pub mod format;
@@ -244,6 +246,7 @@ struct Inner {
     wal: WalWriter,
 
     snapshot_running: AtomicBool,
+    cleanup_dir_sync_dirty: AtomicBool,
     retention: Mutex<RetentionState>,
     oldest_recoverable_lsn: AtomicU64,
     wal_bytes_at_open: u64,
@@ -287,11 +290,21 @@ impl Inner {
 
     fn cleanup_and_refresh_oldest(&self) {
         let _guard = self.cleanup_mu.lock().unwrap();
+        if self.cleanup_dir_sync_dirty.load(Ordering::Acquire) {
+            if os::sync_dir(&self.dir, self.cfg.full_fsync).is_err() {
+                return;
+            }
+            self.cleanup_dir_sync_dirty.store(false, Ordering::Release);
+        }
         let (snap_end, cleanup_bound) = {
             let r = self.retention.lock().unwrap();
             (r.max_snapshot_end_lsn, r.effective_cleanup_bound())
         };
-        let _ = recovery::cleanup(&self.dir, cleanup_bound, self.cfg.full_fsync);
+        if recovery::cleanup(&self.dir, cleanup_bound, self.cfg.full_fsync).is_err() {
+            // A failed cleanup may have unlinked a file before `sync_dir` failed; flush
+            // the directory before any subsequent cleanup unlinks additional files.
+            self.cleanup_dir_sync_dirty.store(true, Ordering::Release);
+        }
         // Refresh unconditionally: even if cleanup failed after partial unlinks, advance
         // `oldest_recoverable_lsn` conservatively to match what remains on disk.
         if let Ok((snaps, wals)) = recovery::list_db_files(&self.dir) {
@@ -885,6 +898,7 @@ impl Database {
             tracker,
             wal,
             snapshot_running: AtomicBool::new(false),
+            cleanup_dir_sync_dirty: AtomicBool::new(false),
             retention: Mutex::new(RetentionState {
                 max_snapshot_end_lsn: info.max_snapshot_end_lsn,
                 min_retained_lsn,

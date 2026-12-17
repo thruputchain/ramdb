@@ -1669,6 +1669,12 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
             Database::verify_recoverable(dir.path(), &cfg),
             Err(Error::Corruption(_))
         ));
+        // Database::open must ALSO reject snapshot-covered corruption rather than silently
+        // truncating 0.log below 2.snap and leaving a permanent WAL gap.
+        assert!(matches!(
+            Database::open(dir.path(), cfg.clone()),
+            Err(Error::Corruption(_))
+        ));
     }
 
     // 6. Both verify() and verify_recoverable() reject overlapping WAL ranges (e.g. 0.log
@@ -1858,6 +1864,88 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         let db = Database::open_truncate(dir.path(), 6, cfg.clone()).unwrap();
         assert_eq!(db.stats().current_lsn, 6);
         assert!(!s1_path.exists(), "open_truncate must remove stale 1.snap");
+    }
+
+    // 9. Out-of-order sector write on the final un-fsynced epoch: `Commit(E)` landed while
+    //    `DataChunk` payload of the same epoch `E` stayed zeroed. Strict verify() rejects it,
+    //    while verify_recoverable() and open() truncate back to `E - 1`. If a subsequent
+    //    `Commit(E + 1)` follows, both open() and verify_recoverable() reject it as Corruption.
+    {
+        let dir = TempDir::new("ooo-sector-final-commit-payload");
+        let cfg = test_cfg();
+        let lsn1_end: usize;
+        {
+            let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+            db.put(b"k1", b"v1").unwrap();
+            assert_eq!(db.sync().unwrap(), 1);
+            lsn1_end = fs::metadata(dir.path().join("0.log")).unwrap().len() as usize;
+
+            db.put(b"k2", &[b'X'; 1024]).unwrap();
+            assert_eq!(db.sync().unwrap(), 2);
+        }
+        let log = dir.path().join("0.log");
+        let mut raw = fs::read(&log).unwrap();
+        let tail_len = (raw.len() - lsn1_end) as u64;
+        // Zero out the middle of epoch 2's DataChunk payload while keeping its header and
+        // trailing Commit(lsn=1) frame intact.
+        let zero_start = lsn1_end + 16 + 32;
+        raw[zero_start..zero_start + 512].fill(0);
+        fs::write(&log, &raw).unwrap();
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        let rep = Database::verify_recoverable(dir.path(), &cfg).unwrap();
+        assert_eq!(rep.loaded_lsn, 1);
+        assert_eq!(rep.torn_tail_bytes, tail_len);
+        assert_eq!(
+            rep.torn_tail_reason,
+            Some(TornTailReason::DataChunkPayloadCrcMismatch)
+        );
+
+        let db = Database::open(dir.path(), cfg.clone()).unwrap();
+        assert_eq!(db.stats().current_lsn, 1);
+        assert_eq!(db.stats().torn_tail_bytes_truncated, tail_len);
+        assert_eq!(
+            db.stats().torn_tail_reason,
+            Some(TornTailReason::DataChunkPayloadCrcMismatch)
+        );
+        assert_eq!(db.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(db.get(b"k2"), None);
+    }
+
+    {
+        // Same corruption in epoch 2, but epoch 3 follows -> must be Corruption even on open().
+        let dir = TempDir::new("ooo-sector-interior-commit-payload");
+        let cfg = test_cfg();
+        let lsn1_end: usize;
+        {
+            let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+            db.put(b"k1", b"v1").unwrap();
+            assert_eq!(db.sync().unwrap(), 1);
+            lsn1_end = fs::metadata(dir.path().join("0.log")).unwrap().len() as usize;
+
+            db.put(b"k2", &[b'X'; 1024]).unwrap();
+            assert_eq!(db.sync().unwrap(), 2);
+
+            db.put(b"k3", b"v3").unwrap();
+            assert_eq!(db.sync().unwrap(), 3);
+        }
+        let log = dir.path().join("0.log");
+        let mut raw = fs::read(&log).unwrap();
+        let zero_start = lsn1_end + 16 + 32;
+        raw[zero_start..zero_start + 512].fill(0);
+        fs::write(&log, &raw).unwrap();
+
+        assert!(matches!(
+            Database::verify_recoverable(dir.path(), &cfg),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::open(dir.path(), cfg),
+            Err(Error::Corruption(_))
+        ));
     }
 }
 

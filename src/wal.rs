@@ -15,7 +15,7 @@ use crate::format::{
     CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FileKind,
     FrameHeader, FrameKind, MAX_CHUNK_BYTES, encode_put, encode_remove,
 };
-use crate::os::{sync_dir, sync_file, write_all_vectored};
+use crate::os::{set_len, sync_dir, sync_file, trace_file_created, write_all_vectored};
 
 const DEFAULT_HEAD_CHUNK_CAP: usize = 256 * 1024;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
@@ -488,6 +488,7 @@ fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File>
         .truncate(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
+    trace_file_created(&path, &file);
     let hdr = FileHeader {
         kind: FileKind::Wal,
         begin_lsn,
@@ -592,7 +593,7 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                         // from the kernel page cache (reducing non-reboot restart replay on Linux).
                         // If the filesystem went read-only or the host crashed beforehand, this is
                         // a no-op and callers must still treat EIO as a storage fault.
-                        let _ = file.set_len(last_synced_file_bytes);
+                        let _ = set_len(&file, last_synced_file_bytes);
                         shared.signal_io_error(&err);
                         return;
                     }

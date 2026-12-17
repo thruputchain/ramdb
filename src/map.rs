@@ -1107,7 +1107,7 @@ impl ShardedMap {
                 if let Err(e) = thread::Builder::new().spawn_scoped(s, move || {
                     for (local_i, chunk) in c_slice.iter().enumerate() {
                         let payload = &arena[chunk.start..chunk.start + chunk.len];
-                        if crc32c(payload) != chunk.expected_crc {
+                        if !chunk.crc_verified && crc32c(payload) != chunk.expected_crc {
                             *err_slot = Some(Error::corruption(format!(
                                 "payload CRC mismatch at offset {} in {file_label}",
                                 chunk.file_offset
@@ -1229,7 +1229,7 @@ impl ShardedMap {
     ) -> Result<()> {
         for chunk in chunks {
             let payload = &arena[chunk.start..chunk.start + chunk.len];
-            if crc32c(payload) != chunk.expected_crc {
+            if !chunk.crc_verified && crc32c(payload) != chunk.expected_crc {
                 return Err(Error::corruption(format!(
                     "payload CRC mismatch at offset {} in {file_label}",
                     chunk.file_offset
