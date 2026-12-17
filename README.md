@@ -8,7 +8,7 @@ Embedded, persistent, RAM-resident hash key-value store in Rust with batched dur
 
 `ramdb` is built around a specific four-part workload contract:
 
-- **Live state fits in RAM**:on one host, or partitioned across hosts with `ramdb-shard`.
+- **Live state fits in RAM**: on one host, or partitioned across hosts with `ramdb-shard`.
 - **Key-value hash access**: point lookups, overwrites, deletes, and full scans (no ordered range scans).
 - **Single-coordinator batched epochs**: one coordinator opens an `Epoch`, worker threads apply mutations in parallel, and `sync()` commits the batch with one `fdatasync`.
 - **Concurrent committed reads**: `Reader` and pinned multi-key `ReadView`s read consistent committed state without blocking commits.
@@ -113,6 +113,7 @@ Its design draws on a decade of systems and database research across several inf
 - [docs/DESIGN.md](docs/DESIGN.md) — architecture, lock hierarchy, MVCC visibility and GC proof, unified snapshot lifecycle, zero-2PC sharded rollback, and `unsafe` audit.
 - [docs/FORMAT.md](docs/FORMAT.md) — versioned v1 on-disk binary format specification, CRC32C framing, and torn-tail vs corruption recovery rules.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — full Linux EPYC 9554 and macOS M4 Max benchmark suites, glibc vs. `jemalloc` comparisons, and sharded cluster measurements.
+- [sharded/README.md](sharded/README.md) — `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, sizing guide, and offline resharding.
 
 ## Architecture
 
@@ -149,19 +150,15 @@ Its design draws on a decade of systems and database research across several inf
 - **Exclusive lock:** `Database::open` holds a non-blocking `flock` on `LOCK`. Surviving `Reader` and `ReadView` handles hold only in-memory references and never delay WAL shutdown or `LOCK` release when `Database` drops.
 - **macOS sync mode:** `Config::full_fsync` defaults to `true` (`fcntl(F_FULLFSYNC)`) on macOS for power-loss durability. Set `full_fsync: false` for plain `fsync(2)` when benchmarking. Ignored on Linux (`fdatasync(2)`).
 
-## Sharded Multi-Instance / Multi-Host Usage (`ramdb-shard`)
+## Sharding (`ramdb-shard`)
 
-`ramdb` has low per-instance overhead (two background threads per open `Database`: `ramdb-wal` and `ramdb-bg`). This workspace includes [`sharded/`](sharded/) (`ramdb-shard`, depending only on `ramdb` and `libc`), a multi-process / multi-host zero-2PC sharded state layer with:
+When live state outgrows one host's RAM, this workspace includes [`ramdb-shard`](sharded/) (`ramdb` + `libc` only) for horizontal partitioning across processes or hosts without two-phase commit:
 
-- `shardd` TCP shard daemon (`SHARD_META` durable fencing, `SHARD_LOCK`, bounded `ReadView` ring for consistent cross-shard `GetAt`, and fail-stop error handling).
-- `Coordinator` parallel `ApplyBlock` (1 RTT + 1 local `fdatasync` per shard, no 2PC) and crash height alignment (`min_lsn` + `Database::open_truncate` + `min_retained_lsn`, refusing height skew `> 1`).
-- `reshard_offline` offline `M -> N` scale-out resharding built on `ramdb::SnapshotWriter`, with full read-only `verify_with_config` + item-count + XOR-digest verification before publishing `SHARD_META` and `GENERATION_MANIFEST`.
+- **`shardd`:** TCP shard daemon with durable fencing (`SHARD_META`), a bounded `ReadView` ring for consistent cross-shard `GetAt`, and fail-stop storage handling.
+- **`Coordinator`:** parallel per-block `ApplyBlock` (1 RTT + 1 local `fdatasync` per shard) and crash height alignment via `Database::open_truncate` and `min_retained_lsn`.
+- **`reshard_offline`:** offline `M -> N` scale-out resharding via `ramdb::SnapshotWriter` with full read-only CRC and XOR-digest verification.
 
-See [`sharded/README.md`](sharded/README.md) and the in-process illustration [`examples/sharded.rs`](examples/sharded.rs). When running many independent shards in one process or across multiple hosts:
-
-- Lower per-shard `lock_shards` (for example `64` or `128`) and `write_heads` (for example `2` or `4`) so shard tables and write-head buffers scale cleanly with shard count.
-- Commit and recover shards in parallel across threads or machines — each shard owns an independent WAL, snapshot stream, and lock domain.
-- **Zero-2PC cross-shard recovery:** Set `Config::min_retained_lsn` and advance `Database::set_min_retained_lsn(Some(H))` only *after* all shards confirm block `H`. This lets each shard snapshot and clean up independently without deleting the history needed to roll ahead shards back to `min(shard_lsns)` via `Database::open_truncate` after a partial crash (assuming all expected shards are present, writers are quiesced, height skew is bounded to `<= 1` block so missing storage never truncates healthy shards, and replay uses a common deterministic block stream).
+See [`sharded/README.md`](sharded/README.md) for the protocol, safety invariants, sizing guide, and `shardd` CLI usage, and [`examples/sharded.rs`](examples/sharded.rs) for an in-process illustration of `min_retained_lsn` zero-2PC rollback.
 
 ## Allocator Recommendation
 

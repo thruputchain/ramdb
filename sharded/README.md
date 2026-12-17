@@ -2,15 +2,46 @@
 
 Zero-2PC multi-process / multi-host sharded state layer built on `ramdb` (`ramdb` + `libc` only, zero extra dependencies).
 
-Designed for scaling deterministic RAM-resident state horizontally across machines when dataset size exceeds one host's memory, without distributed two-phase commit (`2PC`) or per-shard Raft.
+`ramdb-shard` scales deterministic RAM-resident state horizontally across machines when dataset size exceeds one host's memory, without distributed two-phase commit (`2PC`) or per-shard Raft. Each shard owns an independent `ramdb::Database` (WAL, snapshot stream, and lock domain), and the coordinator aligns shard heights on crash recovery by rolling ahead shards back to `min(shard_lsns)` and replaying from an external deterministic block log.
 
 > **Network trust boundary:** `shardd` speaks an unauthenticated binary TCP protocol (zero external TLS dependencies). Deploy `shardd` only on a **trusted private cluster network** (or behind an authenticating tunnel such as WireGuard or an mTLS proxy).
+
+## Components
+
+- **`shardd` (`ShardServer`, `init_shard`):** standalone TCP daemon wrapping one `ramdb` shard, with durable fencing (`SHARD_META`), exclusive locking (`SHARD_LOCK`), parallel intra-shard apply, and a bounded `ReadView` ring for consistent cross-shard `GetAt`.
+- **`Coordinator` (`ClusterConfig`):** client library that connects to all `N` shards, fences stale coordinators, aligns shard heights on startup, fans out per-block `ApplyBlock` in parallel (1 RTT + 1 local `fdatasync` per shard), and serves consistent cross-shard `get_multi_at`.
+- **`reshard_offline` (`ReshardReport`):** offline `M -> N` scale-out resharding built on `ramdb::SnapshotWriter`, with full read-only verification before publishing the new topology generation.
+
+## Running `shardd`
+
+Initialize each shard directory explicitly before starting `shardd serve`:
+
+```bash
+# Build binaries
+cargo build --release -p ramdb-shard --bins
+
+# Initialize a 2-shard cluster (cluster_id=1, topology_gen=1, SipHash seeds k0/k1)
+target/release/shardd init /var/lib/ramdb/shard-0 1 0 2 1 111 222
+target/release/shardd init /var/lib/ramdb/shard-1 1 1 2 1 111 222
+
+# Start shard daemons (prints `READY <addr>` once bound and listening)
+target/release/shardd serve /var/lib/ramdb/shard-0 127.0.0.1:7100
+target/release/shardd serve /var/lib/ramdb/shard-1 127.0.0.1:7101
+```
+
+CLI syntax:
+
+- `shardd init DIR CLUSTER_ID SHARD_ID NUM_SHARDS TOPOLOGY_GEN SEED_K0 SEED_K1 [PREFIX_LEN] [--no-full-fsync]`
+- `shardd serve DIR BIND_ADDR [WAL_THRESHOLD_BYTES] [RING_CAPACITY] [--no-full-fsync]`
+
+Defaults: `PREFIX_LEN = 0` (full-key hash), `WAL_THRESHOLD_BYTES = 128 MiB`, `RING_CAPACITY = 8` pinned `ReadView`s, and `full_fsync = true` (`F_FULLFSYNC` on macOS; pass `--no-full-fsync` only for macOS benchmarking). If a shard hits a fatal storage or WAL error, `ShardServer` enters an `Unavailable` fail-stop state and `shardd` exits with status `1` for supervisor restart.
 
 ## Protocol & Safety Invariants
 
 - **Deterministic partitioning (`PartitionConfig`):** Keyed SipHash-2-4 over the full key (`prefix_len == 0`) or a fixed account prefix (`prefix_len > 0`), with modulo computed in `u64` for identical cross-architecture routing.
+- **Independent intra-shard worker bucketing:** `ApplyBlock` distributes mutations across local `ramdb::Writer` threads using independent SipHash seeds (separate from partition routing), keeping worker utilization balanced across all `num_shards` / worker-count combinations while preserving deterministic arrival order for multiple operations on the same key.
 - **Durable shard identity & fencing (`SHARD_META` + `SHARD_LOCK`):**
-  - Explicit initialization (`init_shard`) is separate from opening (`ShardServer::start`), so a wiped or uninitialized directory fails loudly instead of bootstrapping empty state. Interrupted `init_shard` on an empty LSN-0 directory is safely recoverable on retry.
+  - Explicit initialization (`init_shard`) is separate from opening (`ShardServer::start`), and `ServerInner::open` verifies via `lstat` that `db/` contains canonical WAL or snapshot files. A wiped, empty, or symlink-substituted `db/` directory fails loudly with `NotFound` instead of bootstrapping at LSN 0 and rolling back healthy shards. Interrupted `init_shard` on an empty LSN-0 directory is safely recoverable on retry.
   - `ShardServer` canonicalizes `shard_root` once and holds an exclusive `flock` (`SHARD_LOCK`) for its full lifetime, including across `Truncate` drop/reopen windows.
   - `Hello` checks `(cluster_id, shard_id, num_shards, topology_gen, partition)`, requires strictly monotonic `coordinator_epoch` (bounded by `MAX_EPOCH_JUMP` and rejecting `u64::MAX` to prevent epoch-overflow bricking), atomically persists the new epoch to `SHARD_META` before acknowledging, and binds write authority to the winning TCP session.
   - `ShardServer` enforces a connection cap (`DEFAULT_MAX_CONNECTIONS = 256`), `SO_KEEPALIVE`, idle read timeouts for non-writer peers, per-frame op/key count caps (`MAX_APPLY_OPS`, `MAX_GET_AT_KEYS`), and early rejection of oversized `ApplyBlock` frames on non-writer sessions.
@@ -26,14 +57,25 @@ Designed for scaling deterministic RAM-resident state horizontally across machin
   - `Coordinator::get_multi_at(lsn, keys)` rejects `lsn > confirmed_lsn` so readers never observe unconfirmed ahead-shard writes. `Truncate` drains all active `GetAt` readers before dropping and truncating `Database`.
   - Transport errors poison `ShardConn` (`BrokenPipe` on reuse) so delayed replies after a timeout can never corrupt subsequent reads.
 - **Offline scale-out resharding (`reshard_offline`):**
-  - Acquires `SHARD_LOCK` on all `M` quiesced source shards, validates symlink-preserving non-overlap across sources, targets, and `manifest_dir`, streams every key via `Database::open_at_lsn`, and writes `N` target snapshots at `target_lsn` via `ramdb::SnapshotWriter` with `topology_gen + 1`.
+  - Acquires `SHARD_LOCK` on all `M` quiesced source shards, verifies non-empty canonical `db/` directories and symlink-preserving non-overlap across sources, targets, and `manifest_dir`, streams every key via `Database::open_at_lsn`, and writes `N` target snapshots at `target_lsn` via `ramdb::SnapshotWriter` with `topology_gen + 1`.
   - Reopens and verifies every target (`verify_with_config` + `open_at_lsn` exact item count and XOR-of-SipHash content digest) *before* publishing `SHARD_META` and linking `GENERATION_MANIFEST` atomically without overwrite (rolling back `SHARD_META` if manifest linking fails).
 
-## Binaries & Tests
+## Sizing & Custom Multi-Shard Coordinators
+
+`ramdb` has low per-instance overhead (two background threads per open `Database`: `ramdb-wal` and `ramdb-bg`). When running many independent shards in one process (see [`../examples/sharded.rs`](../examples/sharded.rs)) or tuning custom `ShardServer` instances:
+
+- **Scale per-shard tables and write heads down:** lower `Config::lock_shards` (for example `64` or `128`) and `Config::write_heads` (for example `2` or `4`) so shard tables and write-head buffers scale cleanly with shard count (`shardd` defaults to `lock_shards: 64` and `write_heads: 4`).
+- **Commit and recover in parallel:** each shard owns an independent WAL, snapshot stream, and lock domain, so block commits and crash recovery parallelize across threads or hosts.
+- **Zero-2PC `min_retained_lsn` contract:** set `Config::min_retained_lsn` and advance `Database::set_min_retained_lsn(Some(H))` only *after* all shards confirm block `H`. This lets each shard snapshot and clean up independently without deleting the history needed to roll ahead shards back to `min(shard_lsns)` via `Database::open_truncate` after a partial crash (assuming all expected shards are present, writers are quiesced, height skew is bounded to `<= 1` block, and replay uses a common deterministic block log).
+
+## Binaries, Tests & Benchmarks
+
+See [`../docs/BENCHMARKS.md`](../docs/BENCHMARKS.md) for Linux EPYC 9554 `shard_bench` and offline resharding measurements (up to 2.12M durable ops/s on 8 shards at 50k ops/block and 1.07M items/s offline `4 -> 8` resharding).
 
 ```bash
-# Integration tests (fencing, partial-commit snapshot rollback, ring eviction,
-# read timeout poisoning, concurrent GetAt + Truncate draining, offline reshard)
+# Integration tests (fencing, wiped-db rejection, worker distribution, partial-commit
+# snapshot rollback, ring eviction, read timeout poisoning, concurrent GetAt + Truncate,
+# and offline reshard)
 cargo test -p ramdb-shard
 
 # Build shardd, cluster_crash_test, and shard_bench
