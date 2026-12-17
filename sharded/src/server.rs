@@ -29,19 +29,29 @@ use ramdb::{Config, Database, ReadView, SnapshotHandle, format::item_fits};
 
 use crate::meta::{ShardMeta, ShardRootLock, create_dir_all_durable, siphash24, sync_dir};
 use crate::proto::{
-    ErrorCode, MAX_FRAME_BYTES, Request, Response, ShardStatus, WriteOp, read_request,
+    ErrorCode, MAX_FRAME_BYTES, Request, Response, ShardStatus, WriteOp, read_request_checked,
     write_response,
 };
 
 const DB_SUBDIR: &str = "db";
+/// Maximum allowed `coordinator_epoch` jump in a single `Hello` (prevents `u64::MAX` bricking).
+pub const MAX_EPOCH_JUMP: u64 = 1_000_000;
+/// Default maximum simultaneous client TCP connections accepted by a `ShardServer`.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+/// Default idle read timeout for non-writer TCP connections (reaps dead/idle peers).
+pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum `ApplyBlock` frame size buffered on a connection that does not hold the active writer session.
+const MAX_UNAUTH_APPLY_FRAME_BYTES: usize = 64 * 1024;
 
 /// Explicitly initialize a brand-new shard root directory at LSN 0.
 ///
-/// Fails if `shard_root` already contains `SHARD_META` or `db/`.
+/// Fails if `shard_root` already contains `SHARD_META` or a non-empty `db/` directory.
+/// If a prior `init_shard` crashed after creating an empty LSN-0 `db/` but before writing
+/// `SHARD_META`, re-running `init_shard` completes initialization cleanly.
 pub fn init_shard(shard_root: impl AsRef<Path>, meta: ShardMeta, db_cfg: Config) -> io::Result<()> {
     meta.validate()?;
     let root = shard_root.as_ref();
-    if root.join(ShardMeta::FILENAME).exists() || root.join(DB_SUBDIR).exists() {
+    if root.join(ShardMeta::FILENAME).exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("shard already initialized at {}", root.display()),
@@ -50,17 +60,31 @@ pub fn init_shard(shard_root: impl AsRef<Path>, meta: ShardMeta, db_cfg: Config)
     create_dir_all_durable(root)?;
     let canon_root = fs::canonicalize(root)?;
     let _lock = ShardRootLock::acquire(&canon_root)?;
-    if canon_root.join(ShardMeta::FILENAME).exists() || canon_root.join(DB_SUBDIR).exists() {
+    if canon_root.join(ShardMeta::FILENAME).exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("shard already initialized at {}", canon_root.display()),
         ));
     }
-    let mut cfg = db_cfg;
-    cfg.min_retained_lsn = Some(0);
-    let db = Database::open(canon_root.join(DB_SUBDIR), cfg)
-        .map_err(|e| io::Error::other(format!("ramdb open during init failed: {e}")))?;
-    drop(db);
+    let db_dir = canon_root.join(DB_SUBDIR);
+    if db_dir.exists() {
+        // Only recover from an interrupted prior `init_shard` if `db/` is a valid empty LSN-0 DB.
+        match Database::verify(&db_dir) {
+            Ok(0) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("non-empty or invalid db directory at {}", db_dir.display()),
+                ));
+            }
+        }
+    } else {
+        let mut cfg = db_cfg;
+        cfg.min_retained_lsn = Some(0);
+        let db = Database::open(&db_dir, cfg)
+            .map_err(|e| io::Error::other(format!("ramdb open during init failed: {e}")))?;
+        drop(db);
+    }
     meta.save_atomic(&canon_root)?;
     sync_dir(&canon_root)?;
     Ok(())
@@ -88,7 +112,10 @@ struct ServerInner {
     writer: Mutex<WriterState>,
     ring: Mutex<RingState>,
     reads_drained_cv: Condvar,
-    active_conns: Mutex<Vec<(u64, TcpStream)>>,
+    active_conns: Mutex<Vec<(u64, Arc<TcpStream>)>>,
+    max_connections: usize,
+    idle_read_timeout: Duration,
+    active_session_id: AtomicU64,
     next_session_id: AtomicU64,
     unavailable: AtomicBool,
     stop: AtomicBool,
@@ -97,7 +124,13 @@ struct ServerInner {
 }
 
 impl ServerInner {
-    fn open(shard_root: &Path, db_cfg: Config, ring_capacity: usize) -> io::Result<Self> {
+    fn open(
+        shard_root: &Path,
+        db_cfg: Config,
+        ring_capacity: usize,
+        max_connections: usize,
+        idle_read_timeout: Duration,
+    ) -> io::Result<Self> {
         let canon_root = fs::canonicalize(shard_root)?;
         if !canon_root.join(ShardMeta::FILENAME).is_file() {
             return Err(io::Error::new(
@@ -149,6 +182,9 @@ impl ServerInner {
             }),
             reads_drained_cv: Condvar::new(),
             active_conns: Mutex::new(Vec::new()),
+            max_connections: max_connections.max(1),
+            idle_read_timeout,
+            active_session_id: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
             unavailable: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -217,6 +253,7 @@ impl ServerInner {
         st.inflight_snap = None;
         st.db = None;
         st.active_session = None;
+        self.active_session_id.store(0, Ordering::Release);
         Response::Err {
             code: ErrorCode::Unavailable,
             message: reason,
@@ -273,6 +310,17 @@ impl ServerInner {
                         ),
                     };
                 }
+                if coordinator_epoch == u64::MAX
+                    || coordinator_epoch > st.meta.coordinator_epoch.saturating_add(MAX_EPOCH_JUMP)
+                {
+                    return Response::Err {
+                        code: ErrorCode::Invalid,
+                        message: format!(
+                            "coordinator_epoch {} exceeds max jump ({MAX_EPOCH_JUMP}) from local {}",
+                            coordinator_epoch, st.meta.coordinator_epoch
+                        ),
+                    };
+                }
                 let mut updated = st.meta;
                 updated.coordinator_epoch = coordinator_epoch;
                 if let Err(e) = updated.save_atomic(&self.shard_root) {
@@ -280,6 +328,7 @@ impl ServerInner {
                 }
                 st.meta = updated;
                 st.active_session = Some(session_id);
+                self.active_session_id.store(session_id, Ordering::Release);
 
                 match Self::status_from(&st) {
                     Ok(status) => Response::HelloOk(status),
@@ -409,8 +458,15 @@ impl ServerInner {
                         let k = match op {
                             WriteOp::Put { key, .. } | WriteOp::Remove { key } => key.as_slice(),
                         };
+                        // Mix all 64 bits of the SipHash digest before modulo `workers`.
+                        // Using raw `h % workers` directly collides with `shard_for`'s
+                        // `h % num_shards == shard_id` when `num_shards` and `workers` share
+                        // a common factor (for example 8 shards and 8 workers).
                         let h = siphash24(meta.partition.seed_k0, meta.partition.seed_k1, k);
-                        buckets[(h % (workers as u64)) as usize].push(idx);
+                        let mut mixed = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        mixed ^= mixed >> 31;
+                        buckets[(mixed % (workers as u64)) as usize].push(idx);
                     }
                     let mut errs: Vec<Option<ramdb::Error>> = (0..workers).map(|_| None).collect();
                     let mut unspawned_buckets: Vec<usize> = Vec::new();
@@ -630,17 +686,40 @@ pub struct ShardServer {
 }
 
 impl ShardServer {
-    /// Open an initialized shard at `shard_root` and bind a TCP server on `bind_addr`.
+    /// Open an initialized shard at `shard_root` and bind a TCP server on `bind_addr`
+    /// with default connection limits (`DEFAULT_MAX_CONNECTIONS`, `DEFAULT_IDLE_READ_TIMEOUT`).
     pub fn start(
         shard_root: impl AsRef<Path>,
         bind_addr: SocketAddr,
         db_cfg: Config,
         ring_capacity: usize,
     ) -> io::Result<Self> {
+        Self::start_with_limits(
+            shard_root,
+            bind_addr,
+            db_cfg,
+            ring_capacity,
+            DEFAULT_MAX_CONNECTIONS,
+            DEFAULT_IDLE_READ_TIMEOUT,
+        )
+    }
+
+    /// Open an initialized shard at `shard_root` with explicit connection cap and
+    /// idle read timeout for non-writer connections.
+    pub fn start_with_limits(
+        shard_root: impl AsRef<Path>,
+        bind_addr: SocketAddr,
+        db_cfg: Config,
+        ring_capacity: usize,
+        max_connections: usize,
+        idle_read_timeout: Duration,
+    ) -> io::Result<Self> {
         let inner = Arc::new(ServerInner::open(
             shard_root.as_ref(),
             db_cfg,
             ring_capacity,
+            max_connections,
+            idle_read_timeout,
         )?);
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
@@ -746,21 +825,23 @@ fn accept_loop(listener: TcpListener, inner: Arc<ServerInner>) {
         };
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
-        let Ok(shutdown_handle) = stream.try_clone() else {
-            continue;
-        };
-        let Ok(read_clone) = stream.try_clone() else {
-            continue;
-        };
+        let _ = stream.set_read_timeout(Some(inner.idle_read_timeout));
+        enable_keepalive(&stream);
+
+        let stream = Arc::new(stream);
         let session_id = inner.next_session_id.fetch_add(1, Ordering::Relaxed);
-        inner
-            .active_conns
-            .lock()
-            .unwrap()
-            .push((session_id, shutdown_handle));
+        {
+            let mut conns = inner.active_conns.lock().unwrap();
+            if conns.len() >= inner.max_connections {
+                // Reject excess connections immediately without allocating a thread or fd clones.
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+            conns.push((session_id, Arc::clone(&stream)));
+        }
         let conn_inner = Arc::clone(&inner);
         match thread::Builder::new()
-            .spawn(move || handle_connection(stream, read_clone, session_id, conn_inner))
+            .spawn(move || handle_connection(stream, session_id, conn_inner))
         {
             Ok(h) => workers.push(h),
             Err(_) => {
@@ -778,12 +859,21 @@ fn accept_loop(listener: TcpListener, inner: Arc<ServerInner>) {
     }
 }
 
-fn handle_connection(
-    stream: TcpStream,
-    read_clone: TcpStream,
-    session_id: u64,
-    inner: Arc<ServerInner>,
-) {
+fn enable_keepalive(stream: &TcpStream) {
+    let val: libc::c_int = 1;
+    // SAFETY: `stream.as_raw_fd()` is an open socket descriptor and `val` is a valid `c_int`.
+    unsafe {
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&raw const val).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+fn handle_connection(stream: Arc<TcpStream>, session_id: u64, inner: Arc<ServerInner>) {
     struct ConnGuard {
         session_id: u64,
         inner: Arc<ServerInner>,
@@ -802,16 +892,36 @@ fn handle_connection(
         inner: Arc::clone(&inner),
     };
 
-    let mut reader = BufReader::with_capacity(64 * 1024, read_clone);
-    let mut writer = BufWriter::with_capacity(64 * 1024, stream);
+    let mut reader = BufReader::with_capacity(64 * 1024, &*stream);
+    let mut writer = BufWriter::with_capacity(64 * 1024, &*stream);
 
     loop {
         if inner.stop.load(Ordering::SeqCst) {
             break;
         }
-        let req = match read_request(&mut reader) {
+        let is_active_writer = inner.active_session_id.load(Ordering::Acquire) == session_id;
+        let req = match read_request_checked(&mut reader, |ty, body_len| {
+            // Reject oversized ApplyBlock frames on connections that do not hold the active
+            // writer session BEFORE allocating the payload buffer.
+            if ty == 3 && !is_active_writer && body_len > MAX_UNAUTH_APPLY_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "oversized ApplyBlock on non-writer connection",
+                ));
+            }
+            Ok(())
+        }) {
             Ok(Some(req)) => req,
             Ok(None) => break,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                // Keep quiet active coordinator sessions alive; reap idle non-writer connections.
+                if inner.active_session_id.load(Ordering::Acquire) == session_id {
+                    continue;
+                }
+                break;
+            }
             Err(_) => break,
         };
         let resp = inner.handle_request(session_id, req);

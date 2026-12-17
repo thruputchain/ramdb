@@ -260,31 +260,41 @@ fn recovery_zero_tail_vs_interior_zeros_vs_garbage_vs_length_bitflip() {
         assert_eq!(db.get(b"k2").unwrap(), val_bytes(2, 128));
     }
 
-    // 2. Interior zeros (zeros followed by non-zero) -> Corruption.
+    // 2. Trailing zeros followed by stale non-zero bytes after final commit:
+    //    verify() is strict (Corruption), while open() treats it as a torn uncommitted tail
+    //    (since no valid Commit frame follows) and truncates cleanly to orig_len.
     {
-        let dir = make_db("interior_zero");
+        let dir = make_db("tail_zero_stale");
         let log = dir.path().join("0.log");
+        let orig_len = fs::metadata(&log).unwrap().len();
         let mut f = OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(&[0u8; 32]).unwrap();
         f.write_all(&[0x42u8; 16]).unwrap();
         drop(f);
         assert!(matches!(
-            Database::open(dir.path(), test_cfg()),
+            Database::verify(dir.path()),
             Err(Error::Corruption(_))
         ));
+        let db = Database::open(dir.path(), test_cfg()).unwrap();
+        assert_eq!(db.stats().current_lsn, 2);
+        assert_eq!(fs::metadata(&log).unwrap().len(), orig_len);
     }
 
-    // 3. Garbage tail -> Corruption.
+    // 3. Garbage tail after final commit: verify() rejects, open() truncates cleanly.
     {
         let dir = make_db("garbage_tail");
         let log = dir.path().join("0.log");
+        let orig_len = fs::metadata(&log).unwrap().len();
         let mut f = OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(&[0x5Au8; 64]).unwrap();
         drop(f);
         assert!(matches!(
-            Database::open(dir.path(), test_cfg()),
+            Database::verify(dir.path()),
             Err(Error::Corruption(_))
         ));
+        let db = Database::open(dir.path(), test_cfg()).unwrap();
+        assert_eq!(db.stats().current_lsn, 2);
+        assert_eq!(fs::metadata(&log).unwrap().len(), orig_len);
     }
 
     // 4. Single bit flip in committed frame's payload_len -> Corruption (NOT silent EOF truncation!).
@@ -474,8 +484,11 @@ fn snapshot_ongoing_puts_removes_repeatable_and_drop_awaits() {
     let (snap_lsn, handle) = db.sync_and_snapshot().unwrap();
     assert_eq!(snap_lsn, 2);
 
-    // Overlapping snapshot rejected immediately with Busy (without advancing LSN!).
-    assert!(matches!(db.sync_and_snapshot(), Err(Error::Busy)));
+    // Overlapping sync_and_snapshot ALWAYS commits the epoch cleanly and reports Busy
+    // via SnapshotHandle so block-to-LSN alignment is never broken.
+    let (busy_lsn, busy_handle) = db.sync_and_snapshot().unwrap();
+    assert_eq!(busy_lsn, 3);
+    assert!(matches!(busy_handle.wait(), Err(Error::Busy)));
 
     // Mutate & remove keys WHILE the snapshot is in flight (hits pre-mutation hook).
     for k in 0..2000u64 {
@@ -486,7 +499,7 @@ fn snapshot_ongoing_puts_removes_repeatable_and_drop_awaits() {
         }
     }
     let post_lsn = db.sync().unwrap();
-    assert_eq!(post_lsn, 3);
+    assert_eq!(post_lsn, 4);
 
     let stats = handle.wait().unwrap();
     assert_eq!(stats.end_lsn, 2);
@@ -506,13 +519,13 @@ fn snapshot_ongoing_puts_removes_repeatable_and_drop_awaits() {
 
     // Second snapshot dropped without explicit wait -> Database::drop must await it cleanly.
     let (snap2_lsn, _dropped_handle) = db.sync_and_snapshot().unwrap();
-    assert_eq!(snap2_lsn, 4);
+    assert_eq!(snap2_lsn, 5);
     drop(db);
 
-    // Full reopen recovers latest state (LSN 4) from snapshot 4.snap!
-    assert!(dir.path().join("4.snap").exists());
+    // Full reopen recovers latest state (LSN 5) from snapshot 5.snap!
+    assert!(dir.path().join("5.snap").exists());
     let db = Database::open(dir.path(), test_cfg()).unwrap();
-    assert_eq!(db.stats().current_lsn, 4);
+    assert_eq!(db.stats().current_lsn, 5);
     for k in 0..2000u64 {
         if k % 3 == 0 {
             assert_eq!(db.get(&key_bytes(k)), None);
@@ -1349,4 +1362,134 @@ fn parallel_recovery_preserves_exact_key_order_and_rejects_mid_wave_corruption()
         Database::open(dir.path(), cfg),
         Err(Error::Corruption(_))
     ));
+}
+
+#[test]
+fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
+    // 1. Full-length uncommitted DataChunk whose payload pages are zeroed (unsynced write-ahead).
+    {
+        let dir = TempDir::new("torn-wa-chunk");
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        db.put(b"k2", b"v2").unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        drop(db);
+
+        let log = dir.path().join("0.log");
+        let orig_len = fs::metadata(&log).unwrap().len();
+        let hdr = FrameHeader {
+            kind: FrameKind::DataChunk,
+            payload_len: 128,
+            payload_crc: 0xDEAD_BEEF, // CRC of real unsynced payload, but pages landed as zeros!
+        }
+        .encode();
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&hdr).unwrap();
+        f.write_all(&[0u8; 128]).unwrap();
+        drop(f);
+
+        // verify() stays strict; open() recovers LSN 2 and truncates torn write-ahead chunk.
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        let db = Database::open(dir.path(), test_cfg()).unwrap();
+        assert_eq!(db.stats().current_lsn, 2);
+        assert_eq!(fs::metadata(&log).unwrap().len(), orig_len);
+        assert_eq!(db.get(b"k2").as_deref(), Some(b"v2".as_slice()));
+    }
+
+    // 2. Commit frame split across a sector boundary (bad commit payload CRC) + open_truncate
+    //    rolling back to LSN 1 right past the torn LSN 2+ tail.
+    {
+        let dir = TempDir::new("torn-commit-and-truncate");
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        db.put(b"k2", b"v2").unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        drop(db);
+
+        let log = dir.path().join("0.log");
+        let mut commit_frame = CommitPayload {
+            lsn: 2,
+            chunk_count: 0,
+            chunks_crc: 0,
+        }
+        .encode_frame();
+        // Flip a byte inside the commit payload so payload_crc fails (sector-split commit).
+        commit_frame[FRAME_HEADER_SIZE + 3] ^= 0xFF;
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&commit_frame).unwrap();
+        drop(f);
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        // open_truncate(1) must stop at LSN 0 (lsn == target - 1) and succeed cleanly!
+        let db = Database::open_truncate(dir.path(), 1, test_cfg()).unwrap();
+        assert_eq!(db.stats().current_lsn, 1);
+        assert_eq!(db.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(db.get(b"k2"), None);
+    }
+}
+
+#[test]
+fn verify_accepts_large_custom_max_item_bytes_cleans_tmp_and_catches_below_snap_gap() {
+    assert!(Config::default().full_fsync);
+
+    // 1. Item larger than DEFAULT_MAX_ITEM_BYTES (1 MiB) verifies cleanly with Database::verify().
+    {
+        let dir = TempDir::new("large-item-verify");
+        let mut cfg = test_cfg();
+        cfg.max_item_bytes = 3 * 1024 * 1024;
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        let big = vec![0x7Au8; 2 * 1024 * 1024];
+        db.put(b"big", &big).unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        drop(db);
+
+        // Default Database::verify() uses hard format limit MAX_CHUNK_BYTES (4 MiB).
+        assert_eq!(Database::verify(dir.path()).unwrap(), 1);
+
+        // Stale snapshot temp file is cleaned up on read-write open (not on verify).
+        let stale_tmp = dir.path().join("__99.snap.tmp");
+        fs::write(&stale_tmp, b"partial-snapshot").unwrap();
+        assert_eq!(Database::verify(dir.path()).unwrap(), 1);
+        assert!(stale_tmp.exists());
+
+        let db = Database::open(dir.path(), cfg).unwrap();
+        assert!(!stale_tmp.exists());
+        assert_eq!(db.get(b"big").unwrap().len(), 2 * 1024 * 1024);
+    }
+
+    // 2. Missing middle WAL below newest snapshot is caught by Database::verify().
+    {
+        let dir = TempDir::new("verify-below-snap-gap");
+        let mut cfg = test_cfg();
+        cfg.wal_file_threshold = 256;
+        cfg.min_retained_lsn = Some(0);
+        let mut db = Database::open(dir.path(), cfg).unwrap();
+        for i in 1u64..=4 {
+            db.put(&key_bytes(i), &val_bytes(i, 400)).unwrap();
+            if i == 4 {
+                let (_, snap) = db.sync_and_snapshot().unwrap();
+                snap.wait().unwrap();
+            } else {
+                db.sync().unwrap();
+            }
+        }
+        drop(db);
+
+        // We have 0.log, 1.log, 2.log, 3.log, 4.log and 4.snap; remove middle 2.log below 4.snap.
+        assert!(dir.path().join("4.snap").exists());
+        assert!(dir.path().join("2.log").exists());
+        fs::remove_file(dir.path().join("2.log")).unwrap();
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+    }
 }

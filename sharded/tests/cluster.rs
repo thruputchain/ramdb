@@ -1012,3 +1012,176 @@ fn proto_rejects_oversized_frames_before_encoding() {
     assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
     assert!(sink.is_empty());
 }
+
+#[test]
+fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
+    use ramdb_shard::meta::siphash24;
+    use ramdb_shard::proto::{MAX_APPLY_OPS, MAX_GET_AT_KEYS, read_request, write_request};
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    let dir = TempDir::new("hardening");
+
+    // 1. Interrupted init_shard: empty LSN-0 db/ without SHARD_META recovers cleanly.
+    let s0 = dir.path().join("shard0");
+    let db = ramdb::Database::open(s0.join("db"), db_cfg()).unwrap();
+    drop(db);
+    let meta = ShardMeta {
+        cluster_id: CLUSTER_ID,
+        shard_id: 0,
+        num_shards: 1,
+        topology_gen: 0,
+        partition: PART,
+        coordinator_epoch: 0,
+    };
+    init_shard(&s0, meta, db_cfg()).unwrap();
+
+    // 2. Start server with tight connection cap (2) and short idle timeout (150ms).
+    let srv = ShardServer::start_with_limits(
+        &s0,
+        "127.0.0.1:0".parse().unwrap(),
+        db_cfg(),
+        8,
+        2,
+        Duration::from_millis(150),
+    )
+    .unwrap();
+    let addr = srv.local_addr();
+
+    // 3. Hello with u64::MAX or jump > MAX_EPOCH_JUMP must be rejected without bricking SHARD_META.
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        for bad_epoch in [u64::MAX, ramdb_shard::server::MAX_EPOCH_JUMP + 1] {
+            write_request(
+                &mut s,
+                &Request::Hello {
+                    cluster_id: CLUSTER_ID,
+                    shard_id: 0,
+                    num_shards: 1,
+                    topology_gen: 0,
+                    partition: PART,
+                    coordinator_epoch: bad_epoch,
+                },
+            )
+            .unwrap();
+            let resp = read_response(&mut s).unwrap();
+            assert!(
+                matches!(
+                    resp,
+                    Response::Err {
+                        code: ErrorCode::Invalid,
+                        ..
+                    }
+                ),
+                "expected Invalid for bad epoch {bad_epoch}, got {resp:?}"
+            );
+        }
+    }
+
+    // 4. Oversized ApplyBlock frame (> 64 KiB) from an unauthenticated connection is closed
+    //    early before allocating the full frame payload.
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let fake_body_len: u32 = 128 * 1024;
+        let mut hdr = [0u8; 5];
+        hdr[0..4].copy_from_slice(&fake_body_len.to_le_bytes());
+        hdr[4] = 3; // MsgType::ApplyBlock
+        s.write_all(&hdr).unwrap();
+        assert!(read_response(&mut s).is_err());
+    }
+
+    // 5. Connection cap (2) rejects a 3rd idle peer, then idle timeout reaps the 2 idle peers.
+    let _idle1 = TcpStream::connect(addr).unwrap();
+    let _idle2 = TcpStream::connect(addr).unwrap();
+    // Give accept_loop a brief moment to register both sockets.
+    std::thread::sleep(Duration::from_millis(40));
+    {
+        let mut s3 = TcpStream::connect(addr).unwrap();
+        s3.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let _ = write_request(&mut s3, &Request::Probe);
+        assert!(read_response(&mut s3).is_err());
+    }
+    // Wait for idle timeout (150ms) to reap _idle1 and _idle2.
+    std::thread::sleep(Duration::from_millis(260));
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write_request(&mut s, &Request::Probe).unwrap();
+        assert!(matches!(
+            read_response(&mut s).unwrap(),
+            Response::ProbeOk(_)
+        ));
+    }
+
+    // 6. Proto count caps bound decode memory amplification.
+    {
+        let mut wire = Vec::new();
+        let body_len = (1 + 8 + 1 + 4 + 5 * (MAX_APPLY_OPS + 1)) as u32;
+        wire.extend_from_slice(&body_len.to_le_bytes());
+        wire.push(3); // ApplyBlock
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        wire.push(0);
+        wire.extend_from_slice(&((MAX_APPLY_OPS + 1) as u32).to_le_bytes());
+        wire.resize(4 + body_len as usize, 2);
+        assert!(read_request(&mut wire.as_slice()).is_err());
+
+        let mut wire2 = Vec::new();
+        let body_len2 = (1 + 8 + 4 + 4 * (MAX_GET_AT_KEYS + 1)) as u32;
+        wire2.extend_from_slice(&body_len2.to_le_bytes());
+        wire2.push(5); // GetAt
+        wire2.extend_from_slice(&0u64.to_le_bytes());
+        wire2.extend_from_slice(&((MAX_GET_AT_KEYS + 1) as u32).to_le_bytes());
+        wire2.resize(4 + body_len2 as usize, 0);
+        assert!(read_request(&mut wire2.as_slice()).is_err());
+    }
+
+    // 7. Apply bucket mixing spreads keys routed to one shard evenly across 8 workers.
+    {
+        let mut counts = [0usize; 8];
+        let mut found = 0usize;
+        let mut i = 0u64;
+        while found < 8_000 {
+            let k = i.to_le_bytes();
+            i += 1;
+            if PART.shard_for(&k, 8) != 3 {
+                continue;
+            }
+            let h = siphash24(PART.seed_k0, PART.seed_k1, &k);
+            let mut mixed = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            mixed ^= mixed >> 31;
+            counts[(mixed % 8) as usize] += 1;
+            found += 1;
+        }
+        for (b, &c) in counts.iter().enumerate() {
+            assert!(
+                c > 700,
+                "apply bucket {b} severely unbalanced: counts={counts:?}"
+            );
+        }
+    }
+
+    // 8. Real Coordinator still connects cleanly at epoch 1 after all rejected probes/hellos.
+    let mut coord = Coordinator::connect_and_recover(ClusterConfig {
+        cluster_id: CLUSTER_ID,
+        topology_gen: 0,
+        partition: PART,
+        endpoints: vec![addr],
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    assert_eq!(coord.coordinator_epoch(), 1);
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"ok".to_vec(),
+                    value: b"yes".to_vec(),
+                }],
+                false
+            )
+            .unwrap(),
+        1
+    );
+}

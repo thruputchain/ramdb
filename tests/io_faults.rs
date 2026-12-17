@@ -274,15 +274,24 @@ fn torn_wal_frame_headers_and_rollover_file_header_recover_at_every_byte() {
         Err(Error::Corruption(_))
     ));
 
-    // 4. A 5-byte Commit header with an impossible payload_len low byte (0xFF != 16) MUST fail.
+    // 4. A 5-byte Commit header with an impossible payload_len low byte (0xFF != 16) past
+    //    last_commit_off: verify() rejects strictly, while open() truncates it as a torn tail.
     let bad_commit_dir = TempDir::new("bad-commit-len-prefix");
     let mut bad_wal = full_wal[..base_len as usize].to_vec();
     bad_wal.extend_from_slice(&[2, 0, 0, 0, 0xFF]);
     fs::write(bad_commit_dir.path().join("0.log"), &bad_wal).unwrap();
     assert!(matches!(
-        Database::open(bad_commit_dir.path(), fault_cfg()),
+        Database::verify(bad_commit_dir.path()),
         Err(Error::Corruption(_))
     ));
+    let recovered = Database::open(bad_commit_dir.path(), fault_cfg()).unwrap();
+    assert_eq!(recovered.stats().current_lsn, 1);
+    assert_eq!(
+        fs::metadata(bad_commit_dir.path().join("0.log"))
+            .unwrap()
+            .len(),
+        base_len
+    );
 }
 
 #[test]

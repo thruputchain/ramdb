@@ -36,6 +36,7 @@ impl BenchShard {
     fn spawn(shardd_bin: &Path, dir: &Path) -> Self {
         let mut child = Command::new(shardd_bin)
             .arg("serve")
+            .arg("--no-full-fsync")
             .arg(dir)
             .arg("127.0.0.1:0")
             .arg("268435456") // 256 MiB WAL threshold

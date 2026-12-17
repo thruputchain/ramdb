@@ -63,10 +63,13 @@ pub struct Config {
     pub collect_sync_stats: bool,
     /// Best-effort huge pages on Linux (reserved for future slab backend).
     pub huge_pages: bool,
-    /// On macOS: `false` uses `fsync(2)` (matching C++ ramdb / RocksDB benchmark parity),
-    /// `true` uses `fcntl(F_FULLFSYNC)` for strict power-loss durability.
+    /// On macOS: `true` (default) uses `fcntl(F_FULLFSYNC)` for power-loss durability;
+    /// `false` uses `fsync(2)` (useful for benchmarks or matching C++ ramdb / RocksDB defaults).
+    /// Ignored on Linux, which always uses `fdatasync(2)`.
     pub full_fsync: bool,
-    /// Logical maximum item size enforced by `item_fits` (`24 + key_len + val_len <= max_item_bytes`).
+    /// Write-path logical maximum item size enforced on `put` and `SnapshotWriter::put`
+    /// (`24 + key_len + val_len <= max_item_bytes`). Recovery and `verify()` accept any valid
+    /// on-disk record up to the hard format ceiling (`format::MAX_CHUNK_BYTES`).
     pub max_item_bytes: usize,
     /// Optional minimum LSN that background and post-snapshot cleanup must keep recoverable
     /// via [`Database::open_at_lsn`] or [`Database::open_truncate`] (`None` disables the floor).
@@ -93,7 +96,7 @@ impl Default for Config {
             wal_write_ahead_bytes: 16 * 1024,
             collect_sync_stats: false,
             huge_pages: true,
-            full_fsync: false,
+            full_fsync: true,
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
             min_retained_lsn: None,
             recovery_threads: 0,
@@ -489,7 +492,14 @@ impl Reader {
 ///
 /// Note: Dropping an `Epoch` without calling `sync()` does NOT roll back writes already
 /// performed in that epoch; they remain invisible to `Reader`/`ReadView` and buffered for
-/// the next `sync()`.
+/// the next `sync()`. Callers that need all-or-nothing rollback on mid-block failure should
+/// stage and validate mutations before opening an `Epoch`.
+///
+/// If two concurrent [`Writer`] handles mutate the **same key** within one epoch, the final
+/// winner is nondeterministic (though in-memory state and WAL replay always agree on the
+/// winner). Deterministic state machines should partition keys across writers or serialize
+/// conflicting keys before applying to `Epoch`.
+#[must_use = "an Epoch must be committed with sync() or sync_and_snapshot()"]
 pub struct Epoch<'db> {
     db: &'db mut Database,
 }
@@ -599,7 +609,7 @@ impl Database {
             Some(lsn),
             false,
             false,
-            cfg.max_item_bytes,
+            format::MAX_CHUNK_BYTES,
             cfg.recovery_threads,
             cfg.full_fsync,
             Some(&mut map),
@@ -618,11 +628,14 @@ impl Database {
 
     /// Verify the integrity of all database files on disk without mutating or truncating them.
     /// Returns the highest valid committed LSN.
+    ///
+    /// Uses the hard on-disk format record ceiling (`format::MAX_CHUNK_BYTES`) so databases
+    /// written with a custom `Config::max_item_bytes` verify cleanly.
     pub fn verify(dir: impl AsRef<Path>) -> Result<u64> {
         Self::verify_with_config(dir, &Config::default())
     }
 
-    /// Verify the integrity of all database files using `cfg.max_item_bytes`.
+    /// Verify the integrity of all database files using `cfg.recovery_threads`.
     pub fn verify_with_config(dir: impl AsRef<Path>, cfg: &Config) -> Result<u64> {
         cfg.validate()?;
         let info = recovery::recover(
@@ -630,7 +643,7 @@ impl Database {
             None,
             false,
             true,
-            cfg.max_item_bytes,
+            format::MAX_CHUNK_BYTES,
             cfg.recovery_threads,
             false,
             None,
@@ -654,7 +667,7 @@ impl Database {
             target_lsn,
             !truncate,
             false,
-            cfg.max_item_bytes,
+            format::MAX_CHUNK_BYTES,
             cfg.recovery_threads,
             cfg.full_fsync,
             Some(&mut map),
@@ -665,6 +678,7 @@ impl Database {
             let lsn = target_lsn.expect("truncate requires target_lsn");
             recovery::discard_from(&dir, lsn, cfg.full_fsync)?;
         }
+        let _ = recovery::cleanup_stale_temp_files(&dir, cfg.full_fsync)?;
 
         let wal_bytes_at_open = recovery::total_wal_bytes(&dir);
 
@@ -816,17 +830,20 @@ impl Database {
 
     /// Durably sync the current epoch and launch a background full snapshot up to `end_lsn`.
     ///
-    /// Returns `Err(Error::Busy)` without syncing if another snapshot is already running.
-    /// Once `sync()` succeeds, any post-commit snapshot spawn failure is reported via the
-    /// returned `SnapshotHandle` so the caller never loses the durable `end_lsn`.
+    /// Always commits the current epoch first so an already-running snapshot never leaves an
+    /// epoch uncommitted or breaks block-to-LSN alignment. If another snapshot is already
+    /// running (or spawning the snapshot thread fails), returns `Ok((end_lsn, handle))` where
+    /// `handle.wait()` yields `Err(Error::Busy)` (or `Err(Error::Io)`).
     pub fn sync_and_snapshot(&mut self) -> Result<(u64, SnapshotHandle)> {
+        let end_lsn = self.sync()?;
+
         if self
             .inner
             .snapshot_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(Error::Busy);
+            return Ok((end_lsn, SnapshotHandle::ready(Err(Error::Busy))));
         }
 
         // Join any previous finished snapshot thread cleanly.
@@ -834,17 +851,8 @@ impl Database {
             let _ = prev.join();
         }
 
-        let end_lsn = match self.inner.wal.sync() {
-            Ok(lsn) => lsn,
-            Err(e) => {
-                self.inner.snapshot_running.store(false, Ordering::Release);
-                return Err(e);
-            }
-        };
-
-        // Publish durable commit and pin our MVCC ReadView at `end_lsn` while `&mut self`
-        // prevents any newer epoch from committing in between.
-        self.inner.tracker.advance_committed(end_lsn);
+        // Pin our MVCC ReadView at `end_lsn` while `&mut self` prevents newer epochs
+        // from committing in between.
         let view = self.snapshot();
         debug_assert_eq!(view.lsn(), end_lsn);
 
@@ -857,9 +865,35 @@ impl Database {
         let thread_slot = Arc::clone(&slot);
         let thread_inner = Arc::clone(&self.inner);
 
+        struct SnapshotFinishGuard {
+            inner: Arc<Inner>,
+            slot: Arc<SnapshotResultSlot>,
+            finished: bool,
+        }
+
+        impl Drop for SnapshotFinishGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.inner.snapshot_running.store(false, Ordering::Release);
+                    let mut g = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.is_none() {
+                        *g = Some(Err(Error::Io(std::io::Error::other(
+                            "snapshot worker panicked",
+                        ))));
+                    }
+                    self.slot.cv.notify_all();
+                }
+            }
+        }
+
         let scan_handle = match thread::Builder::new()
             .name("ramdb-snap".into())
             .spawn(move || {
+                let mut finish_guard = SnapshotFinishGuard {
+                    inner: Arc::clone(&thread_inner),
+                    slot: Arc::clone(&thread_slot),
+                    finished: false,
+                };
                 let res = write_snapshot_from_view(
                     &thread_inner.dir,
                     &thread_inner.map,
@@ -900,6 +934,7 @@ impl Database {
                     *g = Some(final_res);
                     thread_slot.cv.notify_all();
                 }
+                finish_guard.finished = true;
             }) {
             Ok(h) => h,
             Err(e) => {

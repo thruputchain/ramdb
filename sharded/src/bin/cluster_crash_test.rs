@@ -113,6 +113,7 @@ impl SpawnedShard {
     fn spawn(shardd_bin: &Path, dir: PathBuf) -> Self {
         let mut child = Command::new(shardd_bin)
             .arg("serve")
+            .arg("--no-full-fsync")
             .arg(&dir)
             .arg("127.0.0.1:0")
             .arg("16384") // 16 KiB WAL threshold -> frequent rollovers

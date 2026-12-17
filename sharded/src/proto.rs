@@ -13,6 +13,10 @@ use crate::meta::{PartitionConfig, ShardMeta};
 
 /// Maximum encoded request or response frame body size (64 MiB).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum operations decoded from a single `ApplyBlock` frame (bounds decode memory amplification).
+pub const MAX_APPLY_OPS: usize = 512_000;
+/// Maximum keys decoded from a single `GetAt` request (and values in `GetAtOk`).
+pub const MAX_GET_AT_KEYS: usize = 256_000;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +148,13 @@ fn encode_frame<W: Write>(w: &mut W, ty: MsgType, payload: &[u8]) -> io::Result<
 }
 
 fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
+    read_frame_checked(r, |_, _| Ok(()))
+}
+
+fn read_frame_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
+    r: &mut R,
+    check_header: F,
+) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut len_buf = [0u8; 4];
     let mut got = 0usize;
     while got < 4 {
@@ -169,6 +180,7 @@ fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
     }
     let mut ty_buf = [0u8; 1];
     r.read_exact(&mut ty_buf)?;
+    check_header(ty_buf[0], body_len)?;
     let mut payload = vec![0u8; body_len - 1];
     r.read_exact(&mut payload)?;
     Ok(Some((ty_buf[0], payload)))
@@ -380,7 +392,41 @@ pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
 
 /// Read and decode one `Request` (`Ok(None)` on clean EOF).
 pub fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Request>> {
-    let Some((ty, payload)) = read_frame(r)? else {
+    read_request_checked(r, |_, _| Ok(()))
+}
+
+/// Read and decode one `Request`, invoking `check_header(msg_type, body_len)` BEFORE
+/// allocating the payload buffer (for early rejection of oversized or unauthorized frames).
+pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
+    r: &mut R,
+    check_header: F,
+) -> io::Result<Option<Request>> {
+    let Some((ty, payload)) = read_frame_checked(r, |ty, body_len| {
+        // Validate exact sizes of fixed-length requests before allocating any payload buffer.
+        match ty {
+            1 if body_len != 1 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Probe frame length",
+                ));
+            }
+            2 if body_len != 1 + 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Hello frame length",
+                ));
+            }
+            4 if body_len != 1 + 8 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Truncate frame length",
+                ));
+            }
+            _ => {}
+        }
+        check_header(ty, body_len)
+    })?
+    else {
         return Ok(None);
     };
     let mut c = Cursor::new(&payload);
@@ -412,10 +458,10 @@ pub fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Request>> {
             };
             let count = c.read_u32()? as usize;
             // Minimum encoded size per op is 5 bytes (1B kind + 4B key_len).
-            if count > c.rem() / 5 {
+            if count > MAX_APPLY_OPS || count > c.rem() / 5 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "op count exceeds remaining bytes",
+                    "op count exceeds limit or remaining bytes",
                 ));
             }
             let mut ops = Vec::with_capacity(count);
@@ -450,10 +496,10 @@ pub fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Request>> {
         5 => {
             let lsn = c.read_u64()?;
             let count = c.read_u32()? as usize;
-            if count > c.rem() / 4 {
+            if count > MAX_GET_AT_KEYS || count > c.rem() / 4 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "key count exceeds remaining bytes",
+                    "key count exceeds limit or remaining bytes",
                 ));
             }
             let mut keys = Vec::with_capacity(count);
@@ -568,10 +614,10 @@ pub fn read_response<R: Read>(r: &mut R) -> io::Result<Response> {
         },
         133 => {
             let count = c.read_u32()? as usize;
-            if count > c.rem() {
+            if count > MAX_GET_AT_KEYS || count > c.rem() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "value count exceeds remaining bytes",
+                    "value count exceeds limit or remaining bytes",
                 ));
             }
             let mut values = Vec::with_capacity(count);

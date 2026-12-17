@@ -1,8 +1,8 @@
 //! Standalone `shardd` process wrapping one `ramdb` shard over TCP.
 //!
 //! Usage:
-//! - `shardd init DIR CLUSTER_ID SHARD_ID NUM_SHARDS TOPOLOGY_GEN SEED_K0 SEED_K1 [PREFIX_LEN]`
-//! - `shardd serve DIR BIND_ADDR [WAL_THRESHOLD_BYTES] [RING_CAPACITY]`
+//! - `shardd init DIR CLUSTER_ID SHARD_ID NUM_SHARDS TOPOLOGY_GEN SEED_K0 SEED_K1 [PREFIX_LEN] [--no-full-fsync]`
+//! - `shardd serve DIR BIND_ADDR [WAL_THRESHOLD_BYTES] [RING_CAPACITY] [--no-full-fsync]`
 
 use std::env;
 use std::io::{self, Write};
@@ -15,20 +15,25 @@ use std::time::Duration;
 use ramdb::Config;
 use ramdb_shard::{PartitionConfig, ShardMeta, ShardServer, init_shard};
 
-fn base_db_cfg(wal_threshold: u64) -> Config {
+fn base_db_cfg(wal_threshold: u64, full_fsync: bool) -> Config {
     Config {
         initial_buckets: 1024,
         lock_shards: 64,
         write_heads: 4,
         wal_file_threshold: wal_threshold,
         wal_write_ahead_bytes: 16 * 1024,
-        full_fsync: false,
+        full_fsync,
         ..Config::default()
     }
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let raw_args: Vec<String> = env::args().collect();
+    let full_fsync = !raw_args.iter().any(|a| a == "--no-full-fsync");
+    let args: Vec<String> = raw_args
+        .into_iter()
+        .filter(|a| a != "--no-full-fsync")
+        .collect();
     if args.len() < 2 {
         eprintln!("usage: shardd <init|serve> ...");
         process::exit(2);
@@ -58,7 +63,8 @@ fn main() {
                 },
                 coordinator_epoch: 0,
             };
-            init_shard(dir, meta, base_db_cfg(128 * 1024 * 1024)).expect("init_shard failed");
+            init_shard(dir, meta, base_db_cfg(128 * 1024 * 1024, full_fsync))
+                .expect("init_shard failed");
         }
         "serve" => {
             if args.len() < 4 || args.len() > 6 {
@@ -78,8 +84,13 @@ fn main() {
                 .map(|s| s.parse().expect("ring_capacity"))
                 .unwrap_or(8);
 
-            let srv = ShardServer::start(dir, bind_addr, base_db_cfg(wal_threshold), ring_cap)
-                .expect("ShardServer::start failed");
+            let srv = ShardServer::start(
+                dir,
+                bind_addr,
+                base_db_cfg(wal_threshold, full_fsync),
+                ring_cap,
+            )
+            .expect("ShardServer::start failed");
             println!("READY {}", srv.local_addr());
             let _ = io::stdout().flush();
 

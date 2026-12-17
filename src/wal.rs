@@ -739,6 +739,7 @@ mod tests {
             lock_shards: 16,
             write_heads: 4,
             wal_write_ahead_bytes: 0,
+            full_fsync: false,
             ..Config::default()
         };
 
@@ -826,6 +827,7 @@ mod tests {
             lock_shards: 16,
             write_heads: 4,
             wal_write_ahead_bytes: 0,
+            full_fsync: false,
             ..Config::default()
         };
 
@@ -884,6 +886,7 @@ mod tests {
             lock_shards: 16,
             write_heads: 4,
             wal_write_ahead_bytes: 0,
+            full_fsync: false,
             wal_file_threshold: 256,
             ..Config::default()
         };
@@ -951,6 +954,7 @@ mod tests {
             lock_shards: 16,
             write_heads: 4,
             wal_write_ahead_bytes: 0,
+            full_fsync: false,
             wal_file_threshold: 256,
             ..Config::default()
         };
