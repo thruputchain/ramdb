@@ -32,7 +32,6 @@ pub use format::DEFAULT_MAX_ITEM_BYTES;
 pub use snapshot::{SnapshotStats, SnapshotWriter};
 pub use wal::SyncStats;
 
-use format::RecordKind;
 use map::ShardedMap;
 use os::{DirLock, create_dir_all_durable};
 use snapshot::write_snapshot_from_view;
@@ -598,13 +597,7 @@ impl Database {
             false,
             cfg.max_item_bytes,
             cfg.full_fsync,
-            |rec, rec_lsn| {
-                match rec.kind {
-                    RecordKind::Put => map.apply_put_mut(rec.tag, rec.key, rec.value, rec_lsn),
-                    RecordKind::Remove => map.apply_remove_mut(rec.key),
-                }
-                Ok(())
-            },
+            Some(&mut map),
         )?;
         Ok(ReadOnlyDatabase {
             map,
@@ -634,7 +627,7 @@ impl Database {
             true,
             cfg.max_item_bytes,
             false,
-            |_, _| Ok(()),
+            None,
         )?;
         Ok(info.loaded_lsn)
     }
@@ -657,13 +650,7 @@ impl Database {
             false,
             cfg.max_item_bytes,
             cfg.full_fsync,
-            |rec, rec_lsn| {
-                match rec.kind {
-                    RecordKind::Put => map.apply_put_mut(rec.tag, rec.key, rec.value, rec_lsn),
-                    RecordKind::Remove => map.apply_remove_mut(rec.key),
-                }
-                Ok(())
-            },
+            Some(&mut map),
         )?;
         let map = Arc::new(map);
 

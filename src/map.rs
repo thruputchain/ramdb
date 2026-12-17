@@ -14,9 +14,15 @@
 
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread;
 
-use crate::error::Result;
-use crate::format::encode_put;
+use crate::crc32c::crc32c;
+use crate::error::{Error, Result};
+use crate::format::{
+    RecordKind, decode_chunk_records, decode_chunk_records_with_offsets,
+    decode_validated_record_at, encode_put,
+};
+use crate::recovery::{ChunkMode, WaveChunk, recovery_worker_count};
 use crate::siphash::SipHasher24;
 use crate::version::{VersionTracker, any_view_in_range};
 
@@ -300,6 +306,25 @@ impl ShardTable {
     fn get_entry(&self, hash: u64, key: &[u8]) -> Option<&Entry> {
         self.find_slot(hash, key)
             .and_then(|idx| self.slots[idx].as_ref())
+    }
+
+    fn reserve_for_recovery(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        let needed_used = self.used.saturating_add(additional);
+        let cap = self.ctrl.len();
+        if needed_used.saturating_mul(8) < cap.saturating_mul(7) {
+            return;
+        }
+        let needed_occ = self.occupied.saturating_add(additional);
+        let min_cap = (needed_occ.saturating_mul(8) / 7)
+            .saturating_add(1)
+            .max(MIN_SHARD_CAP);
+        let new_cap = min_cap.next_power_of_two();
+        if new_cap > cap {
+            self.rehash_to(new_cap);
+        }
     }
 
     fn maybe_rehash(&mut self) {
@@ -1011,6 +1036,220 @@ impl ShardedMap {
         let table = slot.lock.get_mut().unwrap();
         table.remove(hash, key, 0, true);
         *slot.live_len.get_mut() = table.live_len;
+    }
+
+    /// Validate CRCs, decode records, and apply a wave of recovery chunks backed by a single
+    /// contiguous `arena` buffer in parallel while preserving exact sequential per-key ordering
+    /// across all chunks and records.
+    ///
+    /// Stage 1 splits `chunks` into `S` contiguous slices across up to 16 workers. Each worker
+    /// verifies chunk CRCs, validates record framing, hashes keys, and appends compact 16-byte
+    /// `RecordRef` entries into `W` flat worker-partitioned vectors (`S * W <= 256` vectors total).
+    /// Because each Stage 1 worker processes its contiguous chunk slice in ascending order,
+    /// iterating `t = 0..S` in Stage 2 preserves exact global ascending chunk and offset order.
+    /// Stage 2 splits `self.shards` via `chunks_mut` (zero locks, zero atomics) and applies
+    /// every record belonging to each worker's disjoint shard slice.
+    pub(crate) fn apply_recovery_wave(
+        &mut self,
+        arena: &[u8],
+        chunks: &[WaveChunk],
+        is_snapshot: bool,
+        max_item_bytes: usize,
+        file_label: &str,
+    ) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let total_bytes: usize = chunks.iter().map(|c| c.len).sum();
+        let workers = recovery_worker_count(chunks.len(), total_bytes, self.shards.len());
+        if workers <= 1 {
+            return self.apply_recovery_wave_inline(arena, chunks, max_item_bytes, file_label);
+        }
+
+        #[derive(Clone, Copy)]
+        struct RecordRef {
+            chunk_idx: u32,
+            arena_off: u32,
+            hash: u64,
+        }
+
+        let num_shards = self.shards.len();
+        let shard_mask = num_shards - 1;
+        let shards_per_worker = num_shards / workers;
+        let spw_shift = shards_per_worker.trailing_zeros();
+        let spw_mask = shards_per_worker - 1;
+        let hasher = &self.hasher;
+
+        // Stage 1: parallel CRC32C, record validation, SipHash, and flat per-worker bucketing.
+        let stage1_workers = workers.min(chunks.len());
+        let chunks_per_slot = chunks.len().div_ceil(stage1_workers);
+        let num_slices = chunks.len().div_ceil(chunks_per_slot);
+        let mut slice_buckets: Vec<Vec<Vec<RecordRef>>> = (0..num_slices)
+            .map(|_| (0..workers).map(|_| Vec::new()).collect())
+            .collect();
+        let mut slice_errors: Vec<Option<Error>> = (0..num_slices).map(|_| None).collect();
+
+        let mut spawn_err: Option<std::io::Error> = None;
+        thread::scope(|s| {
+            for (slice_idx, ((c_slice, buckets), err_slot)) in chunks
+                .chunks(chunks_per_slot)
+                .zip(slice_buckets.iter_mut())
+                .zip(slice_errors.iter_mut())
+                .enumerate()
+            {
+                let base_chunk_idx = slice_idx * chunks_per_slot;
+                if let Err(e) = thread::Builder::new().spawn_scoped(s, move || {
+                    for (local_i, chunk) in c_slice.iter().enumerate() {
+                        let payload = &arena[chunk.start..chunk.start + chunk.len];
+                        if crc32c(payload) != chunk.expected_crc {
+                            *err_slot = Some(Error::corruption(format!(
+                                "payload CRC mismatch at offset {} in {file_label}",
+                                chunk.file_offset
+                            )));
+                            return;
+                        }
+                        let chunk_idx = (base_chunk_idx + local_i) as u32;
+                        let chunk_start = chunk.start;
+                        let res = match chunk.mode {
+                            ChunkMode::VerifyCrcOnly => Ok(()),
+                            ChunkMode::VerifyRecordsOnly { allow_removes } => {
+                                decode_chunk_records(payload, max_item_bytes, allow_removes, |_| {
+                                    Ok(())
+                                })
+                            }
+                            ChunkMode::Apply { allow_removes, .. } => {
+                                decode_chunk_records_with_offsets(
+                                    payload,
+                                    max_item_bytes,
+                                    allow_removes,
+                                    |rec_off, rec| {
+                                        let hash = hasher.hash(rec.key);
+                                        let shard_idx = (hash as usize) & shard_mask;
+                                        let w = shard_idx >> spw_shift;
+                                        buckets[w].push(RecordRef {
+                                            chunk_idx,
+                                            arena_off: (chunk_start + rec_off) as u32,
+                                            hash,
+                                        });
+                                        Ok(())
+                                    },
+                                )
+                            }
+                        };
+                        if let Err(e) = res {
+                            *err_slot = Some(e);
+                            return;
+                        }
+                    }
+                }) {
+                    spawn_err = Some(e);
+                    break;
+                }
+            }
+        });
+
+        if let Some(e) = spawn_err {
+            return Err(Error::Io(e));
+        }
+        if let Some(err) = slice_errors.into_iter().flatten().next() {
+            return Err(err);
+        }
+
+        // Stage 2: lock-free parallel shard insertion in exact ascending chunk & record order.
+        let buckets_ref = &slice_buckets;
+        let mut spawn_err: Option<std::io::Error> = None;
+        thread::scope(|s| {
+            for (w, shard_slice) in self.shards.chunks_mut(shards_per_worker).enumerate() {
+                if let Err(e) = thread::Builder::new().spawn_scoped(s, move || {
+                    if is_snapshot {
+                        let mut counts = vec![0usize; shard_slice.len()];
+                        for s_buckets in buckets_ref {
+                            for r in &s_buckets[w] {
+                                let local = ((r.hash as usize) & shard_mask) & spw_mask;
+                                counts[local] += 1;
+                            }
+                        }
+                        for (slot, &cnt) in shard_slice.iter_mut().zip(counts.iter()) {
+                            if cnt > 0 {
+                                slot.lock.get_mut().unwrap().reserve_for_recovery(cnt);
+                            }
+                        }
+                    }
+
+                    for s_buckets in buckets_ref {
+                        for r in &s_buckets[w] {
+                            let ChunkMode::Apply { lsn, .. } = chunks[r.chunk_idx as usize].mode
+                            else {
+                                continue;
+                            };
+                            let rec = decode_validated_record_at(arena, r.arena_off as usize);
+                            let local = ((r.hash as usize) & shard_mask) & spw_mask;
+                            let table = shard_slice[local].lock.get_mut().unwrap();
+                            match rec.kind {
+                                RecordKind::Put => {
+                                    table.put(r.hash, rec.tag, rec.key, rec.value, lsn, 0, true);
+                                }
+                                RecordKind::Remove => {
+                                    table.remove(r.hash, rec.key, 0, true);
+                                }
+                            }
+                        }
+                    }
+
+                    for slot in shard_slice.iter_mut() {
+                        let len = slot.lock.get_mut().unwrap().live_len;
+                        *slot.live_len.get_mut() = len;
+                    }
+                }) {
+                    spawn_err = Some(e);
+                    break;
+                }
+            }
+        });
+
+        if let Some(e) = spawn_err {
+            return Err(Error::Io(e));
+        }
+
+        Ok(())
+    }
+
+    fn apply_recovery_wave_inline(
+        &mut self,
+        arena: &[u8],
+        chunks: &[WaveChunk],
+        max_item_bytes: usize,
+        file_label: &str,
+    ) -> Result<()> {
+        for chunk in chunks {
+            let payload = &arena[chunk.start..chunk.start + chunk.len];
+            if crc32c(payload) != chunk.expected_crc {
+                return Err(Error::corruption(format!(
+                    "payload CRC mismatch at offset {} in {file_label}",
+                    chunk.file_offset
+                )));
+            }
+            match chunk.mode {
+                ChunkMode::VerifyCrcOnly => {}
+                ChunkMode::VerifyRecordsOnly { allow_removes } => {
+                    decode_chunk_records(payload, max_item_bytes, allow_removes, |_| Ok(()))?;
+                }
+                ChunkMode::Apply { lsn, allow_removes } => {
+                    decode_chunk_records(payload, max_item_bytes, allow_removes, |rec| {
+                        match rec.kind {
+                            RecordKind::Put => {
+                                self.apply_put_mut(rec.tag, rec.key, rec.value, lsn);
+                            }
+                            RecordKind::Remove => {
+                                self.apply_remove_mut(rec.key);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     // --- Background MVCC garbage collection ---

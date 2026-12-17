@@ -110,9 +110,9 @@ Offset  Size  Field        Description
 
 On `Database::open` (and `open_at_lsn` / `open_truncate` / `verify`):
 
-1. **Snapshot selection:** Choose the highest valid `{end_lsn}.snap` with `end_lsn <= target_lsn` (if any). Load it streaming one chunk at a time.
+1. **Snapshot selection:** Choose the highest valid `{end_lsn}.snap` with `end_lsn <= target_lsn` (if any). Load it in bounded 32 MiB waves, verifying CRCs, hashing keys, and inserting into disjoint `ShardedMap` slices in parallel while preserving exact sequential record order.
 2. **WAL chain continuity:** Replay WAL files covering `cur_lsn` upward. Every WAL file in the chain must begin at `begin_lsn <= cur_lsn` (no missing middle WAL), and commits inside each file must increment `expected_file_lsn` strictly by 1 with no duplicates or skips.
-3. **Bounded-memory replay:** Batches up to 8 MiB are cached in memory until their `Commit` frame validates; larger single-epoch batches spill to two-pass offset replay (re-reading chunks from disk and re-verifying CRC32C after `Commit` validates), bounding recovery memory to ~8 MiB + one chunk regardless of batch size.
+3. **Bounded-memory parallel replay:** Committed chunks accumulate in a contiguous wave arena (flushed at 32 MiB), and an uncommitted single-epoch batch caches up to 32 MiB before spilling to two-pass offset replay (re-reading chunks from disk in 32 MiB waves and re-verifying CRC32C after `Commit` validates). Peak raw payload memory stays bounded (~64 MiB plus 16-byte per-record index entries for the active wave) regardless of database or epoch size.
 4. **Torn tails (final WAL file only):**
    - A partial or all-zero `FileHeader` on a trailing empty rollover file (`begin_lsn == cur_lsn`) is accepted and truncated to 0 bytes on writable open.
    - At EOF after the last valid `Commit`, a structurally plausible partial `FrameHeader` (`1..15` bytes), an all-zero trailing region, or a truncated frame payload is treated as an uncommitted torn write, truncated back to `last_commit_off`, and synced via `sync_file`.

@@ -342,8 +342,22 @@ pub fn decode_chunk_records<'a, F>(
 where
     F: FnMut(DecodedRecord<'a>) -> Result<()>,
 {
+    decode_chunk_records_with_offsets(payload, max_item_bytes, allow_removes, |_, rec| f(rec))
+}
+
+/// Like [`decode_chunk_records`], also passing the byte offset of each record within `payload`.
+pub(crate) fn decode_chunk_records_with_offsets<'a, F>(
+    payload: &'a [u8],
+    max_item_bytes: usize,
+    allow_removes: bool,
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(usize, DecodedRecord<'a>) -> Result<()>,
+{
     let mut off = 0usize;
     while off < payload.len() {
+        let rec_off = off;
         if payload.len() - off < RECORD_HEADER_SIZE {
             return Err(Error::corruption("truncated record header in DataChunk"));
         }
@@ -385,14 +399,41 @@ where
         let value = &payload[off + key_len..off + kv_len];
         off += kv_len;
 
-        f(DecodedRecord {
-            kind,
-            tag,
-            key,
-            value,
-        })?;
+        f(
+            rec_off,
+            DecodedRecord {
+                kind,
+                tag,
+                key,
+                value,
+            },
+        )?;
     }
     Ok(())
+}
+
+/// Re-read a record at `off` inside a `payload` already validated by
+/// [`decode_chunk_records_with_offsets`].
+#[inline]
+pub(crate) fn decode_validated_record_at(payload: &[u8], off: usize) -> DecodedRecord<'_> {
+    let kind = RecordKind::from_u8(payload[off]).expect("validated record kind");
+    let tag = payload[off + 1];
+    let key_len = u16::from_le_bytes([payload[off + 2], payload[off + 3]]) as usize;
+    let val_len = u32::from_le_bytes([
+        payload[off + 4],
+        payload[off + 5],
+        payload[off + 6],
+        payload[off + 7],
+    ]) as usize;
+    let data_start = off + RECORD_HEADER_SIZE;
+    let key = &payload[data_start..data_start + key_len];
+    let value = &payload[data_start + key_len..data_start + key_len + val_len];
+    DecodedRecord {
+        kind,
+        tag,
+        key,
+        value,
+    }
 }
 
 /// Canonical filename descriptor for WAL and Snapshot files.

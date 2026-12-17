@@ -142,7 +142,7 @@ Direct glibc vs system `jemalloc` (`LD_PRELOAD=/usr/lib/libjemalloc.so.2`) compa
 | Workload | Allocator | Grow / Replace Put | Sync (Grow / Replace) | Throughput (Grow / Replace) | Reopen / Verify | Total | Max RSS |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `qualify` 8w | glibc | 6.85 / 10.56 ms | 6.72 / 6.53 ms | 4.83M / 3.84M/s | 990 / 336 ms | 4.74 s | 373.5 MB |
-| `qualify` 8w | jemalloc | 5.38 / 6.69 ms | 6.09 / 6.61 ms | 5.71M / 4.93M/s | 874 / 297 ms | 3.93 s | 512.2 MB |
+| `qualify` 8w | jemalloc | 5.38 / 6.69 ms | 6.09 / 6.61 ms | 5.71M / 4.93M/s | 328 / 320 ms | 3.78 s | 418.3 MB |
 | `qualify` 32w | glibc | 7.56 / 5.66 ms | 6.11 / 5.70 ms | 4.80M / 5.77M/s | 975 / 336 ms | 3.97 s | 290.8 MB |
 | `qualify` 32w | jemalloc | 3.24 / 3.07 ms | 6.26 / 6.75 ms | 6.90M / 6.68M/s | 865 / 309 ms | 3.60 s | 564.4 MB |
 | `qualify` 64w | glibc | 8.45 / 4.96 ms | 5.86 / 5.84 ms | 4.58M / 6.07M/s | 987 / 334 ms | 3.91 s | 267.5 MB |
@@ -154,7 +154,7 @@ Direct glibc vs system `jemalloc` (`LD_PRELOAD=/usr/lib/libjemalloc.so.2`) compa
 | Allocator | Put p50 | Put p95 | Put max (GC spike) | Sync p50 | Snapshots | Reopen | Total | Max RSS |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | glibc | 15.40 ms | 20.39 ms | 40.77 ms | 7.84 ms | 7/7 ok | 1316 ms | 6.55 s | 318.0 MB |
-| jemalloc | 9.81 ms | 12.57 ms | 17.16 ms | 7.21 ms | 7/7 ok | 1107 ms | 4.96 s | 454.0 MB |
+| jemalloc | 9.81 ms | 12.57 ms | 17.16 ms | 7.21 ms | 7/7 ok | 431 ms | 4.63 s | 391.6 MB |
 | jemalloc (`narenas:32,dirty_decay_ms:500,muzzy_decay_ms:0`) | 9.80 ms | 12.12 ms | 15.08 ms | 7.25 ms | 7/7 ok | 1126 ms | 5.01 s | 452.3 MB |
 
 Hot-key overwrite on `qualify` at 64w is ~0.8M ops/s. Disk `fdatasync` floor on this volume is ~4.5 ms.
@@ -177,7 +177,7 @@ Hot-key overwrite on `qualify` at 64w is ~0.8M ops/s. Disk `fdatasync` floor on 
 | 4 | 998k/s (19.7 / 20.0 ms) | 1.03M/s (19.7 / 20.2 / 20.3 ms) | 3.12M/s (0.63 / 0.77 ms) |
 | 8 | 1.10M/s (17.6 / 18.8 ms) | 1.17M/s (17.5 / 18.4 / 18.4 ms) | 3.48M/s (0.57 / 0.65 ms) |
 
-At 50k ops/block on 4 shards (1M × 128B keys), steady replace reaches **1.69M durable ops/s** (p50 = 29.7 ms, max = 31.6 ms), and offline `4 -> 8` resharding of 1,000,000 × 128B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **1.03 s** (**972k items/s**).
+At 50k ops/block on 4 shards (1M × 128B keys), steady replace reaches **1.69M durable ops/s** (p50 = 29.7 ms, max = 31.6 ms), and offline `4 -> 8` resharding of 1,000,000 × 128B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **0.93 s** (**1.07M items/s**).
 
 ### macOS — Apple M4 Max (16c, APFS, `full_fsync: false`)
 

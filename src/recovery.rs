@@ -3,15 +3,149 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::thread;
 
 use crate::crc32c::crc32c;
 use crate::error::{Error, Result};
 use crate::format::{
-    COMMIT_PAYLOAD_SIZE, CommitPayload, DbFileName, DecodedRecord, FILE_HEADER_SIZE,
-    FRAME_HEADER_SIZE, FileHeader, FileKind, FrameHeader, FrameKind, MAX_CHUNK_BYTES,
-    decode_chunk_records,
+    COMMIT_PAYLOAD_SIZE, CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE,
+    FileHeader, FileKind, FrameHeader, FrameKind, MAX_CHUNK_BYTES, decode_chunk_records,
 };
+use crate::map::ShardedMap;
 use crate::os::{sync_dir, sync_file};
+
+/// Target raw payload bytes per parallel recovery wave (caps temporary recovery scratch RAM).
+const PARALLEL_WAVE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ChunkMode {
+    Apply { lsn: u64, allow_removes: bool },
+    VerifyRecordsOnly { allow_removes: bool },
+    VerifyCrcOnly,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaveChunk {
+    pub start: usize,
+    pub len: usize,
+    pub file_offset: u64,
+    pub expected_crc: u32,
+    pub mode: ChunkMode,
+}
+
+pub(crate) fn recovery_worker_count(
+    chunk_count: usize,
+    total_bytes: usize,
+    num_shards: usize,
+) -> usize {
+    if chunk_count <= 1 || total_bytes < 128 * 1024 || num_shards <= 1 {
+        return 1;
+    }
+    let avail = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let cap = if total_bytes >= 2 * 1024 * 1024 {
+        16
+    } else {
+        8
+    };
+    let limit = avail.min(cap).min(num_shards);
+    if limit <= 1 {
+        1
+    } else {
+        // Largest power of 2 <= limit so workers divide `num_shards` evenly.
+        1usize << (usize::BITS - 1 - limit.leading_zeros())
+    }
+}
+
+fn verify_recovery_wave(
+    arena: &[u8],
+    chunks: &[WaveChunk],
+    max_item_bytes: usize,
+    file_label: &str,
+) -> Result<()> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let total_bytes: usize = chunks.iter().map(|c| c.len).sum();
+    let workers = recovery_worker_count(chunks.len(), total_bytes, 16);
+    if workers <= 1 {
+        for chunk in chunks {
+            let payload = &arena[chunk.start..chunk.start + chunk.len];
+            if crc32c(payload) != chunk.expected_crc {
+                return Err(Error::corruption(format!(
+                    "payload CRC mismatch at offset {} in {file_label}",
+                    chunk.file_offset
+                )));
+            }
+            match chunk.mode {
+                ChunkMode::VerifyCrcOnly => {}
+                ChunkMode::VerifyRecordsOnly { allow_removes }
+                | ChunkMode::Apply { allow_removes, .. } => {
+                    decode_chunk_records(payload, max_item_bytes, allow_removes, |_| Ok(()))?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let stage_workers = workers.min(chunks.len());
+    let per_worker = chunks.len().div_ceil(stage_workers);
+    let num_slices = chunks.len().div_ceil(per_worker);
+    let mut errors: Vec<Option<Error>> = (0..num_slices).map(|_| None).collect();
+    let mut spawn_err: Option<std::io::Error> = None;
+    thread::scope(|s| {
+        for (c_slice, err_slot) in chunks.chunks(per_worker).zip(errors.iter_mut()) {
+            if let Err(e) = thread::Builder::new().spawn_scoped(s, move || {
+                for chunk in c_slice {
+                    let payload = &arena[chunk.start..chunk.start + chunk.len];
+                    if crc32c(payload) != chunk.expected_crc {
+                        *err_slot = Some(Error::corruption(format!(
+                            "payload CRC mismatch at offset {} in {file_label}",
+                            chunk.file_offset
+                        )));
+                        return;
+                    }
+                    let res = match chunk.mode {
+                        ChunkMode::VerifyCrcOnly => Ok(()),
+                        ChunkMode::VerifyRecordsOnly { allow_removes }
+                        | ChunkMode::Apply { allow_removes, .. } => {
+                            decode_chunk_records(payload, max_item_bytes, allow_removes, |_| Ok(()))
+                        }
+                    };
+                    if let Err(e) = res {
+                        *err_slot = Some(e);
+                        return;
+                    }
+                }
+            }) {
+                spawn_err = Some(e);
+                break;
+            }
+        }
+    });
+    if let Some(e) = spawn_err {
+        return Err(Error::Io(e));
+    }
+    if let Some(err) = errors.into_iter().flatten().next() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn process_wave(
+    map: &mut Option<&mut ShardedMap>,
+    arena: &[u8],
+    chunks: &[WaveChunk],
+    is_snapshot: bool,
+    max_item_bytes: usize,
+    file_label: &str,
+) -> Result<()> {
+    match map {
+        Some(m) => m.apply_recovery_wave(arena, chunks, is_snapshot, max_item_bytes, file_label),
+        None => verify_recovery_wave(arena, chunks, max_item_bytes, file_label),
+    }
+}
 
 /// Metadata for a canonical snapshot file (`{end_lsn}.snap`).
 #[derive(Clone, Debug)]
@@ -213,18 +347,15 @@ fn rest_is_zero<R: Read>(r: &mut R) -> std::io::Result<bool> {
 ///   If `false` (`verify` / `open_at_lsn`), opens every file read-only and leaves tails untouched.
 /// - `verify_all`: if `true`, validates every snapshot and WAL file in `dir`, not just the active
 ///   recovery suffix.
-pub(crate) fn recover<F>(
+pub(crate) fn recover(
     dir: &Path,
     target_lsn: Option<u64>,
     truncate_tail: bool,
     verify_all: bool,
     max_item_bytes: usize,
     full_fsync: bool,
-    mut apply: F,
-) -> Result<RecoveryInfo>
-where
-    F: FnMut(DecodedRecord<'_>, u64) -> Result<()>,
-{
+    mut map: Option<&mut ShardedMap>,
+) -> Result<RecoveryInfo> {
     let (snaps, wals) = list_db_files(dir)?;
 
     let mut cur_lsn = 0u64;
@@ -233,7 +364,7 @@ where
     if verify_all {
         // Validate every snapshot file present in the directory.
         for snap in &snaps {
-            load_snapshot_file(dir, snap, max_item_bytes, &mut |_, _| Ok(()))?;
+            load_snapshot_file(dir, snap, max_item_bytes, &mut None)?;
         }
     }
 
@@ -244,7 +375,9 @@ where
         .find(|s| target_lsn.is_none_or(|t| s.end_lsn <= t));
 
     if let Some(snap) = chosen_snap {
-        load_snapshot_file(dir, snap, max_item_bytes, &mut apply)?;
+        if !(verify_all && map.is_none()) {
+            load_snapshot_file(dir, snap, max_item_bytes, &mut map)?;
+        }
         cur_lsn = snap.end_lsn;
         max_snapshot_end_lsn = snap.end_lsn;
     }
@@ -302,7 +435,7 @@ where
             verify_all,
             max_item_bytes,
             full_fsync,
-            &mut apply,
+            &mut map,
         )?;
     }
 
@@ -319,15 +452,12 @@ where
     })
 }
 
-fn load_snapshot_file<F>(
+fn load_snapshot_file(
     dir: &Path,
     snap: &SnapshotFile,
     max_item_bytes: usize,
-    apply: &mut F,
-) -> Result<()>
-where
-    F: FnMut(DecodedRecord<'_>, u64) -> Result<()>,
-{
+    map: &mut Option<&mut ShardedMap>,
+) -> Result<()> {
     if snap.end_lsn == 0 {
         return Err(Error::corruption(format!(
             "zero-ended snapshot file {}",
@@ -336,7 +466,7 @@ where
     }
     let path = dir.join(&snap.name);
     let file = File::open(&path)?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut reader = BufReader::with_capacity(512 * 1024, file);
 
     let mut fhdr_raw = [0u8; FILE_HEADER_SIZE];
     let got = read_exact_or_eof(&mut reader, &mut fhdr_raw)?;
@@ -354,10 +484,13 @@ where
         )));
     }
 
+    let mut pos: u64 = FILE_HEADER_SIZE as u64;
     let mut chunk_crcs: Vec<u32> = Vec::new();
     let mut saw_commit = false;
-    let mut payload_buf = Vec::new();
+    let mut arena: Vec<u8> = Vec::with_capacity((snap.bytes as usize).min(PARALLEL_WAVE_BYTES));
+    let mut wave: Vec<WaveChunk> = Vec::new();
     let item_lsn = snap.end_lsn.saturating_sub(1);
+    let label = format!("snapshot {}", snap.name);
 
     loop {
         let mut raw_hdr = [0u8; FRAME_HEADER_SIZE];
@@ -379,32 +512,61 @@ where
         }
 
         let fhdr = FrameHeader::decode(&raw_hdr)?;
-        payload_buf.resize(fhdr.payload_len as usize, 0);
-        let pgot = read_exact_or_eof(&mut reader, &mut payload_buf)?;
-        if pgot != payload_buf.len() {
-            return Err(Error::corruption(format!(
-                "truncated frame payload in snapshot {}",
-                snap.name
-            )));
-        }
-        let actual_crc = crc32c(&payload_buf);
-        if actual_crc != fhdr.payload_crc {
-            return Err(Error::corruption(format!(
-                "payload CRC mismatch in snapshot {}",
-                snap.name
-            )));
-        }
+        let plen = fhdr.payload_len as usize;
+        let frame_offset = pos;
+        pos += (FRAME_HEADER_SIZE + plen) as u64;
 
         match fhdr.kind {
             FrameKind::DataChunk => {
+                let start = arena.len();
+                arena.resize(start + plen, 0);
+                let pgot = read_exact_or_eof(&mut reader, &mut arena[start..start + plen])?;
+                if pgot != plen {
+                    return Err(Error::corruption(format!(
+                        "truncated frame payload in snapshot {}",
+                        snap.name
+                    )));
+                }
                 chunk_crcs.push(fhdr.payload_crc);
-                decode_chunk_records(&payload_buf, max_item_bytes, false, |rec| {
-                    apply(rec, item_lsn)
-                })?;
+                let mode = if map.is_some() {
+                    ChunkMode::Apply {
+                        lsn: item_lsn,
+                        allow_removes: false,
+                    }
+                } else {
+                    ChunkMode::VerifyRecordsOnly {
+                        allow_removes: false,
+                    }
+                };
+                wave.push(WaveChunk {
+                    start,
+                    len: plen,
+                    file_offset: frame_offset,
+                    expected_crc: fhdr.payload_crc,
+                    mode,
+                });
+                if arena.len() >= PARALLEL_WAVE_BYTES {
+                    process_wave(map, &arena, &wave, true, max_item_bytes, &label)?;
+                    arena.clear();
+                    wave.clear();
+                }
             }
             FrameKind::Commit => {
-                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] =
-                    payload_buf[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();
+                let mut raw_commit = [0u8; COMMIT_PAYLOAD_SIZE];
+                let pgot = read_exact_or_eof(&mut reader, &mut raw_commit)?;
+                if pgot != COMMIT_PAYLOAD_SIZE {
+                    return Err(Error::corruption(format!(
+                        "truncated frame payload in snapshot {}",
+                        snap.name
+                    )));
+                }
+                let actual_crc = crc32c(&raw_commit);
+                if actual_crc != fhdr.payload_crc {
+                    return Err(Error::corruption(format!(
+                        "payload CRC mismatch in snapshot {}",
+                        snap.name
+                    )));
+                }
                 let commit = CommitPayload::decode(&raw_commit);
                 if commit.lsn != snap.end_lsn {
                     return Err(Error::corruption(format!(
@@ -431,6 +593,9 @@ where
                         snap.name
                     )));
                 }
+                process_wave(map, &arena, &wave, true, max_item_bytes, &label)?;
+                arena.clear();
+                wave.clear();
                 saw_commit = true;
             }
         }
@@ -446,7 +611,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_wal_file<F>(
+fn load_wal_file(
     dir: &Path,
     wal: &WalFile,
     cur_lsn: &mut u64,
@@ -457,18 +622,15 @@ fn load_wal_file<F>(
     verify_all: bool,
     max_item_bytes: usize,
     full_fsync: bool,
-    apply: &mut F,
-) -> Result<()>
-where
-    F: FnMut(DecodedRecord<'_>, u64) -> Result<()>,
-{
+    map: &mut Option<&mut ShardedMap>,
+) -> Result<()> {
     let path = dir.join(&wal.name);
     let file = if is_last_file && truncate_tail {
         OpenOptions::new().read(true).write(true).open(&path)?
     } else {
         File::open(&path)?
     };
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut reader = BufReader::with_capacity(512 * 1024, file);
 
     let mut fhdr_raw = [0u8; FILE_HEADER_SIZE];
     let got = read_exact_or_eof(&mut reader, &mut fhdr_raw)?;
@@ -512,7 +674,7 @@ where
 
     /// Maximum in-memory payload bytes buffered per uncommitted WAL batch before spilling
     /// to two-pass offset-based replay on Commit (bounds recovery RAM on huge single epochs).
-    const MAX_BUFFERED_BATCH_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_BUFFERED_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
     struct PendingChunkMeta {
         payload_offset: u64,
@@ -521,37 +683,41 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn replay_pending_chunks<F>(
+    fn replay_spilled_chunks(
         reader: &mut BufReader<File>,
         pending_meta: &[PendingChunkMeta],
-        cached_chunks: &[Vec<u8>],
-        spilled: bool,
-        scratch: &mut Vec<u8>,
+        mode: ChunkMode,
         resume_pos: u64,
         wal_name: &str,
         max_item_bytes: usize,
-        mut on_record: F,
-    ) -> Result<()>
-    where
-        F: FnMut(DecodedRecord<'_>) -> Result<()>,
-    {
-        if !spilled {
-            for chunk in cached_chunks {
-                decode_chunk_records(chunk, max_item_bytes, true, &mut on_record)?;
-            }
-            return Ok(());
-        }
+        map: &mut Option<&mut ShardedMap>,
+        arena: &mut Vec<u8>,
+        wave: &mut Vec<WaveChunk>,
+    ) -> Result<()> {
+        arena.clear();
+        wave.clear();
         for meta in pending_meta {
             reader.seek(SeekFrom::Start(meta.payload_offset))?;
-            scratch.resize(meta.payload_len, 0);
-            reader.read_exact(scratch)?;
-            if crc32c(scratch) != meta.payload_crc {
-                return Err(Error::corruption(format!(
-                    "WAL {wal_name} chunk CRC changed on replay at offset {}",
-                    meta.payload_offset
-                )));
+            let start = arena.len();
+            arena.resize(start + meta.payload_len, 0);
+            reader.read_exact(&mut arena[start..start + meta.payload_len])?;
+            wave.push(WaveChunk {
+                start,
+                len: meta.payload_len,
+                file_offset: meta.payload_offset - FRAME_HEADER_SIZE as u64,
+                expected_crc: meta.payload_crc,
+                mode,
+            });
+            if arena.len() >= MAX_BUFFERED_BATCH_BYTES {
+                process_wave(map, arena, wave, false, max_item_bytes, wal_name)?;
+                arena.clear();
+                wave.clear();
             }
-            decode_chunk_records(scratch, max_item_bytes, true, &mut on_record)?;
+        }
+        if !wave.is_empty() {
+            process_wave(map, arena, wave, false, max_item_bytes, wal_name)?;
+            arena.clear();
+            wave.clear();
         }
         reader.seek(SeekFrom::Start(resume_pos))?;
         Ok(())
@@ -563,10 +729,11 @@ where
     let mut applied_commits = false;
     let mut uncommitted = false;
     let mut pending_meta: Vec<PendingChunkMeta> = Vec::new();
-    let mut cached_chunks: Vec<Vec<u8>> = Vec::new();
-    let mut spare_chunks: Vec<Vec<u8>> = Vec::new();
-    let mut scratch_buf: Vec<u8> = Vec::new();
-    let mut buffered_bytes: usize = 0;
+    let mut arena: Vec<u8> = Vec::with_capacity((wal.bytes as usize).min(PARALLEL_WAVE_BYTES));
+    let mut wave: Vec<WaveChunk> = Vec::new();
+    let mut pending_start_chunk: usize = 0;
+    let mut pending_bytes: usize = 0;
+    let mut spilled_scratch: Vec<u8> = Vec::new();
     let mut spilled = false;
 
     while target_lsn.is_none_or(|t| *cur_lsn < t) {
@@ -600,57 +767,118 @@ where
 
         let frame_hdr = FrameHeader::decode(&raw_hdr)?;
         let payload_offset = pos + FRAME_HEADER_SIZE as u64;
-        let mut payload = spare_chunks.pop().unwrap_or_default();
-        payload.resize(frame_hdr.payload_len as usize, 0);
-        let pgot = read_exact_or_eof(&mut reader, &mut payload)?;
-        if pgot < payload.len() {
-            if is_last_file {
-                uncommitted = true;
-                break;
-            }
-            return Err(Error::corruption(format!(
-                "truncated frame payload at offset {pos} in {}",
-                wal.name
-            )));
-        }
-
-        let actual_crc = crc32c(&payload);
-        if actual_crc != frame_hdr.payload_crc {
-            return Err(Error::corruption(format!(
-                "payload CRC mismatch at offset {pos} in {}",
-                wal.name
-            )));
-        }
-
-        pos += (FRAME_HEADER_SIZE + payload.len()) as u64;
-        uncommitted = true;
+        let plen = frame_hdr.payload_len as usize;
 
         match frame_hdr.kind {
             FrameKind::DataChunk => {
-                pending_meta.push(PendingChunkMeta {
-                    payload_offset,
-                    payload_len: payload.len(),
-                    payload_crc: frame_hdr.payload_crc,
-                });
-                if !spilled
-                    && buffered_bytes.saturating_add(payload.len()) <= MAX_BUFFERED_BATCH_BYTES
-                {
-                    buffered_bytes += payload.len();
-                    cached_chunks.push(payload);
-                } else {
-                    if !spilled {
-                        spilled = true;
-                        cached_chunks.clear();
-                        buffered_bytes = 0;
+                if !spilled && pending_bytes.saturating_add(plen) <= MAX_BUFFERED_BATCH_BYTES {
+                    let start = arena.len();
+                    arena.resize(start + plen, 0);
+                    let pgot = read_exact_or_eof(&mut reader, &mut arena[start..start + plen])?;
+                    if pgot < plen {
+                        arena.truncate(start);
+                        if is_last_file {
+                            uncommitted = true;
+                            break;
+                        }
+                        return Err(Error::corruption(format!(
+                            "truncated frame payload at offset {pos} in {}",
+                            wal.name
+                        )));
                     }
-                    if spare_chunks.len() < 2 {
-                        spare_chunks.push(payload);
+                    pos += (FRAME_HEADER_SIZE + plen) as u64;
+                    uncommitted = true;
+                    pending_bytes += plen;
+                    pending_meta.push(PendingChunkMeta {
+                        payload_offset,
+                        payload_len: plen,
+                        payload_crc: frame_hdr.payload_crc,
+                    });
+                    wave.push(WaveChunk {
+                        start,
+                        len: plen,
+                        file_offset: payload_offset - FRAME_HEADER_SIZE as u64,
+                        expected_crc: frame_hdr.payload_crc,
+                        mode: ChunkMode::VerifyCrcOnly,
+                    });
+                } else {
+                    spilled_scratch.resize(plen, 0);
+                    let pgot = read_exact_or_eof(&mut reader, &mut spilled_scratch)?;
+                    if pgot < plen {
+                        if is_last_file {
+                            uncommitted = true;
+                            break;
+                        }
+                        return Err(Error::corruption(format!(
+                            "truncated frame payload at offset {pos} in {}",
+                            wal.name
+                        )));
+                    }
+                    pos += (FRAME_HEADER_SIZE + plen) as u64;
+                    uncommitted = true;
+                    pending_meta.push(PendingChunkMeta {
+                        payload_offset,
+                        payload_len: plen,
+                        payload_crc: frame_hdr.payload_crc,
+                    });
+                    if !spilled {
+                        // Flush committed prefix and verify CRCs of already-buffered pending chunks
+                        // before dropping their payloads to bound RAM on huge uncommitted epochs.
+                        if pending_start_chunk > 0 {
+                            process_wave(
+                                map,
+                                &arena,
+                                &wave[..pending_start_chunk],
+                                false,
+                                max_item_bytes,
+                                &wal.name,
+                            )?;
+                        }
+                        if pending_start_chunk < wave.len() {
+                            verify_recovery_wave(
+                                &arena,
+                                &wave[pending_start_chunk..],
+                                max_item_bytes,
+                                &wal.name,
+                            )?;
+                        }
+                        arena.clear();
+                        wave.clear();
+                        pending_start_chunk = 0;
+                        pending_bytes = 0;
+                        spilled = true;
+                    }
+                    if crc32c(&spilled_scratch) != frame_hdr.payload_crc {
+                        return Err(Error::corruption(format!(
+                            "payload CRC mismatch at offset {} in {}",
+                            payload_offset - FRAME_HEADER_SIZE as u64,
+                            wal.name
+                        )));
                     }
                 }
             }
             FrameKind::Commit => {
-                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] =
-                    payload[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();
+                let mut raw_commit = [0u8; COMMIT_PAYLOAD_SIZE];
+                let pgot = read_exact_or_eof(&mut reader, &mut raw_commit)?;
+                if pgot < COMMIT_PAYLOAD_SIZE {
+                    if is_last_file {
+                        uncommitted = true;
+                        break;
+                    }
+                    return Err(Error::corruption(format!(
+                        "truncated frame payload at offset {pos} in {}",
+                        wal.name
+                    )));
+                }
+                let actual_crc = crc32c(&raw_commit);
+                if actual_crc != frame_hdr.payload_crc {
+                    return Err(Error::corruption(format!(
+                        "payload CRC mismatch at offset {pos} in {}",
+                        wal.name
+                    )));
+                }
+                pos += (FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE) as u64;
+
                 let commit = CommitPayload::decode(&raw_commit);
 
                 if commit.chunk_count as usize != pending_meta.len() {
@@ -695,29 +923,41 @@ where
                             wal.name, commit.lsn, *cur_lsn
                         )));
                     }
-                    if verify_all {
-                        replay_pending_chunks(
-                            &mut reader,
-                            &pending_meta,
-                            &cached_chunks,
-                            spilled,
-                            &mut scratch_buf,
-                            pos,
-                            &wal.name,
-                            max_item_bytes,
-                            |_| Ok(()),
-                        )?;
-                    }
-                    for buf in cached_chunks.drain(..) {
-                        if spare_chunks.len() < 4 {
-                            spare_chunks.push(buf);
+                    let skip_mode = if verify_all {
+                        ChunkMode::VerifyRecordsOnly {
+                            allow_removes: true,
+                        }
+                    } else {
+                        ChunkMode::VerifyCrcOnly
+                    };
+                    if spilled {
+                        if verify_all {
+                            replay_spilled_chunks(
+                                &mut reader,
+                                &pending_meta,
+                                skip_mode,
+                                pos,
+                                &wal.name,
+                                max_item_bytes,
+                                &mut None,
+                                &mut arena,
+                                &mut wave,
+                            )?;
+                        }
+                    } else {
+                        for c in &mut wave[pending_start_chunk..] {
+                            c.mode = skip_mode;
+                        }
+                        pending_start_chunk = wave.len();
+                        if arena.len() >= PARALLEL_WAVE_BYTES {
+                            process_wave(map, &arena, &wave, false, max_item_bytes, &wal.name)?;
+                            arena.clear();
+                            wave.clear();
+                            pending_start_chunk = 0;
                         }
                     }
-                    if spare_chunks.len() < 4 {
-                        spare_chunks.push(payload);
-                    }
                     pending_meta.clear();
-                    buffered_bytes = 0;
+                    pending_bytes = 0;
                     spilled = false;
                     uncommitted = false;
                     last_commit_off = pos;
@@ -725,8 +965,7 @@ where
                 }
 
                 if target_lsn.is_some_and(|t| commit.lsn >= t) {
-                    // Reached point-in-time limit; do not apply or truncate here.
-                    cached_chunks.clear();
+                    // Reached point-in-time limit; pending chunks already have VerifyCrcOnly.
                     pending_meta.clear();
                     uncommitted = false;
                     break;
@@ -739,28 +978,43 @@ where
                     )));
                 }
 
-                replay_pending_chunks(
-                    &mut reader,
-                    &pending_meta,
-                    &cached_chunks,
-                    spilled,
-                    &mut scratch_buf,
-                    pos,
-                    &wal.name,
-                    max_item_bytes,
-                    |rec| apply(rec, commit.lsn),
-                )?;
-
-                for buf in cached_chunks.drain(..) {
-                    if spare_chunks.len() < 4 {
-                        spare_chunks.push(buf);
+                let apply_mode = if map.is_some() {
+                    ChunkMode::Apply {
+                        lsn: commit.lsn,
+                        allow_removes: true,
+                    }
+                } else {
+                    ChunkMode::VerifyRecordsOnly {
+                        allow_removes: true,
+                    }
+                };
+                if spilled {
+                    replay_spilled_chunks(
+                        &mut reader,
+                        &pending_meta,
+                        apply_mode,
+                        pos,
+                        &wal.name,
+                        max_item_bytes,
+                        map,
+                        &mut arena,
+                        &mut wave,
+                    )?;
+                } else {
+                    for c in &mut wave[pending_start_chunk..] {
+                        c.mode = apply_mode;
+                    }
+                    pending_start_chunk = wave.len();
+                    if arena.len() >= PARALLEL_WAVE_BYTES {
+                        process_wave(map, &arena, &wave, false, max_item_bytes, &wal.name)?;
+                        arena.clear();
+                        wave.clear();
+                        pending_start_chunk = 0;
                     }
                 }
-                if spare_chunks.len() < 4 {
-                    spare_chunks.push(payload);
-                }
+
                 pending_meta.clear();
-                buffered_bytes = 0;
+                pending_bytes = 0;
                 spilled = false;
                 *cur_lsn = commit.lsn + 1;
                 applied_commits = true;
@@ -770,13 +1024,18 @@ where
         }
     }
 
+    if uncommitted && !is_last_file {
+        return Err(Error::corruption(format!(
+            "uncommitted trailing records in non-last WAL file {}",
+            wal.name
+        )));
+    }
+
+    if !wave.is_empty() {
+        process_wave(map, &arena, &wave, false, max_item_bytes, &wal.name)?;
+    }
+
     if uncommitted {
-        if !is_last_file {
-            return Err(Error::corruption(format!(
-                "uncommitted trailing records in non-last WAL file {}",
-                wal.name
-            )));
-        }
         if truncate_tail {
             let f = reader.into_inner();
             f.set_len(last_commit_off)?;

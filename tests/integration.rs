@@ -1237,3 +1237,87 @@ fn snapshot_writer_creates_standalone_db_empty_shard_and_rejects_bad_inputs() {
     assert!(!dir_aborted.join("42.snap").exists());
     assert!(!dir_aborted.join("__42.snap.tmp").exists());
 }
+
+#[test]
+fn parallel_recovery_preserves_exact_key_order_and_rejects_mid_wave_corruption() {
+    let dir = TempDir::new("parallel_recovery");
+    let mut cfg = test_cfg();
+    cfg.lock_shards = 64;
+    cfg.write_heads = 4;
+    cfg.wal_write_ahead_bytes = 32 * 1024;
+    cfg.wal_file_threshold = 64 * 1024 * 1024;
+
+    // Seed enough data (> 3 MiB snapshot + > 3 MiB WAL across multiple commits) to trigger
+    // multi-worker Stage 1 + Stage 2 parallel recovery on both snapshot and WAL paths.
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    let num_keys = 12_000u64;
+    for k in 0..num_keys {
+        db.put(&key_bytes(k), &val_bytes(k, 256)).unwrap();
+    }
+    let (lsn1, snap) = db.sync_and_snapshot().unwrap();
+    assert_eq!(lsn1, 1);
+    snap.wait().unwrap();
+
+    // Commit 5 post-snapshot epochs that repeatedly overwrite AND remove overlapping keys
+    // (including same-epoch repeated writes to the same keys across write-ahead chunks).
+    for epoch in 0..5u64 {
+        for k in 0..4_000u64 {
+            let v = val_bytes(k.wrapping_mul(31).wrapping_add(epoch), 200);
+            db.put(&key_bytes(k), &v).unwrap();
+        }
+        // Same-epoch overwrite of k in 0..1000 after write-ahead chunks have already flushed.
+        for k in 0..1_000u64 {
+            let v = val_bytes(k.wrapping_mul(97).wrapping_add(epoch + 100), 200);
+            db.put(&key_bytes(k), &v).unwrap();
+        }
+        // Remove keys 1000..1500 on even epochs, re-insert on odd epochs.
+        for k in 1_000..1_500u64 {
+            if epoch % 2 == 0 {
+                db.remove(&key_bytes(k)).unwrap();
+            } else {
+                db.put(&key_bytes(k), &val_bytes(k + epoch * 1000, 128))
+                    .unwrap();
+            }
+        }
+        assert_eq!(db.sync().unwrap(), epoch + 2);
+    }
+
+    // Record exact expected final state before closing.
+    let mut expected = Vec::with_capacity(num_keys as usize);
+    for k in 0..num_keys {
+        expected.push(db.get(&key_bytes(k)));
+    }
+    drop(db);
+
+    // Parallel verify + parallel reopen must match every single key identically.
+    assert_eq!(Database::verify_with_config(dir.path(), &cfg).unwrap(), 6);
+    let reopened = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert_eq!(reopened.stats().current_lsn, 6);
+    assert_eq!(
+        reopened.stats().items,
+        expected.iter().filter(|v| v.is_some()).count()
+    );
+    for (k, want) in expected.iter().enumerate() {
+        assert_eq!(
+            reopened.get(&key_bytes(k as u64)),
+            *want,
+            "mismatch on key {k} after parallel recovery"
+        );
+    }
+    drop(reopened);
+
+    // Flip 1 byte in the middle of the WAL file (inside a parallel wave) -> MUST return Corruption.
+    let wal_path = dir.path().join("0.log");
+    let mut bytes = fs::read(&wal_path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    fs::write(&wal_path, &bytes).unwrap();
+    assert!(matches!(
+        Database::verify_with_config(dir.path(), &cfg),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        Database::open(dir.path(), cfg),
+        Err(Error::Corruption(_))
+    ));
+}

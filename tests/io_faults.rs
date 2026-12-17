@@ -291,13 +291,13 @@ fn large_single_epoch_spills_recovery_buffer_and_replays_cleanly() {
     let mut cfg = fault_cfg();
     cfg.wal_write_ahead_bytes = 64 * 1024;
 
-    // Write > 10 MiB of repeated overwrites inside ONE single epoch (exceeding the 8 MiB
+    // Write > 34 MiB of repeated overwrites inside ONE single epoch (exceeding the 32 MiB
     // in-memory batch cache so recovery exercises two-pass offset replay), followed by a second
     // epoch to confirm the reader seeks cleanly back to `resume_pos` after replay.
     {
         let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
         let mut val = vec![0u8; 4096];
-        for round in 0..2_600u32 {
+        for round in 0..8_600u32 {
             let key = (round % 32).to_le_bytes();
             val[0..4].copy_from_slice(&round.to_le_bytes());
             db.put(&key, &val).unwrap();
@@ -317,7 +317,7 @@ fn large_single_epoch_spills_recovery_buffer_and_replays_cleanly() {
     );
     // Verify final overwritten value for every key 0..32 from the spilled epoch.
     for k in 0..32u32 {
-        let last_round = (0..2_600u32).rev().find(|&r| r % 32 == k).unwrap();
+        let last_round = (0..8_600u32).rev().find(|&r| r % 32 == k).unwrap();
         let got = reopened.get(&k.to_le_bytes()).unwrap();
         assert_eq!(got.len(), 4096);
         assert_eq!(&got[0..4], &last_round.to_le_bytes());
