@@ -4,29 +4,27 @@
 
 Embedded, persistent, RAM-resident hash key-value store in Rust with batched durable WAL writes, consistent committed-version reads, and online full snapshots.
 
-- **Minimal dependencies:** the `ramdb` library crate depends only on `libc` (zero transitive dependencies). Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with software fallback), framing, and threading use `std` only.
-- **100% safe map backend:** per-shard open-addressed hash table with 1-byte fingerprint metadata (`ctrl`), single contiguous `key || value` allocation per entry, and descending-LSN MVCC version chains. `unsafe` is limited to POSIX I/O/locking wrappers (`src/os.rs`) and CPU CRC32C intrinsics (`src/crc32c.rs`).
-- **Single-coordinator epochs with parallel workers:** `Epoch<'_>` borrows `&mut Database` and spawns per-worker `Writer` handles (`Send`, `!Sync`). Consuming the epoch with `sync()` or `sync_and_snapshot()` statically guarantees all worker writes finish before WAL heads drain.
-- **Consistent committed reads:** `Reader` serves concurrent single-key reads without a global mutex at the latest durable LSN. `ReadView` pins an exact committed LSN for multi-key atomic reads and scans, isolated from ongoing epochs and subsequent `sync()` calls.
-- **Unified online snapshots:** `sync_and_snapshot()` pins a `ReadView` at the new committed LSN, stages each shard under a short read lock (dropping the lock before CRC or disk I/O), releases the view before `fdatasync` + atomic `rename` + `sync_dir`, and cleans up obsolete WAL and snapshot files only after the new snapshot is durable.
+**Think of `ramdb` as a concurrent `HashMap` with a write-ahead log, MVCC snapshots, and crash recovery** — embedded like SQLite or `redb`, RAM-resident like Redis, and built for millions of durable writes per second without LSM compaction stalls.
 
-## Origin & Lineage
+## What It's For
 
-`ramdb` builds on the RAM-resident persistent storage engine originally created in C++ by the [Thruput (`hogd`)](https://github.com/thruputchain/hogd) team — initially co-authored by [Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah), with major contributions from Stutsman, [Geoffrey Ramseyer](https://www.scs.stanford.edu/~geoff/), and the broader Thruput engineering team.
+`ramdb` fits services whose active state fits in RAM (on one machine or sharded across several) and that need in-memory speed with strict crash durability — without compaction pauses, page-cache churn, or a separate database cluster.
 
-Its design draws on a decade of systems and database research across several influential storage systems:
+Typical workloads:
 
-- **RAMCloud** (Stanford — *Fast Crash Recovery in RAMCloud*, SOSP '11; *Log-structured Memory for DRAM-based Storage*, Rumble et al., FAST '14; *The RAMCloud Storage System*, ACM TOCS 2015, [DOI 10.1145/2806887](https://doi.org/10.1145/2806887)): keeping all live state in DRAM, using SSD solely as a recovery log, locating items via a partitioned hash table, and recovering by streaming snapshots and logs back into memory.
-- **Deuteronomy** (Microsoft Research — *High Performance Transactions in Deuteronomy*, CIDR '15; *Multi-version Range Concurrency Control in Deuteronomy*, VLDB '16): cleanly separating storage and indexing from transaction management so the storage engine stays transaction-agnostic while supporting multi-version reads.
-- **Rocksteady, Splinter, and SolarDB** (University of Utah — SOSP '17, OSDI '18, USENIX ATC '18 / ACM TOS '19): low-latency multi-core in-memory key-value stores, fast state migration, and log-structured storage designs that eliminate software serialization bottlenecks on fast hardware.
-- **Epoch-based group commit and zero-2PC sharding:** batching parallel mutations into single-sync epochs (following *Silo*, Tu et al., SOSP '13) and using log truncation rollback (`open_truncate` + `min_retained_lsn`) so partitioned clusters with an external block log can recover without two-phase commit.
+- **Ledgers, clearing, and accounting engines:** millions of durable balance updates per second, with `ReadView` providing consistent multi-key reads (for example, balance conservation) while new batches commit ([`examples/ledger.rs`](examples/ledger.rs)).
+- **Deterministic state machines and consensus / blockchain execution:** apply a block of mutations in parallel, commit with one `fdatasync`, serve concurrent committed reads to RPC/indexers, and roll back cleanly on reorgs or partial shard crashes via `open_truncate`.
+- **Order books, matching engines, and risk / position state:** sub-microsecond in-memory lookups with batched WAL durability and fast snapshot recovery on restart.
+- **High-throughput counters, rate limiters, routing tables, and game-server state:** point-lookup state that outgrows an in-memory map because it must survive restarts and serve heavy concurrent reads without Redis network hops or compaction spikes.
+- **Custom stateful servers and sharded daemons:** pair `ramdb` with a thin group-commit loop ([`examples/group_commit.rs`](examples/group_commit.rs)) or the included `ramdb-shard` layer ([`sharded/`](sharded/)) to build a durable, horizontally sharded key-value service without two-phase commit.
 
-[Thruput](https://github.com/thruputchain/hogd) needed a deterministic state engine capable of sustaining millions of durable point updates per second and hundreds of millions of concurrent reads per second without LSM-tree compaction stalls or Merkle-trie write amplification. Extracting that core into a standalone Rust crate revealed a broadly useful primitive beyond blockchain execution — any RAM-resident state machine, order book, ledger, or sharded service that wants fast batched durability, consistent point-in-time reads (`ReadView`), and simple crash recovery without a heavy dependency tree.
+| Compared to… | How `ramdb` differs |
+| --- | --- |
+| **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and stall-free online snapshots. |
+| **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing. |
+| **RocksDB / `redb` / SQLite** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no compaction stalls or write amplification, and zero transitive dependencies. |
 
-## Documentation
-
-- [docs/DESIGN.md](docs/DESIGN.md) — architecture, lock hierarchy, MVCC visibility and GC proof, unified snapshot lifecycle, zero-2PC sharded rollback, and `unsafe` audit.
-- [docs/FORMAT.md](docs/FORMAT.md) — versioned v1 on-disk binary format specification, CRC32C framing, and torn-tail vs corruption recovery rules.
+**When to use something else:** pick RocksDB, SQLite, `redb`, or Postgres if your working set does not fit in RAM, you need ordered range/prefix scans or secondary indexes, or you want interactive multi-statement SQL/ACID transactions out of the box.
 
 ## Quick Start
 
@@ -65,6 +63,32 @@ assert_eq!(view.get(&0u64.to_le_bytes()).as_deref(), Some(b"value".as_slice()));
 let stats = snap.wait()?;
 println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
 ```
+
+## Highlights
+
+- **Minimal dependencies:** the `ramdb` library crate depends only on `libc` (zero transitive dependencies). Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with software fallback), framing, and threading use `std` only.
+- **100% safe map backend:** per-shard open-addressed hash table with 1-byte fingerprint metadata (`ctrl`), single contiguous `key || value` allocation per entry, and descending-LSN MVCC version chains. `unsafe` is limited to POSIX I/O/locking wrappers (`src/os.rs`) and CPU CRC32C intrinsics (`src/crc32c.rs`).
+- **Single-coordinator epochs with parallel workers:** `Epoch<'_>` borrows `&mut Database` and spawns per-worker `Writer` handles (`Send`, `!Sync`). Consuming the epoch with `sync()` or `sync_and_snapshot()` statically guarantees all worker writes finish before WAL heads drain.
+- **Consistent committed reads:** `Reader` serves concurrent single-key reads without a global mutex at the latest durable LSN. `ReadView` pins an exact committed LSN for multi-key atomic reads and scans, isolated from ongoing epochs and subsequent `sync()` calls.
+- **Unified online snapshots:** `sync_and_snapshot()` pins a `ReadView` at the new committed LSN, stages each shard under a short read lock (dropping the lock before CRC or disk I/O), releases the view before `fdatasync` + atomic `rename` + `sync_dir`, and cleans up obsolete WAL and snapshot files only after the new snapshot is durable.
+
+## Origin & Lineage
+
+`ramdb` builds on the RAM-resident persistent storage engine originally created in C++ by the [Thruput (`hogd`)](https://github.com/thruputchain/hogd) team — initially co-authored by [Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah), with major contributions from Stutsman, [Geoffrey Ramseyer](https://www.scs.stanford.edu/~geoff/), and the broader Thruput engineering team.
+
+Its design draws on a decade of systems and database research across several influential storage systems:
+
+- **RAMCloud** (Stanford — *Fast Crash Recovery in RAMCloud*, SOSP '11; *Log-structured Memory for DRAM-based Storage*, Rumble et al., FAST '14; *The RAMCloud Storage System*, ACM TOCS 2015, [DOI 10.1145/2806887](https://doi.org/10.1145/2806887)): keeping all live state in DRAM, using SSD solely as a recovery log, locating items via a partitioned hash table, and recovering by streaming snapshots and logs back into memory.
+- **Deuteronomy** (Microsoft Research — *High Performance Transactions in Deuteronomy*, CIDR '15; *Multi-version Range Concurrency Control in Deuteronomy*, VLDB '16): cleanly separating storage and indexing from transaction management so the storage engine stays transaction-agnostic while supporting multi-version reads.
+- **Rocksteady, Splinter, and SolarDB** (University of Utah — SOSP '17, OSDI '18, USENIX ATC '18 / ACM TOS '19): low-latency multi-core in-memory key-value stores, fast state migration, and log-structured storage designs that eliminate software serialization bottlenecks on fast hardware.
+- **Epoch-based group commit and zero-2PC sharding:** batching parallel mutations into single-sync epochs (following *Silo*, Tu et al., SOSP '13) and using log truncation rollback (`open_truncate` + `min_retained_lsn`) so partitioned clusters with an external block log can recover without two-phase commit.
+
+[Thruput](https://github.com/thruputchain/hogd) needed a deterministic state engine capable of sustaining millions of durable point updates per second and hundreds of millions of concurrent reads per second without LSM-tree compaction stalls or Merkle-trie write amplification. Extracting that core into a standalone Rust crate makes the same storage primitive available to any application that needs it.
+
+## Documentation
+
+- [docs/DESIGN.md](docs/DESIGN.md) — architecture, lock hierarchy, MVCC visibility and GC proof, unified snapshot lifecycle, zero-2PC sharded rollback, and `unsafe` audit.
+- [docs/FORMAT.md](docs/FORMAT.md) — versioned v1 on-disk binary format specification, CRC32C framing, and torn-tail vs corruption recovery rules.
 
 ## Architecture
 
