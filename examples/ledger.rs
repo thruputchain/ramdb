@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use ramdb::{Config, Database, SnapshotHandle};
 
@@ -16,6 +16,7 @@ const INITIAL_BALANCE: u64 = 10_000;
 const TOTAL_SUPPLY: u64 = (ACCOUNTS as u64) * INITIAL_BALANCE;
 const WORKERS: usize = 4;
 const BLOCKS: u64 = 40;
+const HISTORICAL_LSN: u64 = 20;
 
 fn account_key(id: usize) -> [u8; 8] {
     (id as u64).to_le_bytes()
@@ -44,13 +45,40 @@ impl Drop for TempDir {
     }
 }
 
+/// Ensures concurrent auditor threads are always signaled and joined, even on early `?`.
+struct AuditorGuard {
+    stop: Arc<AtomicBool>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl AuditorGuard {
+    fn stop_and_join(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for h in self.handles.drain(..) {
+            h.join().unwrap();
+        }
+    }
+}
+
+impl Drop for AuditorGuard {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
 fn main() -> ramdb::Result<()> {
     let dir = TempDir::new("ledger");
     let cfg = Config {
         initial_buckets: 2048,
         lock_shards: 64,
         write_heads: 8,
-        collect_sync_stats: true,
+        // Pin retention at HISTORICAL_LSN so later snapshots (e.g. LSN 30) cannot delete
+        // the WAL/snapshot chain needed by `Database::open_at_lsn(..., 20)` below.
+        min_retained_lsn: Some(HISTORICAL_LSN),
         ..Config::default()
     };
 
@@ -95,6 +123,10 @@ fn main() -> ramdb::Result<()> {
             }
         }));
     }
+    let auditors = AuditorGuard {
+        stop,
+        handles: reader_handles,
+    };
 
     // Apply blocks in parallel across disjoint account partitions.
     let mut inflight_snap: Option<SnapshotHandle> = None;
@@ -120,23 +152,36 @@ fn main() -> ramdb::Result<()> {
             }
         }
 
+        // Wait for any previous async snapshot BEFORE opening the next Epoch so a
+        // recoverable snapshot error can never drop a dirty Epoch and poison `Database`.
+        let want_snapshot = block % 15 == 0;
+        if want_snapshot && let Some(prev) = inflight_snap.take() {
+            prev.wait()?;
+        }
+
         let epoch = db.begin_epoch();
+        let mut worker_errs: Vec<Option<ramdb::Error>> = (0..WORKERS).map(|_| None).collect();
         thread::scope(|s| {
-            for worker_updates in &updates {
+            for (worker_updates, err_slot) in updates.iter().zip(worker_errs.iter_mut()) {
                 let mut writer = epoch.writer();
                 s.spawn(move || {
                     for &(id, bal) in worker_updates {
-                        writer.put(&account_key(id), &encode_balance(bal)).unwrap();
+                        if let Err(e) = writer.put(&account_key(id), &encode_balance(bal)) {
+                            *err_slot = Some(e);
+                            return;
+                        }
                     }
                 });
             }
         });
+        if let Some(err) = worker_errs.into_iter().flatten().next() {
+            // Dropping a dirty Epoch poisons `db` (fail-stop) so partial updates never commit.
+            drop(epoch);
+            return Err(err);
+        }
 
         // Take an online snapshot every 15 blocks while writes continue on subsequent blocks.
-        let lsn = if block % 15 == 0 {
-            if let Some(prev) = inflight_snap.take() {
-                prev.wait()?;
-            }
+        let lsn = if want_snapshot {
             let (lsn, handle) = epoch.sync_and_snapshot()?;
             inflight_snap = Some(handle);
             lsn
@@ -145,7 +190,7 @@ fn main() -> ramdb::Result<()> {
         };
         assert_eq!(lsn, block);
 
-        if block == 20 {
+        if block == HISTORICAL_LSN {
             block20_balances = balances.clone();
         }
     }
@@ -158,10 +203,7 @@ fn main() -> ramdb::Result<()> {
         );
     }
 
-    stop.store(true, Ordering::Relaxed);
-    for h in reader_handles {
-        h.join().unwrap();
-    }
+    auditors.stop_and_join();
 
     let db_stats = db.stats();
     println!(
@@ -174,13 +216,15 @@ fn main() -> ramdb::Result<()> {
     drop(db);
 
     // Historical point-in-time read at block 20 (read-only, does not mutate files).
-    let ro = Database::open_at_lsn(&dir.0, 20, cfg.clone())?;
-    assert_eq!(ro.loaded_lsn(), 20);
+    let ro = Database::open_at_lsn(&dir.0, HISTORICAL_LSN, cfg.clone())?;
+    assert_eq!(ro.loaded_lsn(), HISTORICAL_LSN);
     for (id, &expected) in block20_balances.iter().enumerate() {
         let got = decode_balance(&ro.get(&account_key(id)).unwrap());
         assert_eq!(got, expected);
     }
-    println!("open_at_lsn(20) verified exact historical state for all {ACCOUNTS} accounts");
+    println!(
+        "open_at_lsn({HISTORICAL_LSN}) verified exact historical state for all {ACCOUNTS} accounts"
+    );
 
     // Full reopen at latest LSN.
     let reopened = Database::open(&dir.0, cfg)?;
