@@ -253,9 +253,67 @@ fn read_status(c: &mut Cursor<'_>) -> io::Result<ShardStatus> {
     })
 }
 
+fn checked_payload_add(acc: usize, add: usize) -> io::Result<usize> {
+    let next = acc
+        .checked_add(add)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
+    if next > MAX_FRAME_BYTES - 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "frame exceeds MAX_FRAME_BYTES ({} > {MAX_FRAME_BYTES})",
+                next + 1
+            ),
+        ));
+    }
+    Ok(next)
+}
+
+fn checked_u32_len(len: usize) -> io::Result<u32> {
+    u32::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "field length exceeds u32::MAX"))
+}
+
 /// Encode a `Request` to bytes (returns error if it exceeds `MAX_FRAME_BYTES`).
 pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
-    let mut buf = Vec::new();
+    let payload_len = match req {
+        Request::Probe => 0usize,
+        Request::Hello { .. } => 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8,
+        Request::ApplyBlock { ops, .. } => {
+            let _ = checked_u32_len(ops.len())?;
+            let mut len = 8 + 1 + 4;
+            for op in ops {
+                match op {
+                    WriteOp::Put { key, value } => {
+                        let _ = checked_u32_len(key.len())?;
+                        let _ = checked_u32_len(value.len())?;
+                        len = checked_payload_add(len, 1 + 4)?;
+                        len = checked_payload_add(len, key.len())?;
+                        len = checked_payload_add(len, 4)?;
+                        len = checked_payload_add(len, value.len())?;
+                    }
+                    WriteOp::Remove { key } => {
+                        let _ = checked_u32_len(key.len())?;
+                        len = checked_payload_add(len, 1 + 4)?;
+                        len = checked_payload_add(len, key.len())?;
+                    }
+                }
+            }
+            len
+        }
+        Request::Truncate { .. } => 8,
+        Request::GetAt { keys, .. } => {
+            let _ = checked_u32_len(keys.len())?;
+            let mut len = 8 + 4;
+            for k in keys {
+                let _ = checked_u32_len(k.len())?;
+                len = checked_payload_add(len, 4)?;
+                len = checked_payload_add(len, k.len())?;
+            }
+            len
+        }
+    };
+    let mut buf = Vec::with_capacity(payload_len);
     let ty = match req {
         Request::Probe => MsgType::Probe,
         Request::Hello {
@@ -281,11 +339,9 @@ pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
             force_snapshot,
             ops,
         } => {
-            let count = u32::try_from(ops.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many ops"))?;
             buf.extend_from_slice(&expected_lsn.to_le_bytes());
             buf.push(u8::from(*force_snapshot));
-            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
             for op in ops {
                 match op {
                     WriteOp::Put { key, value } => {
@@ -309,10 +365,8 @@ pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
             MsgType::Truncate
         }
         Request::GetAt { lsn, keys } => {
-            let count = u32::try_from(keys.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many keys"))?;
             buf.extend_from_slice(&lsn.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
             for k in keys {
                 buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
                 buf.extend_from_slice(k);
@@ -320,6 +374,7 @@ pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
             MsgType::GetAt
         }
     };
+    debug_assert_eq!(buf.len(), payload_len);
     encode_frame(w, ty, &buf)
 }
 
@@ -420,7 +475,31 @@ pub fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Request>> {
 
 /// Write a `Response` frame (checks `MAX_FRAME_BYTES`).
 pub fn write_response<W: Write>(w: &mut W, resp: &Response) -> io::Result<()> {
-    let mut buf = Vec::new();
+    let payload_len = match resp {
+        Response::ProbeOk(_) | Response::HelloOk(_) => 64 + 8 + 8 + 8,
+        Response::ApplyOk { .. } => 8,
+        Response::TruncateOk { .. } => 16,
+        Response::GetAtOk { values } => {
+            let _ = checked_u32_len(values.len())?;
+            let mut len = 4usize;
+            for v in values {
+                match v {
+                    None => len = checked_payload_add(len, 1)?,
+                    Some(bytes) => {
+                        let _ = checked_u32_len(bytes.len())?;
+                        len = checked_payload_add(len, 1 + 4)?;
+                        len = checked_payload_add(len, bytes.len())?;
+                    }
+                }
+            }
+            len
+        }
+        Response::Err { message, .. } => {
+            let _ = checked_u32_len(message.len())?;
+            checked_payload_add(1 + 4, message.len())?
+        }
+    };
+    let mut buf = Vec::with_capacity(payload_len);
     let ty = match resp {
         Response::ProbeOk(st) => {
             push_status(&mut buf, st);
@@ -443,9 +522,7 @@ pub fn write_response<W: Write>(w: &mut W, resp: &Response) -> io::Result<()> {
             MsgType::TruncateOk
         }
         Response::GetAtOk { values } => {
-            let count = u32::try_from(values.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many values"))?;
-            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&(values.len() as u32).to_le_bytes());
             for v in values {
                 match v {
                     None => buf.push(0),
@@ -466,6 +543,7 @@ pub fn write_response<W: Write>(w: &mut W, resp: &Response) -> io::Result<()> {
             MsgType::Err
         }
     };
+    debug_assert_eq!(buf.len(), payload_len);
     encode_frame(w, ty, &buf)
 }
 

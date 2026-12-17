@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ramdb::{Config, Database, SnapshotWriter};
 
@@ -25,6 +26,7 @@ use crate::meta::{
 };
 
 const DB_SUBDIR: &str = "db";
+static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Resolve a path that may contain non-existent suffixes while preserving OS symlink semantics
 /// for `..`: every existing component is canonicalized BEFORE applying a subsequent `..`, so
@@ -207,8 +209,8 @@ pub fn reshard_offline(
     }
 
     // Load and validate all M source SHARD_META files (must cover 0..M with matching identity).
-    let mut src_metas = Vec::with_capacity(source_roots.len());
-    for src in source_roots {
+    let mut src_metas = Vec::with_capacity(source_canons.len());
+    for src in &source_canons {
         src_metas.push(ShardMeta::load(src)?);
     }
     let base = src_metas[0];
@@ -283,7 +285,7 @@ pub fn reshard_offline(
     // total item count + order-independent XOR content digest.
     let mut exported_items = 0u64;
     let mut exported_digest = 0u64;
-    for (src_root, src_meta) in source_roots.iter().zip(src_metas.iter()) {
+    for (src_root, src_meta) in source_canons.iter().zip(src_metas.iter()) {
         let ro = Database::open_at_lsn(src_root.join(DB_SUBDIR), target_lsn, db_cfg.clone())
             .map_err(|e| {
                 io::Error::other(format!(
@@ -381,8 +383,11 @@ pub fn reshard_offline(
     // operators must still gate cutover on `reshard_offline` returning `Ok` and the presence
     // of `GENERATION_MANIFEST`.
     create_dir_all_durable(manifest_dir)?;
-    let manifest_tmp =
-        manifest_dir.join(format!("__GENERATION_MANIFEST.{}.tmp", std::process::id()));
+    let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let manifest_tmp = manifest_dir.join(format!(
+        "__GENERATION_MANIFEST.{}.{seq}.tmp",
+        std::process::id()
+    ));
     let manifest_body = format!(
         "cluster_id={}\ntopology_gen={}\nlsn={}\nnum_shards={}\nseed_k0={}\nseed_k1={}\nprefix_len={}\nitems={}\ndigest={:#018x}\n",
         base.cluster_id,
@@ -395,14 +400,14 @@ pub fn reshard_offline(
         verified_items,
         verified_digest,
     );
-    let write_res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&manifest_tmp)?;
-        f.write_all(manifest_body.as_bytes())?;
-        f.sync_all()
-    })();
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&manifest_tmp)?;
+    let write_res = tmp_file
+        .write_all(manifest_body.as_bytes())
+        .and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&manifest_tmp);
         return Err(e);

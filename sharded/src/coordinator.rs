@@ -17,9 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::meta::{PartitionConfig, ShardMeta};
-use crate::proto::{
-    ErrorCode, Request, Response, ShardStatus, WriteOp, read_response, write_request,
-};
+use crate::proto::{ErrorCode, Request, Response, WriteOp, read_response, write_request};
 
 /// Cluster topology and endpoint configuration for a [`Coordinator`].
 #[derive(Clone, Debug)]
@@ -84,12 +82,50 @@ impl ShardConn {
     }
 }
 
+/// Run `f(conn, arg)` across all shard connections in parallel using scoped threads, falling
+/// back to inline execution on the caller thread for any worker whose OS thread spawn fails.
+fn fanout_conns<A, R, F>(conns: &mut [ShardConn], args: Vec<A>, f: F) -> Vec<R>
+where
+    A: Send,
+    R: Send,
+    F: Fn(&mut ShardConn, A) -> R + Sync,
+{
+    debug_assert_eq!(conns.len(), args.len());
+    let mut arg_slots: Vec<Option<A>> = args.into_iter().map(Some).collect();
+    let mut results: Vec<Option<R>> = (0..conns.len()).map(|_| None).collect();
+    let f_ref = &f;
+    thread::scope(|s| {
+        for ((conn, arg_slot), slot) in conns
+            .iter_mut()
+            .zip(arg_slots.iter_mut())
+            .zip(results.iter_mut())
+        {
+            let _ = thread::Builder::new().spawn_scoped(s, move || {
+                let arg = arg_slot.take().unwrap();
+                *slot = Some(f_ref(conn, arg));
+            });
+        }
+    });
+    for ((conn, arg_slot), slot) in conns
+        .iter_mut()
+        .zip(arg_slots.iter_mut())
+        .zip(results.iter_mut())
+    {
+        if slot.is_none() {
+            let arg = arg_slot.take().unwrap();
+            *slot = Some(f(conn, arg));
+        }
+    }
+    results.into_iter().map(Option::unwrap).collect()
+}
+
 /// Active coordinator holding exclusive fenced writer sessions across all `N` shards.
 pub struct Coordinator {
     cfg: ClusterConfig,
     conns: Vec<ShardConn>,
     coordinator_epoch: u64,
     confirmed_lsn: u64,
+    tainted: bool,
 }
 
 impl Coordinator {
@@ -120,30 +156,26 @@ impl Coordinator {
         }
 
         // Phase 1: Read-only Probe across all N shards to verify identity and find max epoch.
-        let mut probed: Vec<Option<io::Result<ShardStatus>>> =
-            (0..conns.len()).map(|_| None).collect();
-        thread::scope(|s| {
-            for (conn, slot) in conns.iter_mut().zip(probed.iter_mut()) {
-                s.spawn(move || {
-                    *slot = Some(match conn.rpc(&Request::Probe) {
-                        Ok(Response::ProbeOk(st)) => Ok(st),
-                        Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
-                            "shard {} Probe error ({code:?}): {message}",
-                            conn.shard_id
-                        ))),
-                        Ok(other) => Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unexpected Probe response: {other:?}"),
-                        )),
-                        Err(e) => Err(e),
-                    });
-                });
-            }
-        });
+        let probed = fanout_conns(
+            &mut conns,
+            vec![(); cfg.endpoints.len()],
+            |conn, ()| match conn.rpc(&Request::Probe) {
+                Ok(Response::ProbeOk(st)) => Ok(st),
+                Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
+                    "shard {} Probe error ({code:?}): {message}",
+                    conn.shard_id
+                ))),
+                Ok(other) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected Probe response: {other:?}"),
+                )),
+                Err(e) => Err(e),
+            },
+        );
 
         let mut max_epoch = 0u64;
         for (idx, res) in probed.into_iter().enumerate() {
-            let st = res.unwrap()?;
+            let st = res?;
             let expected = ShardMeta {
                 cluster_id: cfg.cluster_id,
                 shard_id: idx as u32,
@@ -170,38 +202,32 @@ impl Coordinator {
         let new_epoch = max_epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("coordinator_epoch overflow"))?;
-        let mut fenced: Vec<Option<io::Result<ShardStatus>>> =
-            (0..conns.len()).map(|_| None).collect();
-        thread::scope(|s| {
-            for (conn, slot) in conns.iter_mut().zip(fenced.iter_mut()) {
-                let req = Request::Hello {
-                    cluster_id: cfg.cluster_id,
-                    shard_id: conn.shard_id,
-                    num_shards,
-                    topology_gen: cfg.topology_gen,
-                    partition: cfg.partition,
-                    coordinator_epoch: new_epoch,
-                };
-                s.spawn(move || {
-                    *slot = Some(match conn.rpc(&req) {
-                        Ok(Response::HelloOk(st)) => Ok(st),
-                        Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
-                            "shard {} Hello error ({code:?}): {message}",
-                            conn.shard_id
-                        ))),
-                        Ok(other) => Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unexpected Hello response: {other:?}"),
-                        )),
-                        Err(e) => Err(e),
-                    });
-                });
+        let fenced = fanout_conns(&mut conns, vec![(); cfg.endpoints.len()], |conn, ()| {
+            let req = Request::Hello {
+                cluster_id: cfg.cluster_id,
+                shard_id: conn.shard_id,
+                num_shards,
+                topology_gen: cfg.topology_gen,
+                partition: cfg.partition,
+                coordinator_epoch: new_epoch,
+            };
+            match conn.rpc(&req) {
+                Ok(Response::HelloOk(st)) => Ok(st),
+                Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
+                    "shard {} Hello error ({code:?}): {message}",
+                    conn.shard_id
+                ))),
+                Ok(other) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected Hello response: {other:?}"),
+                )),
+                Err(e) => Err(e),
             }
         });
 
         let mut statuses = Vec::with_capacity(conns.len());
         for res in fenced {
-            statuses.push(res.unwrap()?);
+            statuses.push(res?);
         }
 
         // Phase 3: Check height skew <= 1 and verify rollback floor on every ahead shard.
@@ -228,52 +254,35 @@ impl Coordinator {
         }
 
         // Phase 4: Truncate any 1-block-ahead shards in parallel to `common_lsn`.
-        let mut trunc_results: Vec<Option<io::Result<()>>> =
-            (0..conns.len()).map(|_| None).collect();
-        thread::scope(|s| {
-            for ((conn, st), slot) in conns
-                .iter_mut()
-                .zip(statuses.iter())
-                .zip(trunc_results.iter_mut())
-            {
-                if st.current_lsn > common_lsn {
-                    s.spawn(move || {
-                        *slot = Some(
-                            match conn.rpc(&Request::Truncate {
-                                target_lsn: common_lsn,
-                            }) {
-                                Ok(Response::TruncateOk { current_lsn, .. })
-                                    if current_lsn == common_lsn =>
-                                {
-                                    Ok(())
-                                }
-                                Ok(Response::TruncateOk { current_lsn, .. }) => {
-                                    Err(io::Error::other(format!(
-                                        "shard {} truncated to unexpected lsn {current_lsn}",
-                                        conn.shard_id
-                                    )))
-                                }
-                                Ok(Response::Err { code, message }) => {
-                                    Err(io::Error::other(format!(
-                                        "shard {} Truncate error ({code:?}): {message}",
-                                        conn.shard_id
-                                    )))
-                                }
-                                Ok(other) => Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("unexpected Truncate response: {other:?}"),
-                                )),
-                                Err(e) => Err(e),
-                            },
-                        );
-                    });
-                } else {
-                    *slot = Some(Ok(()));
-                }
+        let needs_trunc: Vec<bool> = statuses
+            .iter()
+            .map(|s| s.current_lsn > common_lsn)
+            .collect();
+        let trunc_results = fanout_conns(&mut conns, needs_trunc, |conn, should_trunc| {
+            if !should_trunc {
+                return Ok(());
+            }
+            match conn.rpc(&Request::Truncate {
+                target_lsn: common_lsn,
+            }) {
+                Ok(Response::TruncateOk { current_lsn, .. }) if current_lsn == common_lsn => Ok(()),
+                Ok(Response::TruncateOk { current_lsn, .. }) => Err(io::Error::other(format!(
+                    "shard {} truncated to unexpected lsn {current_lsn}",
+                    conn.shard_id
+                ))),
+                Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
+                    "shard {} Truncate error ({code:?}): {message}",
+                    conn.shard_id
+                ))),
+                Ok(other) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected Truncate response: {other:?}"),
+                )),
+                Err(e) => Err(e),
             }
         });
         for res in trunc_results {
-            res.unwrap()?;
+            res?;
         }
 
         Ok(Self {
@@ -281,6 +290,7 @@ impl Coordinator {
             conns,
             coordinator_epoch: new_epoch,
             confirmed_lsn: common_lsn,
+            tainted: false,
         })
     }
 
@@ -303,6 +313,12 @@ impl Coordinator {
     /// caller MUST drop this coordinator and run [`Coordinator::connect_and_recover`] to
     /// reconcile heights before attempting another block.
     pub fn commit_block(&mut self, ops: &[WriteOp], force_snapshot: bool) -> io::Result<u64> {
+        if self.tainted {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "coordinator tainted after failed commit_block; drop and run connect_and_recover",
+            ));
+        }
         let num_shards = self.conns.len() as u32;
         let expected_lsn = self.confirmed_lsn;
         let target_lsn = expected_lsn
@@ -318,36 +334,32 @@ impl Coordinator {
             per_shard[sid].push(op.clone());
         }
 
-        let mut results: Vec<Option<io::Result<u64>>> =
-            (0..self.conns.len()).map(|_| None).collect();
-        thread::scope(|s| {
-            for ((conn, shard_ops), slot) in
-                self.conns.iter_mut().zip(per_shard).zip(results.iter_mut())
-            {
-                s.spawn(move || {
-                    let req = Request::ApplyBlock {
-                        expected_lsn,
-                        force_snapshot,
-                        ops: shard_ops,
-                    };
-                    *slot = Some(match conn.rpc(&req) {
-                        Ok(Response::ApplyOk { committed_lsn }) => Ok(committed_lsn),
-                        Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
-                            "shard {} ApplyBlock error ({code:?}): {message}",
-                            conn.shard_id
-                        ))),
-                        Ok(other) => Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unexpected ApplyBlock response: {other:?}"),
-                        )),
-                        Err(e) => Err(e),
-                    });
-                });
+        // Mark tainted before dispatching ApplyBlock; clear only once all N shards confirm
+        // `target_lsn` so a partial failure can never lead to a second divergent commit.
+        self.tainted = true;
+
+        let results = fanout_conns(&mut self.conns, per_shard, |conn, shard_ops| {
+            let req = Request::ApplyBlock {
+                expected_lsn,
+                force_snapshot,
+                ops: shard_ops,
+            };
+            match conn.rpc(&req) {
+                Ok(Response::ApplyOk { committed_lsn }) => Ok(committed_lsn),
+                Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
+                    "shard {} ApplyBlock error ({code:?}): {message}",
+                    conn.shard_id
+                ))),
+                Ok(other) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected ApplyBlock response: {other:?}"),
+                )),
+                Err(e) => Err(e),
             }
         });
 
         for (idx, res) in results.into_iter().enumerate() {
-            let lsn = res.unwrap()?;
+            let lsn = res?;
             if lsn != target_lsn {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -357,6 +369,7 @@ impl Coordinator {
         }
 
         self.confirmed_lsn = target_lsn;
+        self.tainted = false;
         Ok(target_lsn)
     }
 
@@ -379,60 +392,46 @@ impl Coordinator {
         }
 
         let num_shards = self.conns.len() as u32;
-        let mut by_shard: Vec<(Vec<usize>, Vec<Vec<u8>>)> = (0..self.conns.len())
-            .map(|_| (Vec::new(), Vec::new()))
-            .collect();
+        let mut orig_indices_by_shard: Vec<Vec<usize>> = vec![Vec::new(); self.conns.len()];
+        let mut keys_by_shard: Vec<Vec<Vec<u8>>> = vec![Vec::new(); self.conns.len()];
         for (orig_idx, key) in keys.iter().enumerate() {
             let sid = self.cfg.partition.shard_for(key, num_shards) as usize;
-            by_shard[sid].0.push(orig_idx);
-            by_shard[sid].1.push(key.clone());
+            orig_indices_by_shard[sid].push(orig_idx);
+            keys_by_shard[sid].push(key.clone());
         }
 
-        type ShardValues = Vec<Option<Vec<u8>>>;
-        let mut results: Vec<Option<io::Result<ShardValues>>> =
-            (0..self.conns.len()).map(|_| None).collect();
-        thread::scope(|s| {
-            for ((conn, (_, shard_keys)), slot) in self
-                .conns
-                .iter_mut()
-                .zip(by_shard.iter())
-                .zip(results.iter_mut())
-            {
-                if shard_keys.is_empty() {
-                    *slot = Some(Ok(Vec::new()));
-                    continue;
-                }
-                s.spawn(move || {
-                    let req = Request::GetAt {
-                        lsn,
-                        keys: shard_keys.clone(),
-                    };
-                    *slot = Some(match conn.rpc(&req) {
-                        Ok(Response::GetAtOk { values }) => Ok(values),
-                        Ok(Response::Err {
-                            code: ErrorCode::ViewExpired,
-                            message,
-                        }) => Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("shard {} view expired: {message}", conn.shard_id),
-                        )),
-                        Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
-                            "shard {} GetAt error ({code:?}): {message}",
-                            conn.shard_id
-                        ))),
-                        Ok(other) => Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unexpected GetAt response: {other:?}"),
-                        )),
-                        Err(e) => Err(e),
-                    });
-                });
+        let results = fanout_conns(&mut self.conns, keys_by_shard, |conn, shard_keys| {
+            if shard_keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let req = Request::GetAt {
+                lsn,
+                keys: shard_keys,
+            };
+            match conn.rpc(&req) {
+                Ok(Response::GetAtOk { values }) => Ok(values),
+                Ok(Response::Err {
+                    code: ErrorCode::ViewExpired,
+                    message,
+                }) => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("shard {} view expired: {message}", conn.shard_id),
+                )),
+                Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
+                    "shard {} GetAt error ({code:?}): {message}",
+                    conn.shard_id
+                ))),
+                Ok(other) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected GetAt response: {other:?}"),
+                )),
+                Err(e) => Err(e),
             }
         });
 
         let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
-        for ((orig_indices, _), res) in by_shard.into_iter().zip(results) {
-            let vals = res.unwrap()?;
+        for (orig_indices, res) in orig_indices_by_shard.into_iter().zip(results) {
+            let vals = res?;
             if vals.len() != orig_indices.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

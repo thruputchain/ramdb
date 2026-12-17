@@ -413,24 +413,46 @@ impl ServerInner {
                         buckets[(h % (workers as u64)) as usize].push(idx);
                     }
                     let mut errs: Vec<Option<ramdb::Error>> = (0..workers).map(|_| None).collect();
+                    let mut unspawned_buckets: Vec<usize> = Vec::new();
                     let ops_ref = &ops;
                     thread::scope(|s| {
-                        for (bucket, err_slot) in buckets.iter().zip(errs.iter_mut()) {
+                        for (b_idx, (bucket, err_slot)) in
+                            buckets.iter().zip(errs.iter_mut()).enumerate()
+                        {
                             let mut writer = epoch.writer();
-                            s.spawn(move || {
-                                for &idx in bucket {
-                                    let r = match &ops_ref[idx] {
-                                        WriteOp::Put { key, value } => writer.put(key, value),
-                                        WriteOp::Remove { key } => writer.remove(key),
-                                    };
-                                    if let Err(e) = r {
-                                        *err_slot = Some(e);
-                                        return;
+                            if thread::Builder::new()
+                                .spawn_scoped(s, move || {
+                                    for &idx in bucket {
+                                        let r = match &ops_ref[idx] {
+                                            WriteOp::Put { key, value } => writer.put(key, value),
+                                            WriteOp::Remove { key } => writer.remove(key),
+                                        };
+                                        if let Err(e) = r {
+                                            *err_slot = Some(e);
+                                            return;
+                                        }
                                     }
-                                }
-                            });
+                                })
+                                .is_err()
+                            {
+                                unspawned_buckets.push(b_idx);
+                            }
                         }
                     });
+                    // Run any unspawned bucket inline if OS thread creation hit EAGAIN.
+                    for b_idx in unspawned_buckets {
+                        let mut writer = epoch.writer();
+                        for &idx in &buckets[b_idx] {
+                            let r = match &ops[idx] {
+                                WriteOp::Put { key, value } => writer.put(key, value),
+                                WriteOp::Remove { key } => writer.remove(key),
+                            };
+                            if let Err(e) = r {
+                                errs[b_idx] = Some(e);
+                                break;
+                            }
+                        }
+                    }
                     errs.into_iter().flatten().next()
                 };
 

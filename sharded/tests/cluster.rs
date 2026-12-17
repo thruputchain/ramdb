@@ -897,3 +897,118 @@ fn refuses_interrupted_reshard_and_enforces_shard_root_lock_and_path_checks() {
     assert!(reshard_offline(&src_dirs, &dst_dirs, &src_dirs[0], 0, None, &db_cfg()).is_err());
     assert!(!dst_dirs[0].exists());
 }
+
+#[test]
+fn tainted_coordinator_rejects_second_commit_after_partial_failure() {
+    let dir = TempDir::new("tainted-coord");
+    let shard_dirs = init_cluster(dir.path(), 2, 0, PART);
+    let srvs = start_cluster(&shard_dirs, 8);
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+
+    // Find one key belonging to shard 0 and one belonging to shard 1.
+    let key_s0 = (0u64..1000)
+        .map(|i| format!("k{i}").into_bytes())
+        .find(|k| PART.shard_for(k, 2) == 0)
+        .unwrap();
+    let key_s1 = (0u64..1000)
+        .map(|i| format!("k{i}").into_bytes())
+        .find(|k| PART.shard_for(k, 2) == 1)
+        .unwrap();
+
+    // Block 0 succeeds across both shards (LSN 1).
+    assert_eq!(
+        coord
+            .commit_block(
+                &[
+                    WriteOp::Put {
+                        key: key_s0.clone(),
+                        value: b"v1_s0".to_vec(),
+                    },
+                    WriteOp::Put {
+                        key: key_s1.clone(),
+                        value: b"v1_s1".to_vec(),
+                    },
+                ],
+                false,
+            )
+            .unwrap(),
+        1
+    );
+
+    // Block 1: shard 0 gets a valid write (commits LSN 2), while shard 1 receives an oversized
+    // value (> default 64 KiB max_item_bytes) and rejects with ErrorCode::Invalid (a protocol
+    // error, NOT a transport error, so neither TCP stream is broken).
+    let err = coord
+        .commit_block(
+            &[
+                WriteOp::Put {
+                    key: key_s0.clone(),
+                    value: b"v2_s0".to_vec(),
+                },
+                WriteOp::Put {
+                    key: key_s1.clone(),
+                    value: vec![b'x'; 70 * 1024],
+                },
+            ],
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Invalid"),
+        "expected shard 1 Invalid error, got: {err}"
+    );
+
+    // A second commit_block on the same coordinator MUST fail immediately because it is tainted,
+    // preventing shard 1 from committing a divergent block at LSN 2 while shard 0 is already at 2.
+    let err2 = coord
+        .commit_block(
+            &[WriteOp::Put {
+                key: key_s1.clone(),
+                value: b"divergent_s1".to_vec(),
+            }],
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+    assert!(
+        err2.to_string().contains("tainted"),
+        "expected tainted error, got: {err2}"
+    );
+
+    // Reconnecting via connect_and_recover rolls shard 0 back from 2 -> 1 cleanly.
+    drop(coord);
+    let mut coord2 = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    assert_eq!(coord2.confirmed_lsn(), 1);
+    assert_eq!(
+        coord2
+            .get_multi_at(1, &[key_s0.clone(), key_s1.clone()])
+            .unwrap(),
+        vec![Some(b"v1_s0".to_vec()), Some(b"v1_s1".to_vec())]
+    );
+}
+
+#[test]
+fn proto_rejects_oversized_frames_before_encoding() {
+    use ramdb_shard::proto::{MAX_FRAME_BYTES, write_request};
+
+    let mut sink = Vec::new();
+    let huge = vec![0u8; MAX_FRAME_BYTES];
+    let req = Request::ApplyBlock {
+        expected_lsn: 0,
+        force_snapshot: false,
+        ops: vec![WriteOp::Put {
+            key: b"k".to_vec(),
+            value: huge.clone(),
+        }],
+    };
+    let err = write_request(&mut sink, &req).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(sink.is_empty());
+
+    let resp = Response::GetAtOk {
+        values: vec![Some(huge)],
+    };
+    let err2 = write_response(&mut sink, &resp).unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
+    assert!(sink.is_empty());
+}
