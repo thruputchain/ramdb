@@ -1,0 +1,800 @@
+//! Multi-connection TCP shard daemon (`ShardServer`) owning one `ramdb::Database`.
+//!
+//! Safety invariants:
+//! - Explicit initialization (`init_shard`) is separate from opening (`ShardServer::open`);
+//!   a missing or wiped shard directory fails loudly instead of creating an empty DB.
+//! - All `Probe`, `Hello`, `ApplyBlock`, and `Truncate` operations serialize through a single
+//!   `WriterState` mutex so fencing, LSN reporting, and rollback never race admitted writes.
+//! - `Hello` atomically persists `coordinator_epoch` to `SHARD_META` before acknowledging and
+//!   binds write authority to the winning TCP connection (`session_id`).
+//! - `ApplyBlock` validates every operation before calling `db.begin_epoch()`, installs
+//!   `min_retained_lsn = Some(expected_lsn)` before syncing, and fail-stops on any partial or
+//!   WAL error so an abandoned uncommitted epoch can never contaminate a later commit.
+//! - `Truncate` drains all active `GetAt` readers, drops `Database` (waiting for any active
+//!   snapshot and releasing `LOCK`), reopens via `Database::open_truncate`, and re-seeds the
+//!   `ReadView` ring.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{self, BufReader, BufWriter};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use ramdb::{Config, Database, ReadView, SnapshotHandle, format::item_fits};
+
+use crate::meta::{ShardMeta, ShardRootLock, create_dir_all_durable, siphash24, sync_dir};
+use crate::proto::{
+    ErrorCode, MAX_FRAME_BYTES, Request, Response, ShardStatus, WriteOp, read_request,
+    write_response,
+};
+
+const DB_SUBDIR: &str = "db";
+
+/// Explicitly initialize a brand-new shard root directory at LSN 0.
+///
+/// Fails if `shard_root` already contains `SHARD_META` or `db/`.
+pub fn init_shard(shard_root: impl AsRef<Path>, meta: ShardMeta, db_cfg: Config) -> io::Result<()> {
+    meta.validate()?;
+    let root = shard_root.as_ref();
+    if root.join(ShardMeta::FILENAME).exists() || root.join(DB_SUBDIR).exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("shard already initialized at {}", root.display()),
+        ));
+    }
+    create_dir_all_durable(root)?;
+    let canon_root = fs::canonicalize(root)?;
+    let _lock = ShardRootLock::acquire(&canon_root)?;
+    if canon_root.join(ShardMeta::FILENAME).exists() || canon_root.join(DB_SUBDIR).exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("shard already initialized at {}", canon_root.display()),
+        ));
+    }
+    let mut cfg = db_cfg;
+    cfg.min_retained_lsn = Some(0);
+    let db = Database::open(canon_root.join(DB_SUBDIR), cfg)
+        .map_err(|e| io::Error::other(format!("ramdb open during init failed: {e}")))?;
+    drop(db);
+    meta.save_atomic(&canon_root)?;
+    sync_dir(&canon_root)?;
+    Ok(())
+}
+
+struct RingState {
+    accepting_reads: bool,
+    in_flight_reads: usize,
+    views: VecDeque<ReadView>,
+    capacity: usize,
+}
+
+struct WriterState {
+    meta: ShardMeta,
+    db: Option<Database>,
+    inflight_snap: Option<SnapshotHandle>,
+    active_session: Option<u64>,
+    last_snapshot_error: Option<String>,
+}
+
+struct ServerInner {
+    shard_root: PathBuf,
+    db_dir: PathBuf,
+    db_cfg: Config,
+    writer: Mutex<WriterState>,
+    ring: Mutex<RingState>,
+    reads_drained_cv: Condvar,
+    active_conns: Mutex<Vec<(u64, TcpStream)>>,
+    next_session_id: AtomicU64,
+    unavailable: AtomicBool,
+    stop: AtomicBool,
+    // Held last so `db` drops before releasing the shard root lock.
+    _root_lock: ShardRootLock,
+}
+
+impl ServerInner {
+    fn open(shard_root: &Path, db_cfg: Config, ring_capacity: usize) -> io::Result<Self> {
+        let canon_root = fs::canonicalize(shard_root)?;
+        if !canon_root.join(ShardMeta::FILENAME).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "missing {} at {}",
+                    ShardMeta::FILENAME,
+                    canon_root.display()
+                ),
+            ));
+        }
+        let root_lock = ShardRootLock::acquire(&canon_root)?;
+        let meta = ShardMeta::load(&canon_root)?;
+        let db_dir = canon_root.join(DB_SUBDIR);
+        if !db_dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing ramdb directory at {}", db_dir.display()),
+            ));
+        }
+
+        // Always open with `min_retained_lsn = Some(0)` so background maintenance never
+        // deletes WALs/snapshots before the coordinator fences and aligns heights.
+        let mut open_cfg = db_cfg.clone();
+        open_cfg.min_retained_lsn = Some(0);
+        let db = Database::open(&db_dir, open_cfg)
+            .map_err(|e| io::Error::other(format!("ramdb open failed: {e}")))?;
+
+        let cap = ring_capacity.max(1);
+        let mut views = VecDeque::with_capacity(cap);
+        views.push_back(db.snapshot());
+
+        Ok(Self {
+            shard_root: canon_root,
+            db_dir,
+            db_cfg,
+            writer: Mutex::new(WriterState {
+                meta,
+                db: Some(db),
+                inflight_snap: None,
+                active_session: None,
+                last_snapshot_error: None,
+            }),
+            ring: Mutex::new(RingState {
+                accepting_reads: true,
+                in_flight_reads: 0,
+                views,
+                capacity: cap,
+            }),
+            reads_drained_cv: Condvar::new(),
+            active_conns: Mutex::new(Vec::new()),
+            next_session_id: AtomicU64::new(1),
+            unavailable: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            _root_lock: root_lock,
+        })
+    }
+
+    fn status_from(st: &WriterState) -> Result<ShardStatus, Response> {
+        let Some(ref db) = st.db else {
+            return Err(Response::Err {
+                code: ErrorCode::Unavailable,
+                message: "shard database unavailable after fatal storage error".into(),
+            });
+        };
+        let s = db.stats();
+        Ok(ShardStatus {
+            meta: st.meta,
+            current_lsn: s.current_lsn,
+            oldest_recoverable_lsn: s.oldest_recoverable_lsn,
+            max_snapshot_end_lsn: s.max_snapshot_end_lsn,
+        })
+    }
+
+    fn push_view(&self, view: ReadView) {
+        let mut ring = self.ring.lock().unwrap();
+        if ring.views.len() >= ring.capacity {
+            ring.views.pop_front();
+        }
+        ring.views.push_back(view);
+    }
+
+    fn reap_finished_snapshot(st: &mut WriterState) {
+        let snap_done = st
+            .db
+            .as_ref()
+            .is_some_and(|db| !db.stats().snapshot_in_progress);
+        if snap_done && let Some(prev) = st.inflight_snap.take() {
+            Self::reap_snapshot(st, prev);
+        }
+    }
+
+    fn reap_snapshot(st: &mut WriterState, handle: SnapshotHandle) {
+        match handle.wait() {
+            Ok(_) => {
+                st.last_snapshot_error = None;
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                eprintln!(
+                    "shard {} background snapshot failed: {msg}",
+                    st.meta.shard_id
+                );
+                st.last_snapshot_error = Some(msg);
+            }
+        }
+    }
+
+    fn fail_stop(&self, st: &mut WriterState, reason: String) -> Response {
+        eprintln!("shard {} fail-stop: {reason}", st.meta.shard_id);
+        self.unavailable.store(true, Ordering::SeqCst);
+        {
+            let mut ring = self.ring.lock().unwrap();
+            ring.accepting_reads = false;
+            ring.views.clear();
+        }
+        st.inflight_snap = None;
+        st.db = None;
+        st.active_session = None;
+        Response::Err {
+            code: ErrorCode::Unavailable,
+            message: reason,
+        }
+    }
+
+    fn handle_request(&self, session_id: u64, req: Request) -> Response {
+        match req {
+            Request::Probe => {
+                let st = self.writer.lock().unwrap();
+                match Self::status_from(&st) {
+                    Ok(status) => Response::ProbeOk(status),
+                    Err(e) => e,
+                }
+            }
+            Request::Hello {
+                cluster_id,
+                shard_id,
+                num_shards,
+                topology_gen,
+                partition,
+                coordinator_epoch,
+            } => {
+                let mut st = self.writer.lock().unwrap();
+                if st.db.is_none() {
+                    return Response::Err {
+                        code: ErrorCode::Unavailable,
+                        message: "shard database unavailable".into(),
+                    };
+                }
+                let expected = ShardMeta {
+                    cluster_id,
+                    shard_id,
+                    num_shards,
+                    topology_gen,
+                    partition,
+                    coordinator_epoch,
+                };
+                if !st.meta.matches_topology(&expected) {
+                    return Response::Err {
+                        code: ErrorCode::IdentityMismatch,
+                        message: format!(
+                            "topology mismatch: local={:?}, req={:?}",
+                            st.meta, expected
+                        ),
+                    };
+                }
+                if coordinator_epoch == 0 || coordinator_epoch <= st.meta.coordinator_epoch {
+                    return Response::Err {
+                        code: ErrorCode::Fenced,
+                        message: format!(
+                            "stale coordinator_epoch {} <= local {}",
+                            coordinator_epoch, st.meta.coordinator_epoch
+                        ),
+                    };
+                }
+                let mut updated = st.meta;
+                updated.coordinator_epoch = coordinator_epoch;
+                if let Err(e) = updated.save_atomic(&self.shard_root) {
+                    return self.fail_stop(&mut st, format!("failed to persist SHARD_META: {e}"));
+                }
+                st.meta = updated;
+                st.active_session = Some(session_id);
+
+                match Self::status_from(&st) {
+                    Ok(status) => Response::HelloOk(status),
+                    Err(e) => e,
+                }
+            }
+            Request::ApplyBlock {
+                expected_lsn,
+                force_snapshot,
+                ops,
+            } => {
+                let mut st = self.writer.lock().unwrap();
+                if st.active_session != Some(session_id) {
+                    return Response::Err {
+                        code: ErrorCode::Fenced,
+                        message: "connection does not hold active coordinator session".into(),
+                    };
+                }
+                let meta = st.meta;
+                let max_item_bytes = self.db_cfg.max_item_bytes;
+
+                // Validate ALL ops BEFORE calling `begin_epoch` so an invalid request can
+                // never leave abandoned buffered writes in ramdb.
+                for op in &ops {
+                    let (key, val_len) = match op {
+                        WriteOp::Put { key, value } => (key.as_slice(), value.len()),
+                        WriteOp::Remove { key } => (key.as_slice(), 0),
+                    };
+                    if key.is_empty() || !item_fits(key.len(), val_len, max_item_bytes) {
+                        return Response::Err {
+                            code: ErrorCode::Invalid,
+                            message: format!(
+                                "invalid key/value size: key_len={}, val_len={}, max={max_item_bytes}",
+                                key.len(),
+                                val_len
+                            ),
+                        };
+                    }
+                    let target_shard = meta.partition.shard_for(key, meta.num_shards);
+                    if target_shard != meta.shard_id {
+                        return Response::Err {
+                            code: ErrorCode::Invalid,
+                            message: format!(
+                                "misrouted key: belongs to shard {target_shard}, received by shard {}",
+                                meta.shard_id
+                            ),
+                        };
+                    }
+                }
+
+                // Reap any completed previous snapshot handle cleanly without blocking.
+                Self::reap_finished_snapshot(&mut st);
+
+                let Some(ref mut db) = st.db else {
+                    return Response::Err {
+                        code: ErrorCode::Unavailable,
+                        message: "shard database unavailable".into(),
+                    };
+                };
+
+                let cur_lsn = db.stats().current_lsn;
+                if expected_lsn != cur_lsn {
+                    return Response::Err {
+                        code: ErrorCode::LsnMismatch,
+                        message: format!(
+                            "expected_lsn {expected_lsn} != local current_lsn {cur_lsn}"
+                        ),
+                    };
+                }
+
+                // Install confirmed retention floor BEFORE mutating or snapshotting:
+                // because only one block is in flight at a time, receiving block `expected_lsn`
+                // guarantees all shards have already confirmed `expected_lsn`.
+                db.set_min_retained_lsn(Some(expected_lsn));
+
+                // Re-check whether an earlier snapshot completed right before deciding whether
+                // to start a new one so we never overwrite an unreaped SnapshotHandle.
+                let want_snap = if force_snapshot || db.snapshot_recommended() {
+                    if !db.stats().snapshot_in_progress {
+                        if let Some(prev) = st.inflight_snap.take() {
+                            // `db` borrow ends after this branch; wait() is non-blocking here
+                            // because `snapshot_in_progress` is already false.
+                            match prev.wait() {
+                                Ok(_) => st.last_snapshot_error = None,
+                                Err(e) => {
+                                    let msg = format!("{e}");
+                                    eprintln!(
+                                        "shard {} background snapshot failed: {msg}",
+                                        meta.shard_id
+                                    );
+                                    st.last_snapshot_error = Some(msg);
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                let db = st.db.as_mut().unwrap();
+
+                // Apply ops deterministically: if batch is large, shard ops across workers
+                // by key hash so multiple ops on the same key ALWAYS preserve input order.
+                let epoch = db.begin_epoch();
+                let apply_err = if ops.len() < 512 {
+                    let mut err = None;
+                    for op in &ops {
+                        let r = match op {
+                            WriteOp::Put { key, value } => epoch.put(key, value),
+                            WriteOp::Remove { key } => epoch.remove(key),
+                        };
+                        if let Err(e) = r {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                    err
+                } else {
+                    let workers = thread::available_parallelism()
+                        .map(|n| n.get().clamp(2, 8))
+                        .unwrap_or(4);
+                    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); workers];
+                    for (idx, op) in ops.iter().enumerate() {
+                        let k = match op {
+                            WriteOp::Put { key, .. } | WriteOp::Remove { key } => key.as_slice(),
+                        };
+                        let h = siphash24(meta.partition.seed_k0, meta.partition.seed_k1, k);
+                        buckets[(h % (workers as u64)) as usize].push(idx);
+                    }
+                    let mut errs: Vec<Option<ramdb::Error>> = (0..workers).map(|_| None).collect();
+                    let ops_ref = &ops;
+                    thread::scope(|s| {
+                        for (bucket, err_slot) in buckets.iter().zip(errs.iter_mut()) {
+                            let mut writer = epoch.writer();
+                            s.spawn(move || {
+                                for &idx in bucket {
+                                    let r = match &ops_ref[idx] {
+                                        WriteOp::Put { key, value } => writer.put(key, value),
+                                        WriteOp::Remove { key } => writer.remove(key),
+                                    };
+                                    if let Err(e) = r {
+                                        *err_slot = Some(e);
+                                        return;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    errs.into_iter().flatten().next()
+                };
+
+                if let Some(e) = apply_err {
+                    let _ = epoch;
+                    return self.fail_stop(&mut st, format!("epoch write failed: {e}"));
+                }
+
+                let committed_lsn = if want_snap {
+                    match epoch.sync_and_snapshot() {
+                        Ok((lsn, handle)) => {
+                            let view = db.snapshot();
+                            st.inflight_snap = Some(handle);
+                            self.push_view(view);
+                            lsn
+                        }
+                        Err(e) => {
+                            return self
+                                .fail_stop(&mut st, format!("sync_and_snapshot failed: {e}"));
+                        }
+                    }
+                } else {
+                    match epoch.sync() {
+                        Ok(lsn) => {
+                            let view = db.snapshot();
+                            self.push_view(view);
+                            lsn
+                        }
+                        Err(e) => {
+                            return self.fail_stop(&mut st, format!("sync failed: {e}"));
+                        }
+                    }
+                };
+
+                Response::ApplyOk { committed_lsn }
+            }
+            Request::Truncate { target_lsn } => {
+                let mut st = self.writer.lock().unwrap();
+                if st.active_session != Some(session_id) {
+                    return Response::Err {
+                        code: ErrorCode::Fenced,
+                        message: "connection does not hold active coordinator session".into(),
+                    };
+                }
+                let Some(ref db) = st.db else {
+                    return Response::Err {
+                        code: ErrorCode::Unavailable,
+                        message: "shard database unavailable".into(),
+                    };
+                };
+                let cur_lsn = db.stats().current_lsn;
+                if cur_lsn <= target_lsn || cur_lsn - target_lsn > 1 {
+                    return Response::Err {
+                        code: ErrorCode::Invalid,
+                        message: format!(
+                            "Truncate only permits 1-block rollback: current_lsn={cur_lsn}, target_lsn={target_lsn}"
+                        ),
+                    };
+                }
+
+                // Stop admitting reads, clear ring, and wait for all in-flight cloned ReadViews
+                // to finish before dropping Database and truncating on disk.
+                {
+                    let mut ring = self.ring.lock().unwrap();
+                    ring.accepting_reads = false;
+                    ring.views.clear();
+                    while ring.in_flight_reads > 0 {
+                        ring = self.reads_drained_cv.wait(ring).unwrap();
+                    }
+                }
+
+                // Wait for any in-flight snapshot and release Database + LOCK cleanly.
+                if let Some(prev) = st.inflight_snap.take() {
+                    Self::reap_snapshot(&mut st, prev);
+                }
+                st.db = None;
+
+                let mut trunc_cfg = self.db_cfg.clone();
+                trunc_cfg.min_retained_lsn = Some(target_lsn);
+                match Database::open_truncate(&self.db_dir, target_lsn, trunc_cfg) {
+                    Ok(new_db) => {
+                        let s = new_db.stats();
+                        let view = new_db.snapshot();
+                        st.db = Some(new_db);
+                        {
+                            let mut ring = self.ring.lock().unwrap();
+                            ring.views.clear();
+                            ring.views.push_back(view);
+                            ring.accepting_reads = true;
+                        }
+                        Response::TruncateOk {
+                            current_lsn: s.current_lsn,
+                            oldest_recoverable_lsn: s.oldest_recoverable_lsn,
+                        }
+                    }
+                    Err(e) => self.fail_stop(&mut st, format!("open_truncate failed: {e}")),
+                }
+            }
+            Request::GetAt { lsn, keys } => {
+                // Step 1: Clone the exact matching ReadView while holding `ring` briefly.
+                let view = {
+                    let mut ring = self.ring.lock().unwrap();
+                    if !ring.accepting_reads {
+                        return Response::Err {
+                            code: ErrorCode::Unavailable,
+                            message: "shard is recovering or unavailable".into(),
+                        };
+                    }
+                    if let Some(v) = ring.views.iter().find(|v| v.lsn() == lsn) {
+                        let cloned = v.clone();
+                        ring.in_flight_reads += 1;
+                        cloned
+                    } else {
+                        let newest = ring.views.back().map(|v| v.lsn()).unwrap_or(0);
+                        let oldest = ring.views.front().map(|v| v.lsn()).unwrap_or(0);
+                        return if lsn > newest {
+                            Response::Err {
+                                code: ErrorCode::FutureLsn,
+                                message: format!("lsn {lsn} > newest {newest}"),
+                            }
+                        } else {
+                            Response::Err {
+                                code: ErrorCode::ViewExpired,
+                                message: format!("lsn {lsn} < oldest pinned {oldest}"),
+                            }
+                        };
+                    }
+                };
+
+                // Step 2: Execute lookups against the pinned ReadView and enforce response cap.
+                let mut values = Vec::with_capacity(keys.len());
+                let mut approx_wire_bytes = 5usize + 4usize; // frame hdr + count
+                let mut too_large = false;
+                for k in &keys {
+                    let v = view.get(k);
+                    approx_wire_bytes += match &v {
+                        None => 1,
+                        Some(b) => 5 + b.len(),
+                    };
+                    if approx_wire_bytes > MAX_FRAME_BYTES {
+                        too_large = true;
+                        break;
+                    }
+                    values.push(v);
+                }
+
+                // Step 3: Drop ReadView and decrement in-flight reader counter BEFORE socket I/O.
+                drop(view);
+                {
+                    let mut ring = self.ring.lock().unwrap();
+                    ring.in_flight_reads -= 1;
+                    if ring.in_flight_reads == 0 && !ring.accepting_reads {
+                        self.reads_drained_cv.notify_all();
+                    }
+                }
+
+                if too_large {
+                    Response::Err {
+                        code: ErrorCode::Invalid,
+                        message: "GetAt response exceeds MAX_FRAME_BYTES".into(),
+                    }
+                } else {
+                    Response::GetAtOk { values }
+                }
+            }
+        }
+    }
+}
+
+/// Running TCP `ShardServer` handle. Dropping stops the listener and joins worker threads.
+pub struct ShardServer {
+    addr: SocketAddr,
+    inner: Arc<ServerInner>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl ShardServer {
+    /// Open an initialized shard at `shard_root` and bind a TCP server on `bind_addr`.
+    pub fn start(
+        shard_root: impl AsRef<Path>,
+        bind_addr: SocketAddr,
+        db_cfg: Config,
+        ring_capacity: usize,
+    ) -> io::Result<Self> {
+        let inner = Arc::new(ServerInner::open(
+            shard_root.as_ref(),
+            db_cfg,
+            ring_capacity,
+        )?);
+        let listener = TcpListener::bind(bind_addr)?;
+        let addr = listener.local_addr()?;
+
+        let accept_inner = Arc::clone(&inner);
+        let accept_thread = thread::Builder::new()
+            .name(format!(
+                "shardd-{}",
+                accept_inner.writer.lock().unwrap().meta.shard_id
+            ))
+            .spawn(move || accept_loop(listener, accept_inner))?;
+
+        Ok(Self {
+            addr,
+            inner,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    /// Actual bound socket address (useful when binding port `0` in tests).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns `true` if this shard fail-stopped after a fatal storage error and must be restarted.
+    pub fn is_unavailable(&self) -> bool {
+        self.inner.unavailable.load(Ordering::SeqCst)
+    }
+
+    /// Last background snapshot error observed by this shard, if any.
+    ///
+    /// Also reaps any completed background snapshot non-blockingly so errors on an idle shard
+    /// are visible immediately without waiting for another write.
+    pub fn last_snapshot_error(&self) -> Option<String> {
+        let mut st = self.inner.writer.lock().unwrap();
+        ServerInner::reap_finished_snapshot(&mut st);
+        st.last_snapshot_error.clone()
+    }
+
+    /// Stop accepting new connections and cleanly shut down the shard server.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if self.inner.stop.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Wake blocking accept() and unblock every active connection reader immediately.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        {
+            let conns = self.inner.active_conns.lock().unwrap();
+            for (_, s) in conns.iter() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        self.inner.active_conns.lock().unwrap().clear();
+        // Ensure Database drops cleanly (joining any in-flight snapshot and WAL thread).
+        let mut st = self.inner.writer.lock().unwrap();
+        if let Some(prev) = st.inflight_snap.take() {
+            ServerInner::reap_snapshot(&mut st, prev);
+        }
+        {
+            let mut ring = self.inner.ring.lock().unwrap();
+            ring.accepting_reads = false;
+            ring.views.clear();
+        }
+        st.db = None;
+    }
+}
+
+impl Drop for ShardServer {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn accept_loop(listener: TcpListener, inner: Arc<ServerInner>) {
+    let _ = listener.set_nonblocking(true);
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    while !inner.stop.load(Ordering::SeqCst) {
+        let mut pfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid `pollfd` struct with a live listener fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if rc <= 0 {
+            workers.retain(|h| !h.is_finished());
+            continue;
+        }
+        if inner.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => continue,
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let Ok(shutdown_handle) = stream.try_clone() else {
+            continue;
+        };
+        let Ok(read_clone) = stream.try_clone() else {
+            continue;
+        };
+        let session_id = inner.next_session_id.fetch_add(1, Ordering::Relaxed);
+        inner
+            .active_conns
+            .lock()
+            .unwrap()
+            .push((session_id, shutdown_handle));
+        let conn_inner = Arc::clone(&inner);
+        match thread::Builder::new()
+            .spawn(move || handle_connection(stream, read_clone, session_id, conn_inner))
+        {
+            Ok(h) => workers.push(h),
+            Err(_) => {
+                inner
+                    .active_conns
+                    .lock()
+                    .unwrap()
+                    .retain(|(id, _)| *id != session_id);
+            }
+        }
+        workers.retain(|h| !h.is_finished());
+    }
+    for h in workers {
+        let _ = h.join();
+    }
+}
+
+fn handle_connection(
+    stream: TcpStream,
+    read_clone: TcpStream,
+    session_id: u64,
+    inner: Arc<ServerInner>,
+) {
+    struct ConnGuard {
+        session_id: u64,
+        inner: Arc<ServerInner>,
+    }
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.inner
+                .active_conns
+                .lock()
+                .unwrap()
+                .retain(|(id, _)| *id != self.session_id);
+        }
+    }
+    let _conn_guard = ConnGuard {
+        session_id,
+        inner: Arc::clone(&inner),
+    };
+
+    let mut reader = BufReader::with_capacity(64 * 1024, read_clone);
+    let mut writer = BufWriter::with_capacity(64 * 1024, stream);
+
+    loop {
+        if inner.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let req = match read_request(&mut reader) {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        let resp = inner.handle_request(session_id, req);
+        if write_response(&mut writer, &resp).is_err() {
+            break;
+        }
+    }
+}

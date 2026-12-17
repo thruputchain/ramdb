@@ -1,0 +1,899 @@
+use std::fs;
+use std::io::{self, BufReader, BufWriter};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use ramdb::{Config, SnapshotWriter};
+use ramdb_shard::meta::ShardRootLock;
+use ramdb_shard::proto::{
+    ErrorCode, Request, Response, ShardStatus, read_request, read_response, write_request,
+    write_response,
+};
+use ramdb_shard::{
+    ClusterConfig, Coordinator, PartitionConfig, ShardMeta, ShardServer, WriteOp, init_shard,
+    reshard_offline,
+};
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "ramdb-shard-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const CLUSTER_ID: u64 = 42;
+const PART: PartitionConfig = PartitionConfig {
+    seed_k0: 0x1111_2222_3333_4444,
+    seed_k1: 0x5555_6666_7777_8888,
+    prefix_len: 0,
+};
+
+fn db_cfg() -> Config {
+    Config {
+        initial_buckets: 256,
+        lock_shards: 16,
+        write_heads: 2,
+        wal_file_threshold: 4096,
+        wal_write_ahead_bytes: 0,
+        full_fsync: false,
+        ..Config::default()
+    }
+}
+
+fn init_cluster(root: &Path, n: u32, topo_gen: u64, part: PartitionConfig) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for i in 0..n {
+        let d = root.join(format!("shard-{i}"));
+        init_shard(
+            &d,
+            ShardMeta {
+                cluster_id: CLUSTER_ID,
+                shard_id: i,
+                num_shards: n,
+                topology_gen: topo_gen,
+                partition: part,
+                coordinator_epoch: 0,
+            },
+            db_cfg(),
+        )
+        .unwrap();
+        dirs.push(d);
+    }
+    dirs
+}
+
+fn start_cluster(dirs: &[PathBuf], ring_cap: usize) -> Vec<ShardServer> {
+    dirs.iter()
+        .map(|d| ShardServer::start(d, "127.0.0.1:0".parse().unwrap(), db_cfg(), ring_cap).unwrap())
+        .collect()
+}
+
+fn cluster_cfg(srvs: &[ShardServer], topo_gen: u64, part: PartitionConfig) -> ClusterConfig {
+    ClusterConfig {
+        cluster_id: CLUSTER_ID,
+        topology_gen: topo_gen,
+        partition: part,
+        endpoints: srvs.iter().map(ShardServer::local_addr).collect(),
+        connect_timeout: Duration::from_secs(3),
+        io_timeout: Duration::from_secs(5),
+    }
+}
+
+fn raw_rpc(addr: std::net::SocketAddr, req: &Request) -> Response {
+    let s = TcpStream::connect(addr).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut w = BufWriter::new(s);
+    write_request(&mut w, req).unwrap();
+    read_response(&mut r).unwrap()
+}
+
+#[test]
+fn coordinator_fencing_persists_across_restart_and_rejects_zombie_and_equal_epoch() {
+    let dir = TempDir::new("fencing");
+    let shard_dirs = init_cluster(dir.path(), 2, 0, PART);
+    let mut srvs = start_cluster(&shard_dirs, 4);
+
+    let mut c1 = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    assert_eq!(c1.coordinator_epoch(), 1);
+    assert_eq!(
+        c1.commit_block(
+            &[WriteOp::Put {
+                key: b"a".to_vec(),
+                value: b"1".to_vec()
+            }],
+            false
+        )
+        .unwrap(),
+        1
+    );
+
+    // Equal epoch (1) on a different connection MUST be rejected as Fenced.
+    let resp = raw_rpc(
+        srvs[0].local_addr(),
+        &Request::Hello {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 1,
+        },
+    );
+    assert!(matches!(
+        resp,
+        Response::Err {
+            code: ErrorCode::Fenced,
+            ..
+        }
+    ));
+
+    // New coordinator takes over at epoch 2.
+    let c2 = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    assert_eq!(c2.coordinator_epoch(), 2);
+    assert_eq!(c2.confirmed_lsn(), 1);
+
+    // Zombie coordinator c1 is now fenced on commit_block!
+    assert!(
+        c1.commit_block(
+            &[WriteOp::Put {
+                key: b"b".to_vec(),
+                value: b"2".to_vec()
+            }],
+            false
+        )
+        .is_err()
+    );
+
+    // Restart shard 0; persisted epoch 2 must still reject epoch 1 and 2, and accept epoch 3.
+    let old = srvs.remove(0);
+    old.shutdown();
+    srvs.insert(
+        0,
+        ShardServer::start(&shard_dirs[0], "127.0.0.1:0".parse().unwrap(), db_cfg(), 4).unwrap(),
+    );
+    let stale_after_restart = raw_rpc(
+        srvs[0].local_addr(),
+        &Request::Hello {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 2,
+        },
+    );
+    assert!(matches!(
+        stale_after_restart,
+        Response::Err {
+            code: ErrorCode::Fenced,
+            ..
+        }
+    ));
+
+    drop(c2);
+    let c3 = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    assert_eq!(c3.coordinator_epoch(), 3);
+    assert_eq!(c3.confirmed_lsn(), 1);
+}
+
+#[test]
+fn invalid_apply_block_does_not_contaminate_subsequent_commits() {
+    let dir = TempDir::new("no-contam");
+    let shard_dirs = init_cluster(dir.path(), 2, 0, PART);
+    let srvs = start_cluster(&shard_dirs, 4);
+
+    // Pick a key belonging to shard 0 and a key belonging to shard 1.
+    let k0 = (0u64..1000)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| PART.shard_for(k, 2) == 0)
+        .unwrap();
+    let k1 = (0u64..1000)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| PART.shard_for(k, 2) == 1)
+        .unwrap();
+
+    // Establish raw session on shard 0.
+    let stream = TcpStream::connect(srvs[0].local_addr()).unwrap();
+    let mut r = BufReader::new(stream.try_clone().unwrap());
+    let mut w = BufWriter::new(stream);
+    write_request(
+        &mut w,
+        &Request::Hello {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 1,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_response(&mut r).unwrap(),
+        Response::HelloOk(_)
+    ));
+
+    // Send a batch whose FIRST op is valid (`k0`) and SECOND op is invalid (misrouted `k1`).
+    // Validation must reject BEFORE `begin_epoch` so `k0` is NOT buffered!
+    write_request(
+        &mut w,
+        &Request::ApplyBlock {
+            expected_lsn: 0,
+            force_snapshot: false,
+            ops: vec![
+                WriteOp::Put {
+                    key: k0.clone(),
+                    value: b"MUST_NOT_COMMIT".to_vec(),
+                },
+                WriteOp::Put {
+                    key: k1,
+                    value: b"wrong_shard".to_vec(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_response(&mut r).unwrap(),
+        Response::Err {
+            code: ErrorCode::Invalid,
+            ..
+        }
+    ));
+
+    // Commit an empty block 0 -> must succeed at LSN 1 and MUST NOT contain `k0`!
+    write_request(
+        &mut w,
+        &Request::ApplyBlock {
+            expected_lsn: 0,
+            force_snapshot: false,
+            ops: vec![],
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_response(&mut r).unwrap(),
+        Response::ApplyOk { committed_lsn: 1 }
+    ));
+
+    write_request(
+        &mut w,
+        &Request::GetAt {
+            lsn: 1,
+            keys: vec![k0],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_response(&mut r).unwrap(),
+        Response::GetAtOk { values: vec![None] }
+    );
+}
+
+#[test]
+fn partial_commit_with_snapshot_rolls_back_and_skew_gt_1_refuses() {
+    let dir = TempDir::new("partial-snap");
+    let shard_dirs = init_cluster(dir.path(), 2, 0, PART);
+    let srvs = start_cluster(&shard_dirs, 4);
+
+    let k0 = (0u64..1000)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| PART.shard_for(k, 2) == 0)
+        .unwrap();
+    let k1 = (0u64..1000)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| PART.shard_for(k, 2) == 1)
+        .unwrap();
+
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    for b in 1..=3u64 {
+        let lsn = coord
+            .commit_block(
+                &[
+                    WriteOp::Put {
+                        key: k0.clone(),
+                        value: format!("b{b}").into_bytes(),
+                    },
+                    WriteOp::Put {
+                        key: k1.clone(),
+                        value: format!("b{b}").into_bytes(),
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(lsn, b);
+    }
+    drop(coord);
+
+    // Manually advance ONLY shard 0 by 1 block WITH a forced full snapshot (simulating partial
+    // block 4 commit where shard 0 finished 4.snap and shard 1 crashed before block 4).
+    let s = TcpStream::connect(srvs[0].local_addr()).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut w = BufWriter::new(s);
+    write_request(
+        &mut w,
+        &Request::Hello {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 2,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_response(&mut r).unwrap(),
+        Response::HelloOk(_)
+    ));
+    write_request(
+        &mut w,
+        &Request::ApplyBlock {
+            expected_lsn: 3,
+            force_snapshot: true,
+            ops: vec![WriteOp::Put {
+                key: k0.clone(),
+                value: b"ahead_b4".to_vec(),
+            }],
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_response(&mut r).unwrap(),
+        Response::ApplyOk { committed_lsn: 4 }
+    ));
+
+    // Recover cluster: shard 0 (LSN 4 with 4.snap) must roll back to common_lsn == 3!
+    let mut recovered = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    assert_eq!(recovered.confirmed_lsn(), 3);
+    let vals = recovered
+        .get_multi_at(3, &[k0.clone(), k1.clone()])
+        .unwrap();
+    assert_eq!(vals, vec![Some(b"b3".to_vec()), Some(b"b3".to_vec())]);
+    drop(recovered);
+
+    // Advance shard 0 by TWO blocks (LSN 5 while shard 1 is at 3) -> skew == 2 MUST refuse!
+    let s2 = TcpStream::connect(srvs[0].local_addr()).unwrap();
+    let mut r2 = BufReader::new(s2.try_clone().unwrap());
+    let mut w2 = BufWriter::new(s2);
+    write_request(
+        &mut w2,
+        &Request::Hello {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 4,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_response(&mut r2).unwrap(),
+        Response::HelloOk(_)
+    ));
+    for expected in [3u64, 4u64] {
+        write_request(
+            &mut w2,
+            &Request::ApplyBlock {
+                expected_lsn: expected,
+                force_snapshot: false,
+                ops: vec![],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_response(&mut r2).unwrap(),
+            Response::ApplyOk { .. }
+        ));
+    }
+    assert!(Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).is_err());
+}
+
+#[test]
+fn read_view_ring_eviction_and_prefix_routing_offline_reshard() {
+    let dir = TempDir::new("ring-reshard");
+    let prefix_part = PartitionConfig {
+        seed_k0: 0xAAAA_BBBB_CCCC_DDDD,
+        seed_k1: 0x1234_5678_9ABC_DEF0,
+        prefix_len: 4, // account-grouped routing by 4-byte prefix
+    };
+
+    // Start with 1 shard, ring capacity = 2.
+    let gen0_dirs = init_cluster(dir.path().join("gen0").as_path(), 1, 0, prefix_part);
+    let srvs0 = start_cluster(&gen0_dirs, 2);
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&srvs0, 0, prefix_part)).unwrap();
+
+    for b in 1..=5u64 {
+        let mut ops = Vec::new();
+        for acct in 0u32..50 {
+            let mut key = acct.to_le_bytes().to_vec();
+            key.extend_from_slice(b":bal");
+            ops.push(WriteOp::Put {
+                key,
+                value: format!("acct{acct}:b{b}").into_bytes(),
+            });
+        }
+        assert_eq!(coord.commit_block(&ops, false).unwrap(), b);
+    }
+
+    // Ring holds last 2 views (LSN 4 and 5): LSN 4 & 5 succeed, LSN 3 is expired, LSN 6 rejected.
+    let probe_key = [0u32.to_le_bytes().as_slice(), b":bal"].concat();
+    assert_eq!(
+        coord
+            .get_multi_at(4, std::slice::from_ref(&probe_key))
+            .unwrap(),
+        vec![Some(b"acct0:b4".to_vec())]
+    );
+    assert_eq!(
+        coord
+            .get_multi_at(5, std::slice::from_ref(&probe_key))
+            .unwrap(),
+        vec![Some(b"acct0:b5".to_vec())]
+    );
+    assert!(
+        coord
+            .get_multi_at(3, std::slice::from_ref(&probe_key))
+            .is_err()
+    );
+    assert!(
+        coord
+            .get_multi_at(6, std::slice::from_ref(&probe_key))
+            .is_err()
+    );
+
+    // Stop source shard before offline reshard (1 -> 4 shards, including testing 1 -> 4 cutover).
+    drop(coord);
+    drop(srvs0);
+
+    let gen1_dirs: Vec<PathBuf> = (0..4)
+        .map(|i| dir.path().join("gen1").join(format!("shard-{i}")))
+        .collect();
+    let report = reshard_offline(
+        &gen0_dirs,
+        &gen1_dirs,
+        &dir.path().join("gen1"),
+        5,
+        None,
+        &db_cfg(),
+    )
+    .unwrap();
+    assert_eq!(report.lsn, 5);
+    assert_eq!(report.total_items, 50);
+    assert_eq!(report.new_topology_gen, 1);
+    assert!(
+        dir.path()
+            .join("gen1")
+            .join("GENERATION_MANIFEST")
+            .is_file()
+    );
+
+    // Reject resharding into already-existing target dirs.
+    assert!(
+        reshard_offline(
+            &gen0_dirs,
+            &gen1_dirs,
+            &dir.path().join("gen1"),
+            5,
+            None,
+            &db_cfg(),
+        )
+        .is_err()
+    );
+
+    // Boot 4 shards on gen1, verify every key at LSN 5, commit block 6!
+    let srvs1 = start_cluster(&gen1_dirs, 4);
+    let mut coord1 = Coordinator::connect_and_recover(cluster_cfg(&srvs1, 1, prefix_part)).unwrap();
+    assert_eq!(coord1.confirmed_lsn(), 5);
+
+    let all_keys: Vec<Vec<u8>> = (0u32..50)
+        .map(|a| [a.to_le_bytes().as_slice(), b":bal"].concat())
+        .collect();
+    let vals = coord1.get_multi_at(5, &all_keys).unwrap();
+    for (a, v) in vals.iter().enumerate() {
+        assert_eq!(v.as_deref(), Some(format!("acct{a}:b5").as_bytes()));
+    }
+
+    // Wrong topology_gen or wrong partition seed MUST fail Hello!
+    let wrong_seed = PartitionConfig {
+        seed_k0: 999,
+        ..prefix_part
+    };
+    assert!(Coordinator::connect_and_recover(cluster_cfg(&srvs1, 1, wrong_seed)).is_err());
+    assert!(Coordinator::connect_and_recover(cluster_cfg(&srvs1, 0, prefix_part)).is_err());
+
+    // Commit block 6 on the resharded 4-shard cluster.
+    assert_eq!(
+        coord1
+            .commit_block(
+                &[WriteOp::Put {
+                    key: probe_key.clone(),
+                    value: b"acct0:b6".to_vec()
+                }],
+                true
+            )
+            .unwrap(),
+        6
+    );
+    assert_eq!(
+        coord1.get_multi_at(6, &[probe_key]).unwrap(),
+        vec![Some(b"acct0:b6".to_vec())]
+    );
+
+    // Also test genesis (H == 0) resharding from 1 -> 2 empty shards.
+    let gen0_empty = init_cluster(dir.path().join("empty0").as_path(), 1, 0, PART);
+    let gen1_empty = vec![
+        dir.path().join("empty1").join("shard-0"),
+        dir.path().join("empty1").join("shard-1"),
+    ];
+    let rep0 = reshard_offline(
+        &gen0_empty,
+        &gen1_empty,
+        &dir.path().join("empty1"),
+        0,
+        None,
+        &db_cfg(),
+    )
+    .unwrap();
+    assert_eq!(rep0.lsn, 0);
+    assert_eq!(rep0.total_items, 0);
+}
+
+#[test]
+fn poisoned_connection_fails_fast_after_read_timeout() {
+    // Mock 1-shard server that replies to Probe and Hello normally, then stalls on the first
+    // GetAt longer than the coordinator's io_timeout before sending a late reply.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_done = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::clone(&server_done);
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut w = BufWriter::new(stream);
+        let meta = ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 1,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+        };
+        let mut epoch = 0u64;
+        while let Ok(Some(req)) = read_request(&mut r) {
+            let resp = match req {
+                Request::Probe => Response::ProbeOk(ShardStatus {
+                    meta: ShardMeta {
+                        coordinator_epoch: epoch,
+                        ..meta
+                    },
+                    current_lsn: 1,
+                    oldest_recoverable_lsn: 0,
+                    max_snapshot_end_lsn: 0,
+                }),
+                Request::Hello {
+                    coordinator_epoch, ..
+                } => {
+                    epoch = coordinator_epoch;
+                    Response::HelloOk(ShardStatus {
+                        meta: ShardMeta {
+                            coordinator_epoch: epoch,
+                            ..meta
+                        },
+                        current_lsn: 1,
+                        oldest_recoverable_lsn: 0,
+                        max_snapshot_end_lsn: 0,
+                    })
+                }
+                Request::GetAt { .. } => {
+                    thread::sleep(Duration::from_millis(220));
+                    Response::GetAtOk {
+                        values: vec![Some(b"STALE_LATE_REPLY".to_vec())],
+                    }
+                }
+                _ => Response::Err {
+                    code: ErrorCode::Invalid,
+                    message: "unexpected".into(),
+                },
+            };
+            if write_response(&mut w, &resp).is_err() {
+                break;
+            }
+            if done_flag.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    });
+
+    let cfg = ClusterConfig {
+        cluster_id: CLUSTER_ID,
+        topology_gen: 0,
+        partition: PART,
+        endpoints: vec![addr],
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_millis(80),
+    };
+    let mut coord = Coordinator::connect_and_recover(cfg).unwrap();
+
+    // First GetAt times out while the server is sleeping.
+    let err1 = coord.get_multi_at(1, &[b"k".to_vec()]).unwrap_err();
+    assert!(
+        err1.kind() == io::ErrorKind::WouldBlock || err1.kind() == io::ErrorKind::TimedOut,
+        "expected timeout error, got {err1:?}"
+    );
+
+    // Wait for the late reply to arrive in the kernel socket buffer.
+    thread::sleep(Duration::from_millis(250));
+
+    // Second GetAt on the poisoned connection MUST fail fast with BrokenPipe rather than
+    // silently returning the stale late reply!
+    let err2 = coord.get_multi_at(1, &[b"k".to_vec()]).unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+
+    server_done.store(true, Ordering::Relaxed);
+    drop(coord);
+    srv.join().unwrap();
+}
+
+#[test]
+fn concurrent_get_at_drains_cleanly_during_truncate() {
+    let dir = TempDir::new("get-at-truncate");
+    let shard_dirs = init_cluster(dir.path(), 2, 0, PART);
+    let srvs = start_cluster(&shard_dirs, 4);
+
+    let k0 = (0u64..1000)
+        .map(|i| i.to_le_bytes().to_vec())
+        .find(|k| PART.shard_for(k, 2) == 0)
+        .unwrap();
+
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: k0.clone(),
+                    value: b"v1".to_vec()
+                }],
+                false
+            )
+            .unwrap(),
+        1
+    );
+    drop(coord);
+
+    // Advance only shard 0 to LSN 2.
+    {
+        let s = TcpStream::connect(srvs[0].local_addr()).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut w = BufWriter::new(s);
+        write_request(
+            &mut w,
+            &Request::Hello {
+                cluster_id: CLUSTER_ID,
+                shard_id: 0,
+                num_shards: 2,
+                topology_gen: 0,
+                partition: PART,
+                coordinator_epoch: 2,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_response(&mut r).unwrap(),
+            Response::HelloOk(_)
+        ));
+        write_request(
+            &mut w,
+            &Request::ApplyBlock {
+                expected_lsn: 1,
+                force_snapshot: true,
+                ops: vec![WriteOp::Put {
+                    key: k0.clone(),
+                    value: b"ahead_v2".to_vec(),
+                }],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_response(&mut r).unwrap(),
+            Response::ApplyOk { committed_lsn: 2 }
+        ));
+    }
+
+    // Hammer shard 0 with concurrent GetAt reads while recovery triggers Truncate(2 -> 1).
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads_done = Arc::new(AtomicU64::new(0));
+    let addr0 = srvs[0].local_addr();
+    let k0_reader = k0.clone();
+    let stop_r = Arc::clone(&stop);
+    let done_r = Arc::clone(&reads_done);
+    let reader = thread::spawn(move || {
+        let s = TcpStream::connect(addr0).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut w = BufWriter::new(s);
+        while !stop_r.load(Ordering::Relaxed) {
+            write_request(
+                &mut w,
+                &Request::GetAt {
+                    lsn: 1,
+                    keys: vec![k0_reader.clone()],
+                },
+            )
+            .unwrap();
+            match read_response(&mut r).unwrap() {
+                Response::GetAtOk { values } => {
+                    assert_eq!(values, vec![Some(b"v1".to_vec())]);
+                }
+                Response::Err {
+                    code: ErrorCode::Unavailable,
+                    ..
+                } => {}
+                other => panic!("unexpected response during truncate: {other:?}"),
+            }
+            done_r.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    while reads_done.load(Ordering::Relaxed) < 20 {
+        thread::yield_now();
+    }
+
+    let mut recovered = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    assert_eq!(recovered.confirmed_lsn(), 1);
+    assert_eq!(
+        recovered
+            .get_multi_at(1, std::slice::from_ref(&k0))
+            .unwrap(),
+        vec![Some(b"v1".to_vec())]
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+}
+
+#[test]
+fn refuses_interrupted_reshard_and_enforces_shard_root_lock_and_path_checks() {
+    let dir = TempDir::new("root-lock-and-reshard");
+
+    // 1. Interrupted reshard target (valid db/ snapshot, missing SHARD_META) must refuse to boot
+    //    and must not create SHARD_LOCK inside the uninitialized directory.
+    let partial_target = dir.path().join("aborted-target");
+    fs::create_dir_all(&partial_target).unwrap();
+    let mut w = SnapshotWriter::create(partial_target.join("db"), 5, &db_cfg()).unwrap();
+    w.put(b"k", b"v").unwrap();
+    w.finish().unwrap();
+    let boot_err = ShardServer::start(&partial_target, "127.0.0.1:0".parse().unwrap(), db_cfg(), 4)
+        .err()
+        .expect("expected error booting target without SHARD_META");
+    assert_eq!(boot_err.kind(), io::ErrorKind::NotFound);
+    assert!(!partial_target.join(ShardRootLock::FILENAME).exists());
+
+    // 2. Running ShardServer holds SHARD_LOCK: second ShardServer AND offline reshard must fail.
+    let src_dirs = init_cluster(dir.path().join("src").as_path(), 1, 0, PART);
+    let srvs = start_cluster(&src_dirs, 4);
+    let dup_err = ShardServer::start(&src_dirs[0], "127.0.0.1:0".parse().unwrap(), db_cfg(), 4)
+        .err()
+        .expect("expected lock error on duplicate ShardServer");
+    assert_eq!(dup_err.kind(), io::ErrorKind::WouldBlock);
+
+    let dst_dirs = vec![dir.path().join("dst").join("shard-0")];
+    let live_reshard_err = reshard_offline(
+        &src_dirs,
+        &dst_dirs,
+        &dir.path().join("dst"),
+        0,
+        None,
+        &db_cfg(),
+    )
+    .unwrap_err();
+    assert_eq!(live_reshard_err.kind(), io::ErrorKind::WouldBlock);
+
+    drop(srvs);
+
+    // 3. Overlapping target path inside source directory must be rejected before creating files.
+    let overlap = vec![src_dirs[0].join("nested-target")];
+    assert!(
+        reshard_offline(
+            &src_dirs,
+            &overlap,
+            &dir.path().join("m1"),
+            0,
+            None,
+            &db_cfg()
+        )
+        .is_err()
+    );
+    assert!(!overlap[0].exists());
+
+    // 4. Existing GENERATION_MANIFEST must be rejected before creating targets.
+    let existing_manifest_dir = dir.path().join("existing-manifest");
+    fs::create_dir_all(&existing_manifest_dir).unwrap();
+    fs::write(existing_manifest_dir.join("GENERATION_MANIFEST"), b"old").unwrap();
+    let err = reshard_offline(
+        &src_dirs,
+        &dst_dirs,
+        &existing_manifest_dir,
+        0,
+        None,
+        &db_cfg(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert!(!dst_dirs[0].exists());
+
+    // 5. init_shard rejects num_shards == 0 and shard_id >= num_shards without creating dirs.
+    let bad_dir = dir.path().join("bad-meta");
+    assert!(
+        init_shard(
+            &bad_dir,
+            ShardMeta {
+                cluster_id: CLUSTER_ID,
+                shard_id: 0,
+                num_shards: 0,
+                topology_gen: 0,
+                partition: PART,
+                coordinator_epoch: 0,
+            },
+            db_cfg(),
+        )
+        .is_err()
+    );
+    assert!(
+        init_shard(
+            &bad_dir,
+            ShardMeta {
+                cluster_id: CLUSTER_ID,
+                shard_id: 2,
+                num_shards: 2,
+                topology_gen: 0,
+                partition: PART,
+                coordinator_epoch: 0,
+            },
+            db_cfg(),
+        )
+        .is_err()
+    );
+    assert!(!bad_dir.exists());
+
+    // 6. Symlink + `..` traversal (`link/../escape` where `link -> src/db`) must be caught as
+    //    overlapping the source shard, and `manifest_dir` inside source must also be rejected.
+    let link = dir.path().join("link-to-src-db");
+    std::os::unix::fs::symlink(src_dirs[0].join("db"), &link).unwrap();
+    let symlink_overlap = vec![link.join("..").join("escape")];
+    assert!(
+        reshard_offline(
+            &src_dirs,
+            &symlink_overlap,
+            &dir.path().join("m-sym"),
+            0,
+            None,
+            &db_cfg(),
+        )
+        .is_err()
+    );
+    assert!(!src_dirs[0].join("escape").exists());
+
+    assert!(reshard_offline(&src_dirs, &dst_dirs, &src_dirs[0], 0, None, &db_cfg()).is_err());
+    assert!(!dst_dirs[0].exists());
+}

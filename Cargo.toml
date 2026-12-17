@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "tools"]
+members = [".", "sharded", "tools"]
 resolver = "3"
 
 [package]

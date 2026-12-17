@@ -100,9 +100,15 @@ println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, s
 - **Exclusive lock:** `Database::open` holds a non-blocking `flock` on `LOCK`. Surviving `Reader` and `ReadView` handles hold only in-memory references and never delay WAL shutdown or `LOCK` release when `Database` drops.
 - **macOS sync mode:** `Config::full_fsync` defaults to `false` (`fsync(2)`). Set `full_fsync: true` on macOS for strict power-loss durability (`fcntl(F_FULLFSYNC)`).
 
-## Sharded Multi-Instance / Multi-Host Usage
+## Sharded Multi-Instance / Multi-Host Usage (`ramdb-shard`)
 
-`ramdb` has low per-instance overhead (two background threads per open `Database`: `ramdb-wal` and `ramdb-bg`). When running many independent shards in one process or across multiple hosts (see [`examples/sharded.rs`](examples/sharded.rs)):
+`ramdb` has low per-instance overhead (two background threads per open `Database`: `ramdb-wal` and `ramdb-bg`). This workspace includes [`sharded/`](sharded/) (`ramdb-shard`, depending only on `ramdb` and `libc`), a multi-process / multi-host zero-2PC sharded state layer with:
+
+- `shardd` TCP shard daemon (`SHARD_META` durable fencing, `SHARD_LOCK`, bounded `ReadView` ring for consistent cross-shard `GetAt`, and fail-stop error handling).
+- `Coordinator` parallel `ApplyBlock` (1 RTT + 1 local `fdatasync` per shard, no 2PC) and crash height alignment (`min_lsn` + `Database::open_truncate` + `min_retained_lsn`, refusing height skew `> 1`).
+- `reshard_offline` offline `M -> N` scale-out resharding built on `ramdb::SnapshotWriter`, with full read-only `verify_with_config` + item-count + XOR-digest verification before publishing `SHARD_META` and `GENERATION_MANIFEST`.
+
+See [`sharded/README.md`](sharded/README.md) and the in-process illustration [`examples/sharded.rs`](examples/sharded.rs). When running many independent shards in one process or across multiple hosts:
 
 - Lower per-shard `lock_shards` (for example `64` or `128`) and `write_heads` (for example `2` or `4`) so shard tables and write-head buffers scale cleanly with shard count.
 - Commit and recover shards in parallel across threads or machines — each shard owns an independent WAL, snapshot stream, and lock domain.
@@ -162,6 +168,17 @@ Hot-key overwrite on `qualify` at 64w is ~0.8M ops/s. Disk `fdatasync` floor on 
 | 32 | 154.3–157.0M/s | 22.0–23.0M/s |
 | 64 | 295.2–306.6M/s | 22.0–22.3M/s |
 
+**Multi-process zero-2PC sharded cluster (`shard_bench`, `jemalloc`, TCP loopback, EPYC 9554, 200k × 128B keys, 20k ops/block, 30 rounds):**
+
+| `shardd` Processes | Grow (ops/s, p50 / p95) | Steady Replace (ops/s, p50 / p95 / max) | Cross-Shard `GetAt(2000)` (reads/s, p50 / p95) |
+| ---: | --- | --- | --- |
+| 1 | 702k/s (26.6 / 30.1 ms) | 793k/s (25.6 / 27.6 / 28.1 ms) | 1.21M/s (1.46 / 1.94 ms) |
+| 2 | 978k/s (19.3 / 21.7 ms) | 1.04M/s (19.3 / 20.6 / 21.2 ms) | 2.25M/s (0.80 / 1.03 ms) |
+| 4 | 998k/s (19.7 / 20.0 ms) | 1.03M/s (19.7 / 20.2 / 20.3 ms) | 3.12M/s (0.63 / 0.77 ms) |
+| 8 | 1.10M/s (17.6 / 18.8 ms) | 1.17M/s (17.5 / 18.4 / 18.4 ms) | 3.48M/s (0.57 / 0.65 ms) |
+
+At 50k ops/block on 4 shards (1M × 128B keys), steady replace reaches **1.69M durable ops/s** (p50 = 29.7 ms, max = 31.6 ms), and offline `4 -> 8` resharding of 1,000,000 × 128B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **1.03 s** (**972k items/s**).
+
 ### macOS — Apple M4 Max (16c, APFS, `full_fsync: false`)
 
 | Workload | Config | Grow | Replace | Hot Key | Snapshot | Reopen / Verify | Total | Max RSS |
@@ -217,11 +234,14 @@ cargo run --example ledger
 cargo run --example sharded
 cargo run --example group_commit
 
-# Benchmarks and multi-process SIGKILL crash test (in `ramdb-tools`)
+# Benchmarks and multi-process SIGKILL crash tests (in `ramdb-tools` and `ramdb-shard`)
 cargo run --release -p ramdb-tools --bin qualify -- /tmp/ramdb-qualify 16384
 cargo run --release -p ramdb-tools --bin churn -- /tmp/ramdb-churn 16384 200
 cargo run --release -p ramdb-tools --bin hotread -- /tmp/ramdb-hotread 2
 cargo run --release -p ramdb-tools --bin crash_test -- /tmp/ramdb-crash 15
+cargo build --release -p ramdb-shard --bins
+cargo run --release -p ramdb-shard --bin cluster_crash_test -- /tmp/ramdb-cluster-crash 16
+cargo run --release -p ramdb-shard --bin shard_bench -- /tmp/ramdb-shard-bench 4 200000 20000 30 128 8
 ```
 
 ## License

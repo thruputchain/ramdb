@@ -49,14 +49,19 @@ jobs:
       - name: Docs
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps
+        run: cargo doc --locked -p ramdb -p ramdb-shard --no-deps
 
-      - name: Verify library dependency tree
+      - name: Verify library dependency trees
         run: |
           deps=$(cargo tree --locked -p ramdb --prefix none)
           echo "$deps"
           count=$(printf '%s\n' "$deps" | wc -l)
           test "$count" -eq 2
+
+          sdeps=$(cargo tree --locked -p ramdb-shard --prefix none | sort -u)
+          echo "$sdeps"
+          scount=$(printf '%s\n' "$sdeps" | wc -l)
+          test "$scount" -eq 3
 
   test:
     name: Test (${{ matrix.target }})
@@ -107,8 +112,10 @@ jobs:
           cargo run --locked --example sharded
           cargo run --locked --example group_commit
 
-      - name: SIGKILL crash recovery test
+      - name: SIGKILL crash recovery tests
         run: |
-          rm -rf "${RUNNER_TEMP}/ramdb-crash"
+          rm -rf "${RUNNER_TEMP}/ramdb-crash" "${RUNNER_TEMP}/ramdb-cluster-crash"
           cargo run --locked --release -p ramdb-tools --bin crash_test -- "${RUNNER_TEMP}/ramdb-crash" 10
-          rm -rf "${RUNNER_TEMP}/ramdb-crash"
+          cargo build --locked --release -p ramdb-shard --bins
+          cargo run --locked --release -p ramdb-shard --bin cluster_crash_test -- "${RUNNER_TEMP}/ramdb-cluster-crash" 8
+          rm -rf "${RUNNER_TEMP}/ramdb-crash" "${RUNNER_TEMP}/ramdb-cluster-crash"
