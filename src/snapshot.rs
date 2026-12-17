@@ -1,27 +1,27 @@
-//! Online full-snapshot writer powered directly by MVCC `ReadView`.
+//! Full-snapshot streaming writer used by both online MVCC `ReadView` snapshots and
+//! offline database creation/resharding.
 //!
-//! Because `ReadView` pins the exact committed state at `end_lsn`, snapshotting
-//! needs no pre-mutation write hooks, no writer-side mutex contention, and no
-//! drain barrier. Each shard is staged into an owned buffer under its read lock,
-//! the read lock is released before any disk I/O, and the `ReadView` is dropped
-//! as soon as scanning finishes (before `fdatasync` + atomic `rename` + `dir_sync`).
+//! For online snapshots (`write_snapshot_from_view`), `ReadView` pins the exact committed
+//! state at `end_lsn`, each shard is staged into an owned buffer under its read lock,
+//! the read lock is released before any disk I/O, and the `ReadView` is dropped as soon
+//! as scanning finishes (before `fdatasync` + atomic `rename` + `sync_dir`).
 
 use std::fs::{self, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::ReadView;
 use crate::crc32c::crc32c;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::format::{
     CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FileKind,
-    FrameHeader, FrameKind, MAX_CHUNK_BYTES, RECORD_HEADER_SIZE,
+    FrameHeader, FrameKind, MAX_CHUNK_BYTES, RECORD_HEADER_SIZE, encode_put, item_fits,
 };
 use crate::map::ShardedMap;
-use crate::os::{sync_dir, sync_file, write_all_vectored};
+use crate::os::{DirLock, create_dir_exclusive_durable, sync_dir, sync_file, write_all_vectored};
+use crate::{Config, ReadView};
 
 const SNAP_CHUNK_BYTES: usize = 256 * 1024;
 
-/// Statistics returned by [`crate::SnapshotHandle::wait`] upon snapshot completion.
+/// Statistics returned by [`crate::SnapshotHandle::wait`] or [`SnapshotWriter::finish`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SnapshotStats {
     /// Exclusive committed LSN captured by the snapshot.
@@ -32,69 +32,201 @@ pub struct SnapshotStats {
     pub bytes_written: u64,
 }
 
-/// Write a complete full snapshot for `view.lsn()` to `{end_lsn}.snap`.
+/// Streaming builder for a standalone full snapshot (`{end_lsn}.snap`) in a new database
+/// directory.
 ///
-/// Drops `view` immediately after scanning completes (before `sync_file` / `rename` /
-/// `sync_dir`) so retained old versions can be reclaimed while disk flush finishes.
-pub fn write_snapshot_from_view(
-    dir: &Path,
-    map: &ShardedMap,
-    view: ReadView,
+/// Intended for offline resharding, backup materialization, or bootstrapping a fresh
+/// `ramdb` directory directly at a historical `end_lsn` (`1 <= end_lsn < u64::MAX`) without
+/// replaying empty commits.
+///
+/// # Preconditions
+/// - Callers must supply each key at most once (guaranteed when streaming from
+///   [`crate::ReadOnlyDatabase::for_each`] or [`crate::ReadView::for_each`]).
+/// - The destination directory must not already exist; [`SnapshotWriter::create`]
+///   atomically creates the leaf directory and acquires the `ramdb` directory lock for the
+///   writer's lifetime so concurrent openers cannot race with an in-progress snapshot.
+/// - Dropping an unfinished or failed `SnapshotWriter` before `finish()`'s atomic rename
+///   removes its temporary staging file and never publishes `{end_lsn}.snap`. If `finish()`
+///   fails specifically during the post-rename directory sync, `{end_lsn}.snap` is already
+///   renamed on disk.
+pub struct SnapshotWriter {
+    dir: PathBuf,
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    file: fs::File,
+    end_lsn: u64,
+    max_item_bytes: usize,
     full_fsync: bool,
-) -> Result<SnapshotStats> {
-    let end_lsn = view.lsn();
-    let tmp_path = dir.join(DbFileName::snapshot_tmp_name(end_lsn));
-    let final_path = dir.join(DbFileName::snapshot_name(end_lsn));
-
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_path)?;
-
-    let res = stream_snapshot(&file, dir, &tmp_path, &final_path, map, view, full_fsync);
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    res
+    bytes_written: u64,
+    total_items: u64,
+    chunk_crcs: Vec<u32>,
+    chunk_buf: Vec<u8>,
+    finished: bool,
+    poisoned: bool,
+    // Held last so Drop removes tmp_path and closes `file` before releasing LOCK.
+    _lock: Option<DirLock>,
 }
 
-fn stream_snapshot(
-    file: &fs::File,
-    dir: &Path,
-    tmp_path: &Path,
-    final_path: &Path,
-    map: &ShardedMap,
-    view: ReadView,
-    full_fsync: bool,
-) -> Result<SnapshotStats> {
-    let end_lsn = view.lsn();
-
-    let hdr = FileHeader {
-        kind: FileKind::Snapshot,
-        begin_lsn: 0,
+impl SnapshotWriter {
+    /// Create a fresh database directory at `dir` and start streaming a full snapshot for
+    /// exclusive `end_lsn` (`1 <= end_lsn < u64::MAX`).
+    ///
+    /// Fails with [`Error::InvalidArgument`] if `end_lsn` is `0` or `u64::MAX`, `cfg` is
+    /// invalid, or `dir` already exists.
+    pub fn create(dir: impl AsRef<Path>, end_lsn: u64, cfg: &Config) -> Result<Self> {
+        cfg.validate()?;
+        if end_lsn == 0 || end_lsn == u64::MAX {
+            return Err(Error::invalid("snapshot end_lsn must be in 1..u64::MAX"));
+        }
+        let raw_dir = dir.as_ref();
+        let dir = match create_dir_exclusive_durable(raw_dir, cfg.full_fsync) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(Error::invalid(format!(
+                    "snapshot destination directory already exists: {}",
+                    raw_dir.display()
+                )));
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let lock = DirLock::acquire(&dir)?;
+        // Verify no other process populated `dir` between directory creation and lock acquisition.
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_name().as_os_str() != "LOCK" {
+                return Err(Error::invalid(format!(
+                    "snapshot destination directory is not empty: {}",
+                    dir.display()
+                )));
+            }
+        }
+        Self::open_tmp(
+            dir,
+            end_lsn,
+            cfg.max_item_bytes,
+            cfg.full_fsync,
+            true,
+            Some(lock),
+        )
     }
-    .encode();
-    write_all_vectored(file, &[&hdr])?;
 
-    let mut bytes_written = FILE_HEADER_SIZE as u64;
-    let mut total_items = 0u64;
-    let mut chunk_crcs: Vec<u32> = Vec::with_capacity(64);
-    let mut chunk_buf: Vec<u8> = Vec::with_capacity(SNAP_CHUNK_BYTES);
-    let mut shard_staging: Vec<u8> = Vec::with_capacity(64 * 1024);
+    /// Internal constructor used by online `write_snapshot_from_view` inside an already-open
+    /// locked database directory.
+    pub(crate) fn create_in_existing_dir(
+        dir: &Path,
+        end_lsn: u64,
+        max_item_bytes: usize,
+        full_fsync: bool,
+    ) -> Result<Self> {
+        Self::open_tmp(
+            dir.to_path_buf(),
+            end_lsn,
+            max_item_bytes,
+            full_fsync,
+            false,
+            None,
+        )
+    }
 
-    for shard_idx in 0..map.shard_count() {
-        shard_staging.clear();
-        // Copy this shard's visible records under the shard read lock, then release
-        // the lock immediately BEFORE doing any CRC or disk I/O!
-        let n_items = map.stage_shard_for_snapshot(shard_idx, end_lsn, &mut shard_staging);
-        total_items += n_items;
-        if shard_staging.is_empty() {
-            continue;
+    fn open_tmp(
+        dir: PathBuf,
+        end_lsn: u64,
+        max_item_bytes: usize,
+        full_fsync: bool,
+        exclusive_tmp: bool,
+        lock: Option<DirLock>,
+    ) -> Result<Self> {
+        let tmp_path = dir.join(DbFileName::snapshot_tmp_name(end_lsn));
+        let final_path = dir.join(DbFileName::snapshot_name(end_lsn));
+
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        if exclusive_tmp {
+            opts.create_new(true);
+        } else {
+            opts.create(true).truncate(true);
+        }
+        let file = opts.open(&tmp_path)?;
+
+        let hdr = FileHeader {
+            kind: FileKind::Snapshot,
+            begin_lsn: 0,
+        }
+        .encode();
+        if let Err(e) = write_all_vectored(&file, &[&hdr]) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(Error::Io(e));
         }
 
-        // Split `shard_staging` cleanly on record boundaries so every emitted chunk
-        // stays within `SNAP_CHUNK_BYTES` (and <= `MAX_CHUNK_BYTES`).
+        Ok(Self {
+            dir,
+            tmp_path,
+            final_path,
+            file,
+            end_lsn,
+            max_item_bytes,
+            full_fsync,
+            bytes_written: FILE_HEADER_SIZE as u64,
+            total_items: 0,
+            chunk_crcs: Vec::with_capacity(64),
+            chunk_buf: Vec::with_capacity(SNAP_CHUNK_BYTES),
+            finished: false,
+            poisoned: false,
+            _lock: lock,
+        })
+    }
+
+    /// Exclusive `end_lsn` configured for this snapshot.
+    pub fn end_lsn(&self) -> u64 {
+        self.end_lsn
+    }
+
+    /// Append one live key-value pair to the snapshot.
+    ///
+    /// Rejects empty keys and items exceeding `cfg.max_item_bytes`. Callers must ensure
+    /// keys are unique across the snapshot.
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io(std::io::Error::other(
+                "snapshot writer poisoned by earlier I/O error",
+            )));
+        }
+        if key.is_empty() {
+            return Err(Error::invalid("key must not be empty"));
+        }
+        if !item_fits(key.len(), value.len(), self.max_item_bytes) {
+            return Err(Error::TooBig {
+                key_len: key.len(),
+                val_len: value.len(),
+                max_bytes: self.max_item_bytes,
+            });
+        }
+
+        let rec_len = RECORD_HEADER_SIZE + key.len() + value.len();
+        if !self.chunk_buf.is_empty()
+            && (self.chunk_buf.len() + rec_len > SNAP_CHUNK_BYTES
+                || self.chunk_buf.len() + rec_len > MAX_CHUNK_BYTES)
+        {
+            self.flush_chunk()?;
+        }
+        encode_put(&mut self.chunk_buf, 0, key, value);
+        self.total_items += 1;
+        Ok(())
+    }
+
+    /// Append pre-encoded packed Put records staged directly from one map shard.
+    pub(crate) fn append_encoded_records(
+        &mut self,
+        shard_staging: &[u8],
+        n_items: u64,
+    ) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io(std::io::Error::other(
+                "snapshot writer poisoned by earlier I/O error",
+            )));
+        }
+        self.total_items += n_items;
         let mut off = 0usize;
         while off < shard_staging.len() {
             let key_len =
@@ -108,64 +240,130 @@ fn stream_snapshot(
             let rec_len = RECORD_HEADER_SIZE + key_len + val_len;
             debug_assert!(rec_len <= MAX_CHUNK_BYTES);
 
-            if !chunk_buf.is_empty()
-                && (chunk_buf.len() + rec_len > SNAP_CHUNK_BYTES
-                    || chunk_buf.len() + rec_len > MAX_CHUNK_BYTES)
+            if !self.chunk_buf.is_empty()
+                && (self.chunk_buf.len() + rec_len > SNAP_CHUNK_BYTES
+                    || self.chunk_buf.len() + rec_len > MAX_CHUNK_BYTES)
             {
-                bytes_written += flush_chunk(file, &mut chunk_buf, &mut chunk_crcs)?;
+                self.flush_chunk()?;
             }
-            chunk_buf.extend_from_slice(&shard_staging[off..off + rec_len]);
+            self.chunk_buf
+                .extend_from_slice(&shard_staging[off..off + rec_len]);
             off += rec_len;
+        }
+        Ok(())
+    }
+
+    /// Flush remaining records, write the checksummed `Commit` frame, `fdatasync`,
+    /// atomically rename `__{end_lsn}.snap.tmp` to `{end_lsn}.snap`, and sync the directory.
+    pub fn finish(mut self) -> Result<SnapshotStats> {
+        if self.poisoned {
+            return Err(Error::Io(std::io::Error::other(
+                "snapshot writer poisoned by earlier I/O error",
+            )));
+        }
+        if !self.chunk_buf.is_empty() {
+            self.flush_chunk()?;
+        }
+
+        let chunk_count = u32::try_from(self.chunk_crcs.len()).map_err(|_| {
+            self.poisoned = true;
+            Error::Io(std::io::Error::other(
+                "snapshot chunk count exceeds u32::MAX",
+            ))
+        })?;
+        let mut crc_bytes = Vec::with_capacity(self.chunk_crcs.len() * 4);
+        for &c in &self.chunk_crcs {
+            crc_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+        let commit_frame = CommitPayload {
+            lsn: self.end_lsn,
+            chunk_count,
+            chunks_crc: crc32c(&crc_bytes),
+        }
+        .encode_frame();
+
+        if let Err(e) = write_all_vectored(&self.file, &[&commit_frame]) {
+            self.poisoned = true;
+            return Err(Error::Io(e));
+        }
+        self.bytes_written += commit_frame.len() as u64;
+
+        if let Err(e) = sync_file(&self.file, self.full_fsync) {
+            self.poisoned = true;
+            return Err(Error::Io(e));
+        }
+        if let Err(e) = fs::rename(&self.tmp_path, &self.final_path) {
+            self.poisoned = true;
+            return Err(Error::Io(e));
+        }
+        if let Err(e) = sync_dir(&self.dir, self.full_fsync) {
+            self.poisoned = true;
+            return Err(Error::Io(e));
+        }
+
+        self.finished = true;
+        Ok(SnapshotStats {
+            end_lsn: self.end_lsn,
+            items: self.total_items,
+            bytes_written: self.bytes_written,
+        })
+    }
+
+    fn flush_chunk(&mut self) -> Result<()> {
+        let payload_crc = crc32c(&self.chunk_buf);
+        let fhdr = FrameHeader {
+            kind: FrameKind::DataChunk,
+            payload_len: self.chunk_buf.len() as u32,
+            payload_crc,
+        }
+        .encode();
+        if let Err(e) = write_all_vectored(&self.file, &[&fhdr, &self.chunk_buf]) {
+            self.poisoned = true;
+            return Err(Error::Io(e));
+        }
+        self.bytes_written += (FRAME_HEADER_SIZE + self.chunk_buf.len()) as u64;
+        self.chunk_crcs.push(payload_crc);
+        self.chunk_buf.clear();
+        Ok(())
+    }
+}
+
+impl Drop for SnapshotWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+/// Write a complete full snapshot for `view.lsn()` to `{end_lsn}.snap`.
+///
+/// Drops `view` immediately after scanning completes (before `sync_file` / `rename` /
+/// `sync_dir`) so retained old versions can be reclaimed while disk flush finishes.
+pub fn write_snapshot_from_view(
+    dir: &Path,
+    map: &ShardedMap,
+    view: ReadView,
+    max_item_bytes: usize,
+    full_fsync: bool,
+) -> Result<SnapshotStats> {
+    let end_lsn = view.lsn();
+    let mut writer =
+        SnapshotWriter::create_in_existing_dir(dir, end_lsn, max_item_bytes, full_fsync)?;
+    let mut shard_staging: Vec<u8> = Vec::with_capacity(64 * 1024);
+
+    for shard_idx in 0..map.shard_count() {
+        shard_staging.clear();
+        // Copy this shard's visible records under the shard read lock, then release
+        // the lock immediately BEFORE doing any CRC or disk I/O!
+        let n_items = map.stage_shard_for_snapshot(shard_idx, end_lsn, &mut shard_staging);
+        if !shard_staging.is_empty() {
+            writer.append_encoded_records(&shard_staging, n_items)?;
         }
     }
 
     // Scanning is done! Release the pinned MVCC view BEFORE flushing/syncing to disk.
     drop(view);
 
-    if !chunk_buf.is_empty() {
-        bytes_written += flush_chunk(file, &mut chunk_buf, &mut chunk_crcs)?;
-    }
-
-    let chunk_count = u32::try_from(chunk_crcs.len()).map_err(|_| {
-        crate::error::Error::Io(std::io::Error::other(
-            "snapshot chunk count exceeds u32::MAX",
-        ))
-    })?;
-    let mut crc_bytes = Vec::with_capacity(chunk_crcs.len() * 4);
-    for &c in &chunk_crcs {
-        crc_bytes.extend_from_slice(&c.to_le_bytes());
-    }
-    let commit_frame = CommitPayload {
-        lsn: end_lsn,
-        chunk_count,
-        chunks_crc: crc32c(&crc_bytes),
-    }
-    .encode_frame();
-    write_all_vectored(file, &[&commit_frame])?;
-    bytes_written += commit_frame.len() as u64;
-
-    sync_file(file, full_fsync)?;
-    fs::rename(tmp_path, final_path)?;
-    sync_dir(dir, full_fsync)?;
-
-    Ok(SnapshotStats {
-        end_lsn,
-        items: total_items,
-        bytes_written,
-    })
-}
-
-fn flush_chunk(file: &fs::File, chunk_buf: &mut Vec<u8>, chunk_crcs: &mut Vec<u32>) -> Result<u64> {
-    let payload_crc = crc32c(chunk_buf);
-    let fhdr = FrameHeader {
-        kind: FrameKind::DataChunk,
-        payload_len: chunk_buf.len() as u32,
-        payload_crc,
-    }
-    .encode();
-    write_all_vectored(file, &[&fhdr, chunk_buf])?;
-    let written = (FRAME_HEADER_SIZE + chunk_buf.len()) as u64;
-    chunk_crcs.push(payload_crc);
-    chunk_buf.clear();
-    Ok(written)
+    writer.finish()
 }

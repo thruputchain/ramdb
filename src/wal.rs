@@ -362,7 +362,9 @@ impl WalWriter {
         }
 
         let commit_lsn = self.cur_lsn.load(Ordering::Relaxed);
-        let target_lsn = commit_lsn + 1;
+        let target_lsn = commit_lsn.checked_add(1).ok_or_else(|| {
+            Error::Io(std::io::Error::other("WAL LSN space exhausted (u64::MAX)"))
+        })?;
 
         let mut st = self.shared.queue_mu.lock().unwrap();
         if let Some(ref msg) = st.io_error {

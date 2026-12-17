@@ -127,6 +127,31 @@ pub fn create_dir_all_durable(dir: &Path, full_fsync: bool) -> io::Result<PathBu
     fs::canonicalize(&abs)
 }
 
+/// Atomically create a brand-new leaf directory at `dir` (failing with `AlreadyExists` if
+/// `dir` already exists), durably syncing any newly created parents, `dir`'s parent, and
+/// `dir` itself, and return its canonical absolute path.
+pub fn create_dir_exclusive_durable(dir: &Path, full_fsync: bool) -> io::Result<PathBuf> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    if let Some(parent) = abs.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        let _ = create_dir_all_durable(parent, full_fsync)?;
+    }
+    fs::create_dir(&abs)?;
+    if let Some(parent) = abs.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        sync_dir(parent, full_fsync)?;
+    }
+    sync_dir(&abs, full_fsync)?;
+    fs::canonicalize(&abs)
+}
+
 /// Advisory exclusive process lock held for the lifetime of a `Database`.
 pub struct DirLock {
     file: File,

@@ -29,7 +29,7 @@ use std::thread::{self, JoinHandle};
 
 pub use error::{Error, Result};
 pub use format::DEFAULT_MAX_ITEM_BYTES;
-pub use snapshot::SnapshotStats;
+pub use snapshot::{SnapshotStats, SnapshotWriter};
 pub use wal::SyncStats;
 
 use format::RecordKind;
@@ -870,6 +870,7 @@ impl Database {
                     &thread_inner.dir,
                     &thread_inner.map,
                     view,
+                    thread_inner.cfg.max_item_bytes,
                     thread_inner.cfg.full_fsync,
                 );
 

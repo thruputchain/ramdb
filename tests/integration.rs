@@ -1159,3 +1159,81 @@ fn sharded_zero_2pc_partial_commit_with_snapshot_recovers_to_common_lsn() {
         assert_eq!(db.stats().current_lsn, 5);
     }
 }
+
+#[test]
+fn snapshot_writer_creates_standalone_db_empty_shard_and_rejects_bad_inputs() {
+    use ramdb::SnapshotWriter;
+
+    let root = TempDir::new("snap_writer");
+    let cfg = test_cfg();
+
+    // Rejects end_lsn == 0, end_lsn == u64::MAX, and existing directories.
+    assert!(matches!(
+        SnapshotWriter::create(root.path().join("zero"), 0, &cfg),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        SnapshotWriter::create(root.path().join("max"), u64::MAX, &cfg),
+        Err(Error::InvalidArgument(_))
+    ));
+    let existing = root.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    assert!(matches!(
+        SnapshotWriter::create(&existing, 10, &cfg),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Populated shard at H = 42 (locks destination dir while open).
+    let dir_a = root.path().join("shard-a");
+    let mut w = SnapshotWriter::create(&dir_a, 42, &cfg).unwrap();
+    assert!(matches!(
+        Database::open(&dir_a, cfg.clone()),
+        Err(Error::Locked)
+    ));
+    assert_eq!(w.end_lsn(), 42);
+    assert!(matches!(w.put(b"", b"v"), Err(Error::InvalidArgument(_))));
+    assert!(matches!(
+        w.put(b"k", &vec![0u8; 64 * 1024]),
+        Err(Error::TooBig { .. })
+    ));
+    for i in 0..500u64 {
+        w.put(&key_bytes(i), &val_bytes(i, 96)).unwrap();
+    }
+    let stats = w.finish().unwrap();
+    assert_eq!(stats.end_lsn, 42);
+    assert_eq!(stats.items, 500);
+    assert_eq!(Database::verify_with_config(&dir_a, &cfg).unwrap(), 42);
+
+    let ro = Database::open_at_lsn(&dir_a, 42, cfg.clone()).unwrap();
+    assert_eq!(ro.len(), 500);
+    drop(ro);
+
+    let mut db = Database::open(&dir_a, cfg.clone()).unwrap();
+    assert_eq!(db.stats().current_lsn, 42);
+    assert_eq!(db.stats().oldest_recoverable_lsn, 42);
+    for i in 0..500u64 {
+        assert_eq!(db.get(&key_bytes(i)).unwrap(), val_bytes(i, 96));
+    }
+    db.put(b"after", b"ok").unwrap();
+    assert_eq!(db.sync().unwrap(), 43);
+    drop(db);
+
+    // Empty shard (0 keys) at H = 42 opens cleanly at LSN 42.
+    let dir_empty = root.path().join("shard-empty");
+    let w_empty = SnapshotWriter::create(&dir_empty, 42, &cfg).unwrap();
+    let empty_stats = w_empty.finish().unwrap();
+    assert_eq!(empty_stats.items, 0);
+    assert_eq!(Database::verify_with_config(&dir_empty, &cfg).unwrap(), 42);
+    let db_empty = Database::open(&dir_empty, cfg.clone()).unwrap();
+    assert_eq!(db_empty.stats().current_lsn, 42);
+    assert_eq!(db_empty.stats().items, 0);
+
+    // Dropped unfinished writer leaves no canonical snapshot file behind.
+    let dir_aborted = root.path().join("shard-aborted");
+    {
+        let mut w_drop = SnapshotWriter::create(&dir_aborted, 42, &cfg).unwrap();
+        w_drop.put(b"k", b"v").unwrap();
+    }
+    assert!(!dir_aborted.join("42.snap").exists());
+    assert!(!dir_aborted.join("__42.snap.tmp").exists());
+}
