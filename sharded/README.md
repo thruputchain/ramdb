@@ -70,7 +70,7 @@ Defaults: `PREFIX_LEN = 0` (full-key hash), `WAL_THRESHOLD_BYTES = 128 MiB`, `RI
 
 ## Binaries, Tests & Benchmarks
 
-See [`../docs/BENCHMARKS.md`](../docs/BENCHMARKS.md) for Linux EPYC 9554 `shard_bench` and offline resharding measurements (up to 2.12M durable ops/s on 8 shards at 50k ops/block and 1.07M items/s offline `4 -> 8` resharding).
+See [`../docs/benchmarks.md`](../docs/benchmarks.md) for Linux EPYC 9554 `shard_bench` and offline resharding measurements (up to 2.12M durable ops/s on 8 shards at 50k ops/block and 1.07M items/s offline `4 -> 8` resharding).
 
 ```bash
 # Integration tests (fencing, wiped-db rejection, worker distribution, partial-commit

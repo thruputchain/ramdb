@@ -1,6 +1,6 @@
-# ramdb Design and Concurrency
+# ramdb Architecture
 
-This document describes the architecture, lock hierarchy, MVCC visibility and garbage collection invariants, and `unsafe` boundaries of `ramdb`.
+This document describes the architecture, lock hierarchy, durability and failure contract, MVCC visibility and garbage collection invariants, allocator guidance, and `unsafe` boundaries of `ramdb`.
 
 ## System Overview
 
@@ -55,7 +55,7 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 - **WAL write/sync errors & Linux page-cache limit:** A WAL write or sync error poisons `WalWriter` (preserving the original OS errno / `ErrorKind`, which also takes precedence over `Error::Poisoned`), returns `Error::Io`, and does not advance in-process `committed_lsn`. When `sync_file` fails during a commit, `ramdb-wal` issues a best-effort `ftruncate` back to the last durably synced commit offset before poisoning so a writable filesystem invalidates the unacked commit frame in the page cache; on writable open, `load_wal_file` also syncs the final retained WAL file (even when all surviving commits are snapshot-covered) so any prior unsynced truncation is durable before a replacement WAL is created. This is defense-in-depth, not a cure for storage faults: on Linux, failed writeback marks the affected page-cache pages clean while per-fd error reporting (`errseq_t`) allows a freshly opened fd's re-`fsync` to return `0`. If `ftruncate` fails (for example `EROFS`) or the host crashes before the next open syncs it, a restart can still accept that commit — treat storage `EIO` as a host/disk fault rather than blindly auto-restarting, and always reopen and inspect `current_lsn` before retrying.
 - **WAL rollover errors:** Rollover runs *after* the preceding commit is durable, so that `sync()` succeeds and advances `committed_lsn`, while all subsequent writes, syncs, and snapshots fail with `Error::Io`.
 - **Snapshot failures & overlap:** `sync_and_snapshot()` always commits the epoch first; if another snapshot is already running, it returns `Ok((end_lsn, handle))` where `handle.wait()` yields `Err(Error::Busy)`. Failed snapshots remove temp files, unpin their `ReadView`, clear `snapshot_running`, and preserve prior WAL/snapshot coverage.
-- **Recovery, verification & rollback:** See [docs/FORMAT.md](FORMAT.md#recovery-and-torn-tail-rules) for the exact torn-tail rules, strict `Database::verify`, read-only post-crash `Database::verify_recoverable`, `Database::open_at_lsn`, and two-phase `Database::open_truncate`. Read-write `Database::open` surfaces any truncated torn tail via `DbStats::torn_tail_bytes_truncated` / `torn_tail_reason` and a best-effort `stderr` diagnostic.
+- **Recovery, verification & rollback:** See [docs/storage-format.md](storage-format.md#recovery-and-torn-tail-rules) for the exact torn-tail rules, strict `Database::verify`, read-only post-crash `Database::verify_recoverable`, `Database::open_at_lsn`, and two-phase `Database::open_truncate`. Read-write `Database::open` surfaces any truncated torn tail via `DbStats::torn_tail_bytes_truncated` / `torn_tail_reason` and a best-effort `stderr` diagnostic.
 - **Exclusive directory lock:** `Database::open` holds a non-blocking `flock` on `LOCK`. Surviving `Reader` and `ReadView` handles hold only in-memory references and never delay WAL shutdown or `LOCK` release when `Database` drops.
 - **macOS sync mode:** `Config::full_fsync` defaults to `true` (`fcntl(F_FULLFSYNC)`) on macOS for power-loss durability. Set `full_fsync: false` for plain `fsync(2)` when benchmarking. Ignored on Linux (`fdatasync(2)`).
 - **Empty keys:** Rejected on write and during recovery (`Error::InvalidArgument` / `Error::Corruption`).
@@ -80,7 +80,7 @@ The original C++ `ramdb` uses an `mmap`-backed moving slab allocator with a para
 
 `ramdb` does not set a `#[global_allocator]` and stays strictly `libc`-only so host applications retain full control over their allocator and dependency tree.
 
-On multi-core Linux systems, glibc `malloc` becomes the primary bottleneck on high-concurrency `grow`, `replace`, and `churn` workloads (see [docs/BENCHMARKS.md](BENCHMARKS.md)). Production binaries should configure `jemalloc` (for example `tikv-jemallocator` or `LD_PRELOAD=libjemalloc.so.2`) or `mimalloc`:
+On multi-core Linux systems, glibc `malloc` becomes the primary bottleneck on high-concurrency `grow`, `replace`, and `churn` workloads (see [docs/benchmarks.md](benchmarks.md)). Production binaries should configure `jemalloc` (for example `tikv-jemallocator` or `LD_PRELOAD=libjemalloc.so.2`) or `mimalloc`:
 
 ```rust
 // In your application binary (not a library crate):

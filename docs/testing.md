@@ -39,4 +39,4 @@ cargo build --release -p ramdb-shard --bins
 cargo run --release -p ramdb-shard --bin cluster_crash_test -- /tmp/ramdb-cluster-crash 16
 ```
 
-For benchmark commands (`qualify`, `churn`, `hotread`, `shard_bench`) and hardware results, see [docs/BENCHMARKS.md](BENCHMARKS.md).
+For benchmark commands (`qualify`, `churn`, `hotread`, `shard_bench`) and hardware results, see [docs/benchmarks.md](benchmarks.md).

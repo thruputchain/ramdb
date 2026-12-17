@@ -73,11 +73,11 @@ let stats = snap.wait()?;
 println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
 ```
 
-> **Note on `Epoch` drop semantics & allocators:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). On multi-core Linux, configure `jemalloc` or `mimalloc` in your application binary to avoid glibc `malloc` contention. See [docs/DESIGN.md](docs/DESIGN.md) for the full durability, failure, and allocator guide.
+> **Note on `Epoch` drop semantics & allocators:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). On multi-core Linux, configure `jemalloc` or `mimalloc` in your application binary to avoid glibc `malloc` contention. See [docs/architecture.md](docs/architecture.md) for the full durability, failure, and allocator guide.
 
 ## Performance at a Glance
 
-Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, `jemalloc`). Write numbers are **batched durable throughput** (one `fdatasync` per epoch/block). Full Linux and macOS tables, allocator comparisons, and reproduce commands live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, `jemalloc`). Write numbers are **batched durable throughput** (one `fdatasync` per epoch/block). Full Linux and macOS tables, allocator comparisons, and reproduce commands live in [docs/benchmarks.md](docs/benchmarks.md).
 
 | Workload | Result | Context |
 | --- | --- | --- |
@@ -101,10 +101,10 @@ Its design draws on a decade of systems and database research:
 
 | Path | Contents |
 | --- | --- |
-| [docs/DESIGN.md](docs/DESIGN.md) | Architecture, lock hierarchy, durability & failure contract, MVCC/GC proof, online snapshots, allocator guide, and `unsafe` audit |
-| [docs/FORMAT.md](docs/FORMAT.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites, glibc vs. `jemalloc`, and sharded cluster measurements |
-| [docs/TESTING.md](docs/TESTING.md) | CI matrix, deterministic I/O fault injection, parser/recovery fuzzers, `SIGKILL` crash oracles, and full dev commands |
+| [docs/architecture.md](docs/architecture.md) | Architecture, lock hierarchy, durability & failure contract, MVCC/GC proof, online snapshots, allocator guide, and `unsafe` audit |
+| [docs/storage-format.md](docs/storage-format.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
+| [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites, glibc vs. `jemalloc`, and sharded cluster measurements |
+| [docs/testing.md](docs/testing.md) | CI matrix, deterministic I/O fault injection, parser/recovery fuzzers, `SIGKILL` crash oracles, and full dev commands |
 | [sharded/README.md](sharded/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, sizing guide, and offline resharding |
 | [`examples/`](examples/) | Runnable examples: [`ledger.rs`](examples/ledger.rs), [`sharded.rs`](examples/sharded.rs), [`group_commit.rs`](examples/group_commit.rs) |
 
@@ -114,7 +114,7 @@ cargo run --example ledger
 cargo run --example sharded
 ```
 
-See [docs/TESTING.md](docs/TESTING.md) for lints, rustdoc, crash tests, and release checks.
+See [docs/testing.md](docs/testing.md) for lints, rustdoc, crash tests, and release checks.
 
 ## License
 
