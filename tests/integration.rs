@@ -1260,6 +1260,7 @@ fn parallel_recovery_preserves_exact_key_order_and_rejects_mid_wave_corruption()
 
     // Commit 5 post-snapshot epochs that repeatedly overwrite AND remove overlapping keys
     // (including same-epoch repeated writes to the same keys across write-ahead chunks).
+    let mut expected_at_lsn3 = Vec::new();
     for epoch in 0..5u64 {
         for k in 0..4_000u64 {
             let v = val_bytes(k.wrapping_mul(31).wrapping_add(epoch), 200);
@@ -1279,7 +1280,13 @@ fn parallel_recovery_preserves_exact_key_order_and_rejects_mid_wave_corruption()
                     .unwrap();
             }
         }
-        assert_eq!(db.sync().unwrap(), epoch + 2);
+        let lsn = db.sync().unwrap();
+        assert_eq!(lsn, epoch + 2);
+        if lsn == 3 {
+            for k in 0..num_keys {
+                expected_at_lsn3.push(db.get(&key_bytes(k)));
+            }
+        }
     }
 
     // Record exact expected final state before closing.
@@ -1289,8 +1296,30 @@ fn parallel_recovery_preserves_exact_key_order_and_rejects_mid_wave_corruption()
     }
     drop(db);
 
-    // Parallel verify + parallel reopen must match every single key identically.
+    // Parallel verify, point-in-time `open_at_lsn` mid-wave stop, and parallel reopen must match.
     assert_eq!(Database::verify_with_config(dir.path(), &cfg).unwrap(), 6);
+    let ro3 = Database::open_at_lsn(dir.path(), 3, cfg.clone()).unwrap();
+    assert_eq!(ro3.loaded_lsn(), 3);
+    assert_eq!(
+        ro3.len(),
+        expected_at_lsn3.iter().filter(|v| v.is_some()).count()
+    );
+    for (k, want) in expected_at_lsn3.iter().enumerate() {
+        assert_eq!(
+            ro3.get(&key_bytes(k as u64)),
+            *want,
+            "mismatch on key {k} at open_at_lsn(3)"
+        );
+    }
+    drop(ro3);
+
+    // Also verify single-threaded mode (`recovery_threads = 1`) produces identical results.
+    let mut single_cfg = cfg.clone();
+    single_cfg.recovery_threads = 1;
+    assert_eq!(
+        Database::verify_with_config(dir.path(), &single_cfg).unwrap(),
+        6
+    );
     let reopened = Database::open(dir.path(), cfg.clone()).unwrap();
     assert_eq!(reopened.stats().current_lsn, 6);
     assert_eq!(

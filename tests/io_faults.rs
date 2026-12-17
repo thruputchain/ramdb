@@ -291,29 +291,39 @@ fn large_single_epoch_spills_recovery_buffer_and_replays_cleanly() {
     let mut cfg = fault_cfg();
     cfg.wal_write_ahead_bytes = 64 * 1024;
 
-    // Write > 34 MiB of repeated overwrites inside ONE single epoch (exceeding the 32 MiB
-    // in-memory batch cache so recovery exercises two-pass offset replay), followed by a second
-    // epoch to confirm the reader seeks cleanly back to `resume_pos` after replay.
+    // Commit a small prefix epoch first (so the wave has a committed prefix before the spill),
+    // then write > 34 MiB of repeated overwrites inside ONE single epoch (exceeding the 32 MiB
+    // in-memory batch cache so recovery exercises two-pass offset replay), followed by a third
+    // epoch (to confirm clean seek to `resume_pos`) and a snapshot (so `verify` also exercises
+    // spilled snapshot-covered commit skipping).
     {
         let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put(b"before_spill", b"prefix_ok").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+
         let mut val = vec![0u8; 4096];
         for round in 0..8_600u32 {
             let key = (round % 32).to_le_bytes();
             val[0..4].copy_from_slice(&round.to_le_bytes());
             db.put(&key, &val).unwrap();
         }
-        assert_eq!(db.sync().unwrap(), 1);
-
-        db.put(b"after_spill", b"epoch2_ok").unwrap();
         assert_eq!(db.sync().unwrap(), 2);
+
+        db.put(b"after_spill", b"epoch3_ok").unwrap();
+        assert_eq!(db.sync().unwrap(), 3);
     }
 
-    assert_eq!(Database::verify(dir.path()).unwrap(), 2);
-    let reopened = Database::open(dir.path(), cfg).unwrap();
-    assert_eq!(reopened.stats().current_lsn, 2);
+    // First verify + reopen from WAL only (exercises prefix flush + spilled WAL apply).
+    assert_eq!(Database::verify(dir.path()).unwrap(), 3);
+    let mut reopened = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert_eq!(reopened.stats().current_lsn, 3);
+    assert_eq!(
+        reopened.get(b"before_spill").as_deref(),
+        Some(b"prefix_ok".as_slice())
+    );
     assert_eq!(
         reopened.get(b"after_spill").as_deref(),
-        Some(b"epoch2_ok".as_slice())
+        Some(b"epoch3_ok".as_slice())
     );
     // Verify final overwritten value for every key 0..32 from the spilled epoch.
     for k in 0..32u32 {
@@ -322,6 +332,23 @@ fn large_single_epoch_spills_recovery_buffer_and_replays_cleanly() {
         assert_eq!(got.len(), 4096);
         assert_eq!(&got[0..4], &last_round.to_le_bytes());
     }
+
+    // Take a snapshot while pinning min_retained_lsn = Some(0) so 0.log (containing the spilled
+    // epoch) remains on disk and `verify` exercises spilled snapshot-covered skip under verify_all.
+    reopened.set_min_retained_lsn(Some(0));
+    reopened.put(b"post_snap", b"ok").unwrap();
+    let (lsn4, snap) = reopened.sync_and_snapshot().unwrap();
+    assert_eq!(lsn4, 4);
+    snap.wait().unwrap();
+    drop(reopened);
+
+    assert_eq!(Database::verify(dir.path()).unwrap(), 4);
+    let reopened2 = Database::open(dir.path(), cfg).unwrap();
+    assert_eq!(reopened2.stats().current_lsn, 4);
+    assert_eq!(
+        reopened2.get(b"post_snap").as_deref(),
+        Some(b"ok".as_slice())
+    );
 }
 
 #[test]

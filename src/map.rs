@@ -1055,13 +1055,19 @@ impl ShardedMap {
         chunks: &[WaveChunk],
         is_snapshot: bool,
         max_item_bytes: usize,
+        max_threads: usize,
         file_label: &str,
     ) -> Result<()> {
         if chunks.is_empty() {
             return Ok(());
         }
+        assert!(
+            arena.len() <= u32::MAX as usize && chunks.len() <= u32::MAX as usize,
+            "recovery wave exceeds u32 index bounds"
+        );
         let total_bytes: usize = chunks.iter().map(|c| c.len).sum();
-        let workers = recovery_worker_count(chunks.len(), total_bytes, self.shards.len());
+        let workers =
+            recovery_worker_count(chunks.len(), total_bytes, self.shards.len(), max_threads);
         if workers <= 1 {
             return self.apply_recovery_wave_inline(arena, chunks, max_item_bytes, file_label);
         }

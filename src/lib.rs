@@ -71,6 +71,9 @@ pub struct Config {
     /// Optional minimum LSN that background and post-snapshot cleanup must keep recoverable
     /// via [`Database::open_at_lsn`] or [`Database::open_truncate`] (`None` disables the floor).
     pub min_retained_lsn: Option<u64>,
+    /// Maximum worker threads used during parallel recovery and verification (`0` = auto up to 16;
+    /// `1` forces single-threaded inline recovery/verification with zero thread spawning).
+    pub recovery_threads: usize,
 }
 
 impl Default for Config {
@@ -93,6 +96,7 @@ impl Default for Config {
             full_fsync: false,
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
             min_retained_lsn: None,
+            recovery_threads: 0,
         }
     }
 }
@@ -596,6 +600,7 @@ impl Database {
             false,
             false,
             cfg.max_item_bytes,
+            cfg.recovery_threads,
             cfg.full_fsync,
             Some(&mut map),
         )?;
@@ -626,6 +631,7 @@ impl Database {
             false,
             true,
             cfg.max_item_bytes,
+            cfg.recovery_threads,
             false,
             None,
         )?;
@@ -649,6 +655,7 @@ impl Database {
             !truncate,
             false,
             cfg.max_item_bytes,
+            cfg.recovery_threads,
             cfg.full_fsync,
             Some(&mut map),
         )?;

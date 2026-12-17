@@ -16,6 +16,8 @@ use crate::os::{sync_dir, sync_file};
 
 /// Target raw payload bytes per parallel recovery wave (caps temporary recovery scratch RAM).
 const PARALLEL_WAVE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum chunks buffered per wave (caps `WaveChunk` metadata to ~3 MiB on tiny-commit WALs).
+const PARALLEL_WAVE_MAX_CHUNKS: usize = 65_536;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ChunkMode {
@@ -37,14 +39,17 @@ pub(crate) fn recovery_worker_count(
     chunk_count: usize,
     total_bytes: usize,
     num_shards: usize,
+    max_threads: usize,
 ) -> usize {
-    if chunk_count <= 1 || total_bytes < 128 * 1024 || num_shards <= 1 {
+    if max_threads == 1 || chunk_count <= 1 || total_bytes < 128 * 1024 || num_shards <= 1 {
         return 1;
     }
     let avail = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let cap = if total_bytes >= 2 * 1024 * 1024 {
+    let cap = if max_threads > 0 {
+        max_threads.min(64)
+    } else if total_bytes >= 2 * 1024 * 1024 {
         16
     } else {
         8
@@ -62,13 +67,14 @@ fn verify_recovery_wave(
     arena: &[u8],
     chunks: &[WaveChunk],
     max_item_bytes: usize,
+    max_threads: usize,
     file_label: &str,
 ) -> Result<()> {
     if chunks.is_empty() {
         return Ok(());
     }
     let total_bytes: usize = chunks.iter().map(|c| c.len).sum();
-    let workers = recovery_worker_count(chunks.len(), total_bytes, 16);
+    let workers = recovery_worker_count(chunks.len(), total_bytes, 16, max_threads);
     if workers <= 1 {
         for chunk in chunks {
             let payload = &arena[chunk.start..chunk.start + chunk.len];
@@ -139,11 +145,19 @@ fn process_wave(
     chunks: &[WaveChunk],
     is_snapshot: bool,
     max_item_bytes: usize,
+    max_threads: usize,
     file_label: &str,
 ) -> Result<()> {
     match map {
-        Some(m) => m.apply_recovery_wave(arena, chunks, is_snapshot, max_item_bytes, file_label),
-        None => verify_recovery_wave(arena, chunks, max_item_bytes, file_label),
+        Some(m) => m.apply_recovery_wave(
+            arena,
+            chunks,
+            is_snapshot,
+            max_item_bytes,
+            max_threads,
+            file_label,
+        ),
+        None => verify_recovery_wave(arena, chunks, max_item_bytes, max_threads, file_label),
     }
 }
 
@@ -347,12 +361,14 @@ fn rest_is_zero<R: Read>(r: &mut R) -> std::io::Result<bool> {
 ///   If `false` (`verify` / `open_at_lsn`), opens every file read-only and leaves tails untouched.
 /// - `verify_all`: if `true`, validates every snapshot and WAL file in `dir`, not just the active
 ///   recovery suffix.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn recover(
     dir: &Path,
     target_lsn: Option<u64>,
     truncate_tail: bool,
     verify_all: bool,
     max_item_bytes: usize,
+    max_threads: usize,
     full_fsync: bool,
     mut map: Option<&mut ShardedMap>,
 ) -> Result<RecoveryInfo> {
@@ -364,7 +380,7 @@ pub(crate) fn recover(
     if verify_all {
         // Validate every snapshot file present in the directory.
         for snap in &snaps {
-            load_snapshot_file(dir, snap, max_item_bytes, &mut None)?;
+            load_snapshot_file(dir, snap, max_item_bytes, max_threads, &mut None)?;
         }
     }
 
@@ -376,7 +392,7 @@ pub(crate) fn recover(
 
     if let Some(snap) = chosen_snap {
         if !(verify_all && map.is_none()) {
-            load_snapshot_file(dir, snap, max_item_bytes, &mut map)?;
+            load_snapshot_file(dir, snap, max_item_bytes, max_threads, &mut map)?;
         }
         cur_lsn = snap.end_lsn;
         max_snapshot_end_lsn = snap.end_lsn;
@@ -434,6 +450,7 @@ pub(crate) fn recover(
             truncate_tail,
             verify_all,
             max_item_bytes,
+            max_threads,
             full_fsync,
             &mut map,
         )?;
@@ -456,6 +473,7 @@ fn load_snapshot_file(
     dir: &Path,
     snap: &SnapshotFile,
     max_item_bytes: usize,
+    max_threads: usize,
     map: &mut Option<&mut ShardedMap>,
 ) -> Result<()> {
     if snap.end_lsn == 0 {
@@ -545,8 +563,16 @@ fn load_snapshot_file(
                     expected_crc: fhdr.payload_crc,
                     mode,
                 });
-                if arena.len() >= PARALLEL_WAVE_BYTES {
-                    process_wave(map, &arena, &wave, true, max_item_bytes, &label)?;
+                if arena.len() >= PARALLEL_WAVE_BYTES || wave.len() >= PARALLEL_WAVE_MAX_CHUNKS {
+                    process_wave(
+                        map,
+                        &arena,
+                        &wave,
+                        true,
+                        max_item_bytes,
+                        max_threads,
+                        &label,
+                    )?;
                     arena.clear();
                     wave.clear();
                 }
@@ -593,7 +619,15 @@ fn load_snapshot_file(
                         snap.name
                     )));
                 }
-                process_wave(map, &arena, &wave, true, max_item_bytes, &label)?;
+                process_wave(
+                    map,
+                    &arena,
+                    &wave,
+                    true,
+                    max_item_bytes,
+                    max_threads,
+                    &label,
+                )?;
                 arena.clear();
                 wave.clear();
                 saw_commit = true;
@@ -621,6 +655,7 @@ fn load_wal_file(
     truncate_tail: bool,
     verify_all: bool,
     max_item_bytes: usize,
+    max_threads: usize,
     full_fsync: bool,
     map: &mut Option<&mut ShardedMap>,
 ) -> Result<()> {
@@ -690,10 +725,12 @@ fn load_wal_file(
         resume_pos: u64,
         wal_name: &str,
         max_item_bytes: usize,
+        max_threads: usize,
         map: &mut Option<&mut ShardedMap>,
         arena: &mut Vec<u8>,
         wave: &mut Vec<WaveChunk>,
     ) -> Result<()> {
+        debug_assert!(arena.is_empty() && wave.is_empty());
         arena.clear();
         wave.clear();
         for meta in pending_meta {
@@ -708,14 +745,30 @@ fn load_wal_file(
                 expected_crc: meta.payload_crc,
                 mode,
             });
-            if arena.len() >= MAX_BUFFERED_BATCH_BYTES {
-                process_wave(map, arena, wave, false, max_item_bytes, wal_name)?;
+            if arena.len() >= MAX_BUFFERED_BATCH_BYTES || wave.len() >= PARALLEL_WAVE_MAX_CHUNKS {
+                process_wave(
+                    map,
+                    arena,
+                    wave,
+                    false,
+                    max_item_bytes,
+                    max_threads,
+                    wal_name,
+                )?;
                 arena.clear();
                 wave.clear();
             }
         }
         if !wave.is_empty() {
-            process_wave(map, arena, wave, false, max_item_bytes, wal_name)?;
+            process_wave(
+                map,
+                arena,
+                wave,
+                false,
+                max_item_bytes,
+                max_threads,
+                wal_name,
+            )?;
             arena.clear();
             wave.clear();
         }
@@ -831,6 +884,7 @@ fn load_wal_file(
                                 &wave[..pending_start_chunk],
                                 false,
                                 max_item_bytes,
+                                max_threads,
                                 &wal.name,
                             )?;
                         }
@@ -839,6 +893,7 @@ fn load_wal_file(
                                 &arena,
                                 &wave[pending_start_chunk..],
                                 max_item_bytes,
+                                max_threads,
                                 &wal.name,
                             )?;
                         }
@@ -939,6 +994,7 @@ fn load_wal_file(
                                 pos,
                                 &wal.name,
                                 max_item_bytes,
+                                max_threads,
                                 &mut None,
                                 &mut arena,
                                 &mut wave,
@@ -949,8 +1005,18 @@ fn load_wal_file(
                             c.mode = skip_mode;
                         }
                         pending_start_chunk = wave.len();
-                        if arena.len() >= PARALLEL_WAVE_BYTES {
-                            process_wave(map, &arena, &wave, false, max_item_bytes, &wal.name)?;
+                        if arena.len() >= PARALLEL_WAVE_BYTES
+                            || wave.len() >= PARALLEL_WAVE_MAX_CHUNKS
+                        {
+                            process_wave(
+                                map,
+                                &arena,
+                                &wave,
+                                false,
+                                max_item_bytes,
+                                max_threads,
+                                &wal.name,
+                            )?;
                             arena.clear();
                             wave.clear();
                             pending_start_chunk = 0;
@@ -996,6 +1062,7 @@ fn load_wal_file(
                         pos,
                         &wal.name,
                         max_item_bytes,
+                        max_threads,
                         map,
                         &mut arena,
                         &mut wave,
@@ -1005,8 +1072,17 @@ fn load_wal_file(
                         c.mode = apply_mode;
                     }
                     pending_start_chunk = wave.len();
-                    if arena.len() >= PARALLEL_WAVE_BYTES {
-                        process_wave(map, &arena, &wave, false, max_item_bytes, &wal.name)?;
+                    if arena.len() >= PARALLEL_WAVE_BYTES || wave.len() >= PARALLEL_WAVE_MAX_CHUNKS
+                    {
+                        process_wave(
+                            map,
+                            &arena,
+                            &wave,
+                            false,
+                            max_item_bytes,
+                            max_threads,
+                            &wal.name,
+                        )?;
                         arena.clear();
                         wave.clear();
                         pending_start_chunk = 0;
@@ -1032,7 +1108,15 @@ fn load_wal_file(
     }
 
     if !wave.is_empty() {
-        process_wave(map, &arena, &wave, false, max_item_bytes, &wal.name)?;
+        process_wave(
+            map,
+            &arena,
+            &wave,
+            false,
+            max_item_bytes,
+            max_threads,
+            &wal.name,
+        )?;
     }
 
     if uncommitted {

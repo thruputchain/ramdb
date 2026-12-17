@@ -216,7 +216,7 @@ All `unsafe` code in the library crate is confined to two small leaf modules (se
 
 Every commit runs in CI across x86_64 Linux, ARM64 Linux, and macOS (Rust 1.96 MSRV):
 - **Unit & integration suite (`tests/integration.rs`):** read-your-own-writes vs committed `Reader` isolation, concurrent multi-account balance conservation under `ReadView`, non-oldest-pin MVCC GC, `open_at_lsn`, `open_truncate`, `min_retained_lsn` zero-2PC multi-shard rollback, and corruption rejection (missing middle WAL, duplicate commits, non-canonical filenames, interior zeros, length bitflips).
-- **Deterministic I/O & crash-edge tests (`tests/io_faults.rs`):** snapshot open/rename failures, poisoned WAL rollover, exhaustive byte-by-byte truncation of WAL frame headers and rollover file headers (plus zero-filled trailing rollover files), spilled `> 8 MiB` single-epoch replay, `chdir` isolation across rollover/snapshot, and 128 KiB small-stack drop of a 6,000-node MVCC chain.
+- **Deterministic I/O & crash-edge tests (`tests/io_faults.rs`):** snapshot open/rename failures, poisoned WAL rollover, exhaustive byte-by-byte truncation of WAL frame headers and rollover file headers (plus zero-filled trailing rollover files), spilled `> 32 MiB` single-epoch replay, `chdir` isolation across rollover/snapshot, and 128 KiB small-stack drop of a 6,000-node MVCC chain.
 - **Multi-process `SIGKILL` crash oracle (`tools/src/bin/crash_test.rs`):** continuously commits batches with WAL rollovers and online snapshots, kills the child with `SIGKILL` at random intervals, and verifies `recovered_lsn >= acked_lsn` and exact deterministic state on every restart.
 
 ## Development & Verification
