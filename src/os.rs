@@ -55,6 +55,13 @@ pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
     }
 }
 
+/// Unlink a file from disk.
+pub fn remove_file(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    fault::check_remove_file()?;
+    fs::remove_file(path)
+}
+
 /// Sync a directory entry table to durable storage.
 pub fn sync_dir(dir: &Path, full_fsync: bool) -> io::Result<()> {
     #[cfg(test)]
@@ -386,6 +393,10 @@ pub(crate) mod fault {
             skip: usize,
             raw_os_error: i32,
         },
+        FailRemoveFile {
+            skip: usize,
+            raw_os_error: i32,
+        },
     }
 
     pub(crate) enum WriteAction {
@@ -467,6 +478,20 @@ pub(crate) mod fault {
     pub(crate) fn check_sync_dir() -> io::Result<()> {
         let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(FaultSpec::FailSyncDir { skip, raw_os_error }) = guard.as_mut() {
+            if *skip > 0 {
+                *skip -= 1;
+            } else {
+                let err = io::Error::from_raw_os_error(*raw_os_error);
+                *guard = None;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_remove_file() -> io::Result<()> {
+        let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(FaultSpec::FailRemoveFile { skip, raw_os_error }) = guard.as_mut() {
             if *skip > 0 {
                 *skip -= 1;
             } else {

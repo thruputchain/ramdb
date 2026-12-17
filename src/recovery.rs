@@ -326,8 +326,10 @@ pub(crate) fn total_wal_bytes(dir: &Path) -> u64 {
 /// Compute the lowest LSN still recoverable from the current snapshots and WALs.
 ///
 /// If a WAL starting at LSN 0 is present, recovery from LSN 0 onward is possible.
-/// Otherwise, recovery starts from the earliest surviving snapshot (bounded by
-/// `durable_snap_end` when supplied), or the first WAL if no snapshot exists.
+/// Otherwise, recovery starts from the earliest surviving snapshot at or above the first
+/// retained WAL (bounded by `durable_snap_end` when supplied), ignoring stale older snapshots
+/// left behind by an interrupted cleanup, or falls back to the first WAL if no such snapshot
+/// exists.
 pub(crate) fn compute_oldest_recoverable_lsn(
     snaps: &[SnapshotFile],
     wals: &[WalFile],
@@ -335,10 +337,18 @@ pub(crate) fn compute_oldest_recoverable_lsn(
 ) -> u64 {
     if wals.first().is_some_and(|w| w.begin_lsn == 0) {
         0
+    } else if let Some(s) = snaps.iter().find(|s| {
+        durable_snap_end.is_none_or(|d| s.end_lsn <= d)
+            && wals.first().is_none_or(|w| s.end_lsn >= w.begin_lsn)
+    }) {
+        s.end_lsn
     } else if let Some(s) = snaps
         .iter()
         .find(|s| durable_snap_end.is_none_or(|d| s.end_lsn <= d))
     {
+        // No snapshot covers `first_wal.begin_lsn` (corrupt post-snapshot WAL gap):
+        // preserve the earliest snapshot so `open_at_lsn`/`open_truncate` report
+        // `Error::Corruption` instead of hiding the gap as `Error::NotFound`.
         s.end_lsn
     } else {
         wals.first().map_or(0, |w| w.begin_lsn)
@@ -473,6 +483,19 @@ pub(crate) fn recover(
         }
     }
 
+    let oldest_recoverable_lsn = compute_oldest_recoverable_lsn(&snaps, &wals, None);
+
+    // If the caller asked for a historical LSN older than our earliest recoverable snapshot
+    // (because older WALs were legitimately compacted away, even if a stale snapshot survived
+    // an interrupted cleanup), report NotFound rather than loading the stale snapshot or
+    // mistaking expired history for missing WAL corruption.
+    if let Some(target) = target_lsn
+        && !snaps.is_empty()
+        && target < oldest_recoverable_lsn
+    {
+        return Err(Error::NotFound);
+    }
+
     // Step 1: Pick the newest full snapshot whose end_lsn <= target_lsn (if any).
     let chosen_snap = snaps
         .iter()
@@ -486,19 +509,6 @@ pub(crate) fn recover(
         cur_lsn = snap.end_lsn;
         max_snapshot_end_lsn = snap.end_lsn;
         max_snapshot_bytes = snap.bytes;
-    }
-
-    let oldest_recoverable_lsn = compute_oldest_recoverable_lsn(&snaps, &wals, None);
-
-    // If the caller asked for a historical LSN older than our earliest remaining snapshot
-    // (because older WALs were legitimately compacted away), report NotFound rather than
-    // mistaking expired history for missing WAL corruption.
-    if let Some(target) = target_lsn
-        && chosen_snap.is_none()
-        && !snaps.is_empty()
-        && target < oldest_recoverable_lsn
-    {
-        return Err(Error::NotFound);
     }
 
     // Step 2: Determine which WAL files are needed to advance from cur_lsn.
@@ -518,19 +528,23 @@ pub(crate) fn recover(
         &[]
     };
 
-    if verify_all && let Some(first_snap) = snaps.first() {
+    if verify_all && let Some(newest_snap) = snaps.last() {
         if let Some(first_wal) = wal_slice.first() {
-            if first_wal.begin_lsn > first_snap.end_lsn {
+            // An older snapshot with `end_lsn < first_wal.begin_lsn` can survive an
+            // interrupted cleanup after superseded WALs were unlinked; it is not
+            // corruption (ignored by `compute_oldest_recoverable_lsn` and removed by the
+            // next cleanup). The newest snapshot must still be covered by the first WAL.
+            if first_wal.begin_lsn > newest_snap.end_lsn {
                 return Err(Error::corruption(format!(
-                    "missing WAL coverage between oldest snapshot LSN {} and {}",
-                    first_snap.end_lsn, first_wal.name
+                    "missing WAL coverage between newest snapshot LSN {} and {}",
+                    newest_snap.end_lsn, first_wal.name
                 )));
             }
         } else if snaps.len() > 1 {
             return Err(Error::corruption(format!(
                 "missing WAL coverage between snapshots {} and {}",
-                first_snap.name,
-                snaps.last().unwrap().name
+                snaps.first().unwrap().name,
+                newest_snap.name
             )));
         }
     }
@@ -1568,9 +1582,12 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
         kept_wals.push((path, keep_bytes, keep_bytes < wal.bytes));
     }
 
-    // Phase 2: delete snapshots ending past target_lsn (newest first).
+    // Phase 2: delete snapshots ending past target_lsn (newest first), plus any stale
+    // older snapshots strictly below `oldest_recoverable` so unlinking WALs in Phase 3
+    // cannot leave `{stale_snap, kept_snap}` with zero WALs across a crash window.
+    let oldest_recoverable = compute_oldest_recoverable_lsn(&snaps, &wals, None);
     for snap in snaps.iter().rev() {
-        if snap.end_lsn > target_lsn {
+        if snap.end_lsn > target_lsn || snap.end_lsn < oldest_recoverable {
             fs::remove_file(dir.join(&snap.name))?;
             sync_dir(dir, full_fsync)?;
         }
@@ -1706,31 +1723,45 @@ pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool
         .collect();
     let retained_snap_end = durable_snaps.last().map(|s| s.end_lsn).unwrap_or(0);
 
-    // Delete older durable snapshots strictly below retained_snap_end.
+    // Phase 1: durably delete older snapshots strictly below `retained_snap_end` BEFORE
+    // touching any WAL file, so an unlink failure or crash cannot delete WALs while an
+    // obsolete snapshot survives.
+    let mut snaps_removed = 0usize;
     if durable_snaps.len() > 1 {
         for snap in &durable_snaps[..durable_snaps.len() - 1] {
-            if fs::remove_file(dir.join(&snap.name)).is_ok() {
-                removed += 1;
+            match crate::os::remove_file(&dir.join(&snap.name)) {
+                Ok(()) => snaps_removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(e)),
             }
         }
+        if snaps_removed > 0 {
+            sync_dir(dir, full_fsync)?;
+        }
     }
+    removed += snaps_removed;
 
-    // Delete WAL files completely superseded by a newer WAL file starting at or before retained_snap_end.
+    // Phase 2: delete WAL files completely superseded by a newer WAL file starting at or
+    // before `retained_snap_end`, then sync the directory.
+    let mut wals_removed = 0usize;
     if wals.len() > 1 {
         let mut keep_from = 0usize;
         while keep_from + 1 < wals.len() && wals[keep_from + 1].begin_lsn <= retained_snap_end {
             keep_from += 1;
         }
         for wal in &wals[..keep_from] {
-            if fs::remove_file(dir.join(&wal.name)).is_ok() {
-                removed += 1;
+            match crate::os::remove_file(&dir.join(&wal.name)) {
+                Ok(()) => wals_removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(e)),
             }
         }
+        if wals_removed > 0 {
+            sync_dir(dir, full_fsync)?;
+        }
     }
+    removed += wals_removed;
 
-    if removed > 0 {
-        sync_dir(dir, full_fsync)?;
-    }
     Ok(removed)
 }
 
@@ -1916,5 +1947,111 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&work_dir);
         assert!(open_ok > 0 && open_err > 0);
+    }
+
+    #[test]
+    fn cleanup_snapshot_unlink_and_sync_dir_failures_preserve_wals() {
+        use crate::Error;
+        use crate::os::fault::{FaultGuard, FaultSpec};
+
+        let guard = FaultGuard::install(FaultSpec::ShortWrite {
+            max_bytes_per_call: usize::MAX,
+        });
+        guard.set(None);
+
+        let dir = fresh_dir("cleanup-unlink-fault");
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            wal_file_threshold: 64,
+            min_retained_lsn: Some(0),
+            full_fsync: false,
+            ..Config::default()
+        };
+
+        let s1_lsn;
+        let s2_lsn;
+        {
+            let mut db = Database::open(&dir, cfg.clone()).unwrap();
+            db.put(b"k1", &[b'a'; 64]).unwrap();
+            let (lsn1, snap1) = db.sync_and_snapshot().unwrap();
+            s1_lsn = lsn1;
+            snap1.wait().unwrap();
+
+            db.put(b"k2", &[b'b'; 64]).unwrap();
+            assert_eq!(db.sync().unwrap(), 2);
+
+            db.put(b"k3", &[b'c'; 64]).unwrap();
+            let (lsn3, snap2) = db.sync_and_snapshot().unwrap();
+            s2_lsn = lsn3;
+            snap2.wait().unwrap();
+
+            db.put(b"k4", &[b'd'; 64]).unwrap();
+            assert_eq!(db.sync().unwrap(), 4);
+        }
+
+        let (snaps_before, wals_before) = super::list_db_files(&dir).unwrap();
+        assert_eq!(snaps_before.len(), 2);
+        assert_eq!(snaps_before[0].end_lsn, s1_lsn);
+        assert_eq!(snaps_before[1].end_lsn, s2_lsn);
+        assert!(
+            wals_before.len() >= 3,
+            "expected >= 3 WAL files, got {}",
+            wals_before.len()
+        );
+        let wal_names_before: Vec<String> = wals_before.iter().map(|w| w.name.clone()).collect();
+
+        // 1. Snapshot unlink failure (EACCES) must abort cleanup before touching any WAL.
+        guard.set(Some(FaultSpec::FailRemoveFile {
+            skip: 0,
+            raw_os_error: libc::EACCES,
+        }));
+        let err = super::cleanup(&dir, s2_lsn, false).unwrap_err();
+        guard.set(None);
+        match err {
+            Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EACCES)),
+            other => panic!("expected EACCES Io error, got {other:?}"),
+        }
+        let (snaps_after_err, wals_after_err) = super::list_db_files(&dir).unwrap();
+        assert_eq!(snaps_after_err.len(), 2);
+        assert_eq!(
+            wals_after_err
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>(),
+            wal_names_before,
+            "snapshot unlink failure must not delete any WAL file"
+        );
+
+        // 2. sync_dir failure after snapshot unlink must also abort before deleting any WAL.
+        guard.set(Some(FaultSpec::FailSyncDir {
+            skip: 0,
+            raw_os_error: libc::EIO,
+        }));
+        let err = super::cleanup(&dir, s2_lsn, false).unwrap_err();
+        guard.set(None);
+        match err {
+            Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EIO)),
+            other => panic!("expected EIO Io error, got {other:?}"),
+        }
+        let (snaps_after_sync_err, wals_after_sync_err) = super::list_db_files(&dir).unwrap();
+        assert_eq!(snaps_after_sync_err.len(), 1);
+        assert_eq!(snaps_after_sync_err[0].end_lsn, s2_lsn);
+        assert_eq!(
+            wals_after_sync_err
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>(),
+            wal_names_before,
+            "sync_dir failure after snapshot unlink must not delete any WAL file"
+        );
+
+        // 3. Subsequent clean cleanup removes superseded WALs and leaves a verifiable DB.
+        let removed = super::cleanup(&dir, s2_lsn, false).unwrap();
+        assert!(removed >= 1, "expected superseded WALs to be removed");
+        assert_eq!(Database::verify(&dir).unwrap(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -291,9 +291,10 @@ impl Inner {
             let r = self.retention.lock().unwrap();
             (r.max_snapshot_end_lsn, r.effective_cleanup_bound())
         };
-        if recovery::cleanup(&self.dir, cleanup_bound, self.cfg.full_fsync).is_ok()
-            && let Ok((snaps, wals)) = recovery::list_db_files(&self.dir)
-        {
+        let _ = recovery::cleanup(&self.dir, cleanup_bound, self.cfg.full_fsync);
+        // Refresh unconditionally: even if cleanup failed after partial unlinks, advance
+        // `oldest_recoverable_lsn` conservatively to match what remains on disk.
+        if let Ok((snaps, wals)) = recovery::list_db_files(&self.dir) {
             let oldest = recovery::compute_oldest_recoverable_lsn(&snaps, &wals, Some(snap_end));
             self.oldest_recoverable_lsn
                 .fetch_max(oldest, Ordering::AcqRel);

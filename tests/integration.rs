@@ -1704,10 +1704,10 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         ));
     }
 
-    // 7. Both verify() and verify_recoverable() reject a missing WAL at the start of retained
-    //    snapshot history (e.g. 1.snap + 3.snap + 2.log + 3.log, missing coverage for LSN 1..2).
+    // 7. Both verify() and verify_recoverable() reject a missing WAL after the newest
+    //    snapshot (e.g. 1.snap + 2.log with 0.log and 1.log deleted).
     {
-        let dir = TempDir::new("verify-recoverable-rejects-oldest-snap-gap");
+        let dir = TempDir::new("verify-recoverable-rejects-newest-snap-gap");
         let mut cfg = test_cfg();
         cfg.wal_file_threshold = 64;
         cfg.min_retained_lsn = Some(0);
@@ -1719,12 +1719,10 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         db.put(b"b", &[b'2'; 64]).unwrap();
         assert_eq!(db.sync().unwrap(), 2);
         db.put(b"c", &[b'3'; 64]).unwrap();
-        let (lsn3, s3) = db.sync_and_snapshot().unwrap();
-        assert_eq!(lsn3, 3);
-        s3.wait().unwrap();
+        assert_eq!(db.sync().unwrap(), 3);
         drop(db);
 
-        // Delete 0.log and 1.log so 1.snap has no WAL coverage up to 2.log.
+        // Delete 0.log and 1.log so newest snapshot 1.snap has no WAL coverage up to 2.log.
         let _ = fs::remove_file(dir.path().join("0.log"));
         fs::remove_file(dir.path().join("1.log")).unwrap();
 
@@ -1736,6 +1734,130 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
             Database::verify_recoverable(dir.path(), &cfg),
             Err(Error::Corruption(_))
         ));
+        assert!(matches!(
+            Database::open_at_lsn(dir.path(), 2, cfg.clone()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::open_truncate(dir.path(), 2, cfg.clone()),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 8. A stale older snapshot left behind by an interrupted cleanup (S1.end_lsn < first_wal.begin_lsn
+    //    <= S2.end_lsn) is NOT corruption: verify/verify_recoverable/open succeed, open_at_lsn and
+    //    open_truncate to S1.end_lsn return NotFound, and subsequent cleanup removes S1.
+    {
+        let dir = TempDir::new("verify-allows-stale-older-snapshot");
+        let mut cfg = test_cfg();
+        cfg.wal_file_threshold = 64;
+        cfg.min_retained_lsn = None;
+
+        let s1_path = dir.path().join("1.snap");
+        let s1_backup: Vec<u8>;
+        let latest_lsn;
+        {
+            let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+            db.put(b"a", &[b'1'; 64]).unwrap();
+            let (lsn1, s1) = db.sync_and_snapshot().unwrap();
+            assert_eq!(lsn1, 1);
+            s1.wait().unwrap();
+            s1_backup = fs::read(&s1_path).unwrap();
+
+            db.put(b"b", &[b'2'; 64]).unwrap();
+            assert_eq!(db.sync().unwrap(), 2);
+            db.put(b"c", &[b'3'; 64]).unwrap();
+            assert_eq!(db.sync().unwrap(), 3);
+            db.put(b"d", &[b'4'; 64]).unwrap();
+            let (lsn4, s2) = db.sync_and_snapshot().unwrap();
+            assert_eq!(lsn4, 4);
+            s2.wait().unwrap();
+
+            db.put(b"e", &[b'5'; 64]).unwrap();
+            latest_lsn = db.sync().unwrap();
+            assert_eq!(latest_lsn, 5);
+        }
+
+        // Cleanup after S2 should have removed 1.snap and superseded WALs below 4.snap.
+        assert!(!s1_path.exists(), "cleanup should have deleted 1.snap");
+        let (snaps, wals) = ramdb::recovery::list_db_files(dir.path()).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].end_lsn, 4);
+        assert!(
+            wals.first().unwrap().begin_lsn > 1,
+            "expected first retained WAL begin_lsn > 1, got {}",
+            wals.first().unwrap().begin_lsn
+        );
+
+        // Restore stale 1.snap alongside 4.snap to model a snapshot unlink that never persisted.
+        fs::write(&s1_path, &s1_backup).unwrap();
+
+        assert_eq!(Database::verify(dir.path()).unwrap(), latest_lsn);
+        let report = Database::verify_recoverable(dir.path(), &cfg).unwrap();
+        assert_eq!(report.loaded_lsn, latest_lsn);
+        assert_eq!(report.torn_tail_bytes, 0);
+        assert_eq!(report.torn_tail_reason, None);
+
+        // Historical reads and truncation to the stale snapshot LSN must return NotFound,
+        // never load stale 1.snap or report Corruption.
+        assert!(matches!(
+            Database::open_at_lsn(dir.path(), 1, cfg.clone()),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            Database::open_at_lsn(dir.path(), 2, cfg.clone()),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            Database::open_truncate(dir.path(), 1, cfg.clone()),
+            Err(Error::NotFound)
+        ));
+        let ro4 = Database::open_at_lsn(dir.path(), 4, cfg.clone()).unwrap();
+        assert_eq!(ro4.loaded_lsn(), 4);
+        assert_eq!(ro4.get(b"d").as_deref(), Some(&[b'4'; 64][..]));
+        assert_eq!(ro4.get(b"e"), None);
+
+        // Corrupt bytes inside stale 1.snap are still caught by verify/verify_recoverable,
+        // while open() still recovers cleanly from 4.snap.
+        let mut corrupt_s1 = s1_backup.clone();
+        let mid = corrupt_s1.len() / 2;
+        corrupt_s1[mid] ^= 0xFF;
+        fs::write(&s1_path, &corrupt_s1).unwrap();
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            Database::verify_recoverable(dir.path(), &cfg),
+            Err(Error::Corruption(_))
+        ));
+        {
+            let open_with_corrupt_s1 = Database::open(dir.path(), cfg.clone()).unwrap();
+            assert_eq!(open_with_corrupt_s1.stats().current_lsn, latest_lsn);
+        }
+        fs::write(&s1_path, &s1_backup).unwrap();
+
+        // Open recovers cleanly to latest_lsn with oldest_recoverable_lsn == S2.end_lsn (4).
+        let db = Database::open(dir.path(), cfg.clone()).unwrap();
+        assert_eq!(db.stats().current_lsn, latest_lsn);
+        assert_eq!(db.stats().oldest_recoverable_lsn, 4);
+        assert_eq!(db.get(b"a").as_deref(), Some(&[b'1'; 64][..]));
+        assert_eq!(db.get(b"e").as_deref(), Some(&[b'5'; 64][..]));
+
+        // Explicit snapshot + cleanup removes stale 1.snap cleanly.
+        drop(db);
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put(b"f", &[b'6'; 64]).unwrap();
+        let (_, s3) = db.sync_and_snapshot().unwrap();
+        s3.wait().unwrap();
+        assert!(!s1_path.exists(), "next cleanup must delete stale 1.snap");
+        drop(db);
+
+        // Restoring stale 1.snap and calling open_truncate(6) removes stale 1.snap cleanly.
+        fs::write(&s1_path, &s1_backup).unwrap();
+        let db = Database::open_truncate(dir.path(), 6, cfg.clone()).unwrap();
+        assert_eq!(db.stats().current_lsn, 6);
+        assert!(!s1_path.exists(), "open_truncate must remove stale 1.snap");
     }
 }
 
