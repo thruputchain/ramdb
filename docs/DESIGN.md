@@ -47,11 +47,18 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 5. **Callback rule:** `get_with` and `for_each` invoke user callbacks while holding a shard read lock; callbacks must not re-enter the database.
 6. **Fail-stop lock poisoning:** `ramdb` intentionally uses standard lock poisoning (`.lock().unwrap()`) rather than silently recovering poisoned locks. If a thread panics while mutating a shard, write head, or version tracker (or inside a `get_with`/`for_each` callback), subsequent calls fail-stop via poison panic instead of risking partial or divergent in-memory state being committed to the WAL. Callers that need recovery after a worker panic must restart/reopen the `Database` from its durable WAL and snapshots.
 
-## WAL `fdatasync` Failure & Linux Page-Cache Limit
+## Durability & Failure Contract (`src/lib.rs`, `src/wal.rs`, `src/recovery.rs`)
 
-When `sync_file` fails during a commit, `ramdb-wal` issues a best-effort `ftruncate` back to the last durably synced commit offset before poisoning the writer so a writable filesystem invalidates the unacked commit frame in the page cache. On writable open, `load_wal_file` also syncs the final retained WAL file (even when all surviving commits are snapshot-covered) so any prior unsynced truncation is durable before a replacement WAL file is created.
-
-This is best-effort defense-in-depth, not a cure for storage faults: on Linux, failed writeback marks the affected page-cache pages clean while per-fd error reporting (`errseq_t`) allows a freshly opened fd's re-`fsync` to return `0`. If `ftruncate` fails (for example `EROFS`) or the process dies beforehand, a restart without a reboot can still read the unacked commit from cache and accept it. Treat storage `EIO` as a host-level fault at the supervisor/ops layer rather than blindly auto-restarting.
+- **LSN numbering & visibility:** Exclusive committed LSN starts at `0` on an empty database and increments by `1` on each successful `sync()`. `Database::get*`/`for_each` observe uncommitted writes (read-your-own-writes), `Reader::get*` observes strictly committed state without a global lock, and `ReadView` pins an exact committed LSN for multi-key atomic reads and scans.
+- **Same-key concurrent writers:** If two concurrent `Writer` handles mutate the same key inside one `Epoch`, the winning value is nondeterministic (though in-memory state and WAL replay always agree). Deterministic state machines should partition keys across writers or serialize conflicting keys before applying.
+- **`Epoch` drop semantics (poison-on-dirty-drop):** Dropping (or leaking via `mem::forget`) an `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations. If at least one mutation entered the epoch, the `Database` is permanently poisoned (`Error::Poisoned`) so partial batches can never commit under a later LSN. Committed `Reader` and `ReadView` handles never observe the dropped epoch (read-your-own-writes `Database::get*`/`for_each` still reflect in-memory state until the handle drops). Drop and reopen the `Database` to recover cleanly to the last committed LSN. Dropping an untouched `Epoch` (zero applied mutations) is harmless.
+- **WAL write/sync errors & Linux page-cache limit:** A WAL write or sync error poisons `WalWriter` (preserving the original OS errno / `ErrorKind`, which also takes precedence over `Error::Poisoned`), returns `Error::Io`, and does not advance in-process `committed_lsn`. When `sync_file` fails during a commit, `ramdb-wal` issues a best-effort `ftruncate` back to the last durably synced commit offset before poisoning so a writable filesystem invalidates the unacked commit frame in the page cache; on writable open, `load_wal_file` also syncs the final retained WAL file (even when all surviving commits are snapshot-covered) so any prior unsynced truncation is durable before a replacement WAL is created. This is defense-in-depth, not a cure for storage faults: on Linux, failed writeback marks the affected page-cache pages clean while per-fd error reporting (`errseq_t`) allows a freshly opened fd's re-`fsync` to return `0`. If `ftruncate` fails (for example `EROFS`) or the host crashes before the next open syncs it, a restart can still accept that commit — treat storage `EIO` as a host/disk fault rather than blindly auto-restarting, and always reopen and inspect `current_lsn` before retrying.
+- **WAL rollover errors:** Rollover runs *after* the preceding commit is durable, so that `sync()` succeeds and advances `committed_lsn`, while all subsequent writes, syncs, and snapshots fail with `Error::Io`.
+- **Snapshot failures & overlap:** `sync_and_snapshot()` always commits the epoch first; if another snapshot is already running, it returns `Ok((end_lsn, handle))` where `handle.wait()` yields `Err(Error::Busy)`. Failed snapshots remove temp files, unpin their `ReadView`, clear `snapshot_running`, and preserve prior WAL/snapshot coverage.
+- **Recovery, verification & rollback:** See [docs/FORMAT.md](FORMAT.md#recovery-and-torn-tail-rules) for the exact torn-tail rules, strict `Database::verify`, read-only post-crash `Database::verify_recoverable`, `Database::open_at_lsn`, and two-phase `Database::open_truncate`. Read-write `Database::open` surfaces any truncated torn tail via `DbStats::torn_tail_bytes_truncated` / `torn_tail_reason` and a best-effort `stderr` diagnostic.
+- **Exclusive directory lock:** `Database::open` holds a non-blocking `flock` on `LOCK`. Surviving `Reader` and `ReadView` handles hold only in-memory references and never delay WAL shutdown or `LOCK` release when `Database` drops.
+- **macOS sync mode:** `Config::full_fsync` defaults to `true` (`fcntl(F_FULLFSYNC)`) on macOS for power-loss durability. Set `full_fsync: false` for plain `fsync(2)` when benchmarking. Ignored on Linux (`fdatasync(2)`).
+- **Empty keys:** Rejected on write and during recovery (`Error::InvalidArgument` / `Error::Corruption`).
 
 ## In-Memory Table (`src/map.rs`)
 
@@ -69,7 +76,22 @@ The original C++ `ramdb` uses an `mmap`-backed moving slab allocator with a para
 - With `jemalloc`, 64-worker `grow` / `replace` hits 3.1 ms per 64k batch (7.5M ops/sec including ext4 `fdatasync`).
 - Zero slab fragmentation stalls and 100% snapshot completion under mixed-size `churn`.
 
-For applications that later need per-instance arenas or enforced `heap_bytes` caps, Rust 1.100's `std::alloc::Allocator` offers a safe path without writing a custom moving slab.
+### Allocator Recommendation
+
+`ramdb` does not set a `#[global_allocator]` and stays strictly `libc`-only so host applications retain full control over their allocator and dependency tree.
+
+On multi-core Linux systems, glibc `malloc` becomes the primary bottleneck on high-concurrency `grow`, `replace`, and `churn` workloads (see [docs/BENCHMARKS.md](BENCHMARKS.md)). Production binaries should configure `jemalloc` (for example `tikv-jemallocator` or `LD_PRELOAD=libjemalloc.so.2`) or `mimalloc`:
+
+```rust
+// In your application binary (not a library crate):
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+```
+
+On high-core-count Linux hosts (64–128 threads), tuning `MALLOC_CONF` (for example `narenas:32,dirty_decay_ms:500,muzzy_decay_ms:0`) keeps peak RSS lower while preserving full `jemalloc` write throughput.
+
+For pre-1.100 MSRV compatibility, `ramdb` allocates through `Global` today. Parameterizing `Database<A: Allocator = Global>` on Rust 1.100's stabilized `std::alloc::Allocator` (for per-instance arenas or enforced `heap_bytes` caps) is a clean future path without writing a custom moving slab.
 
 ## MVCC Visibility and Garbage Collection (`src/version.rs`, `src/map.rs`)
 
@@ -107,9 +129,15 @@ For multi-shard or multi-host deployments executing a deterministic block log (`
 - Post-snapshot and background cleanup are bounded by `min(max_snapshot_end_lsn, min_retained_lsn)`. A shard that snapshots at `H` while a peer shard crashes at `H - 1` keeps the snapshot/WAL chain needed to recover `H - 1`.
 - On restart, once all shards report height skew `<= 1` block, ahead shards call `Database::open_truncate(dir, common_lsn, cfg)` and replay from the block log.
 
-## `unsafe` Audit
+## Dependency Footprint & `unsafe` Audit
 
-All `unsafe` code in the `ramdb` library crate is isolated to two leaf modules:
+```text
+$ cargo tree -p ramdb
+ramdb v0.1.0
+└── libc v0.2.191
+```
+
+Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with pure-safe fallback), framing, and threading use `std` only. All `unsafe` code in the `ramdb` library crate is isolated to two leaf modules:
 
 | Module | Scope | Justification |
 | --- | --- | --- |
