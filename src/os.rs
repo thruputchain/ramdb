@@ -11,6 +11,8 @@ use crate::error::{Error, Result};
 /// On macOS, uses `fcntl(F_FULLFSYNC)` when `full_fsync` is true, or plain `fsync(2)`
 /// when false (matching C++ ramdb and RocksDB `-DHAVE_FULLFSYNC=OFF` benchmark parity).
 pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
+    #[cfg(test)]
+    fault::check_sync_file()?;
     let fd = file.as_raw_fd();
     #[cfg(target_os = "macos")]
     {
@@ -55,6 +57,8 @@ pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
 
 /// Sync a directory entry table to durable storage.
 pub fn sync_dir(dir: &Path, full_fsync: bool) -> io::Result<()> {
+    #[cfg(test)]
+    fault::check_sync_dir()?;
     let f = File::open(dir)?;
     #[cfg(target_os = "macos")]
     {
@@ -195,6 +199,33 @@ impl Drop for DirLock {
 /// Write a slice of byte buffers to `file` using `writev(2)`, handling short writes
 /// and `EINTR` until all bytes are written.
 pub fn write_all_vectored(file: &File, slices: &[&[u8]]) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(action) = fault::take_write_action() {
+        match action {
+            fault::WriteAction::Fail {
+                partial_bytes,
+                raw_os_error,
+            } => {
+                if let Some(limit) = partial_bytes
+                    && limit > 0
+                {
+                    let _ = write_prefix_raw(file, slices, limit);
+                }
+                return Err(io::Error::from_raw_os_error(raw_os_error));
+            }
+            fault::WriteAction::ShortLimit(max_bytes) => {
+                return write_all_vectored_limited(file, slices, max_bytes);
+            }
+        }
+    }
+    write_all_vectored_limited(file, slices, usize::MAX)
+}
+
+fn write_all_vectored_limited(
+    file: &File,
+    slices: &[&[u8]],
+    max_bytes_per_call: usize,
+) -> io::Result<()> {
     const MAX_IOV: usize = 64;
     let fd = file.as_raw_fd();
     let mut idx = 0usize;
@@ -208,18 +239,21 @@ pub fn write_all_vectored(file: &File, slices: &[&[u8]]) -> io::Result<()> {
         let mut count = 0usize;
         let mut cur_idx = idx;
         let mut cur_off = off;
+        let mut call_budget = max_bytes_per_call;
 
-        while cur_idx < slices.len() && count < MAX_IOV {
+        while cur_idx < slices.len() && count < MAX_IOV && call_budget > 0 {
             let s = &slices[cur_idx][cur_off..];
             cur_off = 0;
             cur_idx += 1;
             if s.is_empty() {
                 continue;
             }
+            let take = s.len().min(call_budget);
             iovs[count] = libc::iovec {
                 iov_base: s.as_ptr().cast_mut().cast(),
-                iov_len: s.len(),
+                iov_len: take,
             };
+            call_budget -= take;
             count += 1;
         }
 
@@ -307,4 +341,182 @@ pub fn random_u64_pair() -> Result<(u64, u64)> {
     let k0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
     let k1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
     Ok((k0, k1))
+}
+
+#[cfg(test)]
+fn write_prefix_raw(file: &File, slices: &[&[u8]], mut limit: usize) -> io::Result<()> {
+    use std::io::Write;
+    let mut f = file;
+    for s in slices {
+        if limit == 0 {
+            break;
+        }
+        let n = s.len().min(limit);
+        if n > 0 {
+            f.write_all(&s[..n])?;
+            limit -= n;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::io;
+    use std::sync::{Mutex, MutexGuard};
+
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    static ACTIVE: Mutex<Option<FaultSpec>> = Mutex::new(None);
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum FaultSpec {
+        FailWrite {
+            skip: usize,
+            partial_bytes: Option<usize>,
+            raw_os_error: i32,
+        },
+        ShortWrite {
+            max_bytes_per_call: usize,
+        },
+        FailSyncFile {
+            skip: usize,
+            raw_os_error: i32,
+        },
+        FailSyncDir {
+            skip: usize,
+            raw_os_error: i32,
+        },
+    }
+
+    pub(crate) enum WriteAction {
+        Fail {
+            partial_bytes: Option<usize>,
+            raw_os_error: i32,
+        },
+        ShortLimit(usize),
+    }
+
+    /// Serializes filesystem-touching unit tests so injected faults never cross-talk.
+    pub(crate) fn io_test_lock() -> MutexGuard<'static, ()> {
+        TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) struct FaultGuard {
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl FaultGuard {
+        pub(crate) fn install(spec: FaultSpec) -> Self {
+            let serial = io_test_lock();
+            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
+            Self { _serial: serial }
+        }
+
+        pub(crate) fn set(&self, spec: Option<FaultSpec>) {
+            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = spec;
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(crate) fn take_write_action() -> Option<WriteAction> {
+        let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut()? {
+            FaultSpec::FailWrite {
+                skip,
+                partial_bytes,
+                raw_os_error,
+            } => {
+                if *skip > 0 {
+                    *skip -= 1;
+                    None
+                } else {
+                    let action = WriteAction::Fail {
+                        partial_bytes: *partial_bytes,
+                        raw_os_error: *raw_os_error,
+                    };
+                    *guard = None;
+                    Some(action)
+                }
+            }
+            FaultSpec::ShortWrite { max_bytes_per_call } => {
+                Some(WriteAction::ShortLimit((*max_bytes_per_call).max(1)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn check_sync_file() -> io::Result<()> {
+        let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(FaultSpec::FailSyncFile { skip, raw_os_error }) = guard.as_mut() {
+            if *skip > 0 {
+                *skip -= 1;
+            } else {
+                let err = io::Error::from_raw_os_error(*raw_os_error);
+                *guard = None;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_sync_dir() -> io::Result<()> {
+        let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(FaultSpec::FailSyncDir { skip, raw_os_error }) = guard.as_mut() {
+            if *skip > 0 {
+                *skip -= 1;
+            } else {
+                let err = io::Error::from_raw_os_error(*raw_os_error);
+                *guard = None;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn short_write_vectored_reassembles_all_slices() {
+        let _guard = fault::FaultGuard::install(fault::FaultSpec::ShortWrite {
+            max_bytes_per_call: 7,
+        });
+        let path =
+            std::env::temp_dir().join(format!("ramdb-os-short-write-{}.bin", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let slices: &[&[u8]] = &[
+            b"",
+            b"hello",
+            b"",
+            b" world - vectored short write boundary test!",
+            b"0123456789abcdef",
+            b"",
+            b"end",
+        ];
+        write_all_vectored(&f, slices).unwrap();
+        sync_file(&f, false).unwrap();
+        drop(f);
+
+        let mut got = Vec::new();
+        File::open(&path).unwrap().read_to_end(&mut got).unwrap();
+        let expected: Vec<u8> = slices.iter().flat_map(|s| s.iter().copied()).collect();
+        assert_eq!(got, expected);
+        let _ = fs::remove_file(&path);
+    }
 }

@@ -67,10 +67,35 @@ enum WorkItem {
     Shutdown,
 }
 
+#[derive(Clone)]
+struct StoredIoError {
+    raw_os_error: Option<i32>,
+    kind: std::io::ErrorKind,
+    message: String,
+}
+
+impl StoredIoError {
+    fn from_io(err: &std::io::Error) -> Self {
+        Self {
+            raw_os_error: err.raw_os_error(),
+            kind: err.kind(),
+            message: err.to_string(),
+        }
+    }
+
+    fn to_io(&self) -> std::io::Error {
+        if let Some(code) = self.raw_os_error {
+            std::io::Error::from_raw_os_error(code)
+        } else {
+            std::io::Error::new(self.kind, self.message.clone())
+        }
+    }
+}
+
 struct QueueState {
     queue: VecDeque<WorkItem>,
     queued_bytes: usize,
-    io_error: Option<String>,
+    io_error: Option<StoredIoError>,
     synced_lsn: u64,
     writer_stats: SyncStats,
     last_sync_stats: Option<SyncStats>,
@@ -127,8 +152,8 @@ impl Shared {
         while st.queued_bytes >= MAX_QUEUED_BYTES && st.io_error.is_none() {
             st = self.space_cv.wait(st).unwrap();
         }
-        if let Some(ref msg) = st.io_error {
-            return Err(Error::Io(std::io::Error::other(msg.clone())));
+        if let Some(ref err) = st.io_error {
+            return Err(Error::Io(err.to_io()));
         }
         let was_empty = st.queue.is_empty();
         st.queued_bytes += n;
@@ -143,7 +168,7 @@ impl Shared {
         self.poisoned.store(true, Ordering::Release);
         let mut st = self.queue_mu.lock().unwrap();
         if st.io_error.is_none() {
-            st.io_error = Some(err.to_string());
+            st.io_error = Some(StoredIoError::from_io(err));
         }
         self.commit_cv.notify_all();
         self.space_cv.notify_all();
@@ -322,11 +347,12 @@ impl WalWriter {
     pub fn sync(&self) -> Result<u64> {
         if self.shared.poisoned.load(Ordering::Acquire) {
             let st = self.shared.queue_mu.lock().unwrap();
-            let msg = st
+            let err = st
                 .io_error
-                .clone()
-                .unwrap_or_else(|| "WAL writer poisoned".into());
-            return Err(Error::Io(std::io::Error::other(msg)));
+                .as_ref()
+                .map(StoredIoError::to_io)
+                .unwrap_or_else(|| std::io::Error::other("WAL writer poisoned"));
+            return Err(Error::Io(err));
         }
 
         let collect = self.shared.collect_sync_stats;
@@ -367,9 +393,9 @@ impl WalWriter {
         })?;
 
         let mut st = self.shared.queue_mu.lock().unwrap();
-        if let Some(ref msg) = st.io_error {
+        if let Some(ref err) = st.io_error {
             self.shared.sync_begin_ns.store(0, Ordering::Relaxed);
-            return Err(Error::Io(std::io::Error::other(msg.clone())));
+            return Err(Error::Io(err.to_io()));
         }
 
         for chunk in drained_chunks {
@@ -389,11 +415,12 @@ impl WalWriter {
         // If this commit already completed durably before a subsequent rollover failed,
         // still acknowledge this commit (future operations will see the poisoned error).
         if st.synced_lsn < target_lsn {
-            let msg = st
+            let err = st
                 .io_error
-                .clone()
-                .unwrap_or_else(|| "WAL writer stopped before commit".into());
-            return Err(Error::Io(std::io::Error::other(msg)));
+                .as_ref()
+                .map(StoredIoError::to_io)
+                .unwrap_or_else(|| std::io::Error::other("WAL writer stopped before commit"));
+            return Err(Error::Io(err));
         }
 
         self.cur_lsn.store(target_lsn, Ordering::Release);
@@ -679,4 +706,285 @@ fn flush_chunks(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::error::Error;
+    use crate::os::fault::{FaultGuard, FaultSpec};
+    use crate::{Config, Database};
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("ramdb-wal-fault-{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn enospc_mid_commit_torn_write_poisons_and_reopens_to_prior_lsn() {
+        let dir = fresh_dir("enospc-mid");
+        let guard = FaultGuard::install(FaultSpec::ShortWrite {
+            max_bytes_per_call: usize::MAX,
+        });
+        guard.set(None);
+
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            ..Config::default()
+        };
+
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        let reader = db.reader();
+
+        // Commit LSN 1 cleanly.
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"k1", b"committed-v1").unwrap();
+            assert_eq!(epoch.sync().unwrap(), 1);
+        }
+        assert_eq!(
+            reader.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+
+        // Inject ENOSPC with a 29-byte partial torn write on LSN 2's WAL flush.
+        guard.set(Some(FaultSpec::FailWrite {
+            skip: 0,
+            partial_bytes: Some(29),
+            raw_os_error: libc::ENOSPC,
+        }));
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"k1", b"uncommitted-v2").unwrap();
+            w.put(b"k2", b"only-in-failed-epoch").unwrap();
+            let err = epoch.sync().unwrap_err();
+            match err {
+                Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::ENOSPC)),
+                other => panic!("expected Error::Io(ENOSPC), got {other:?}"),
+            }
+        }
+
+        // In-process Reader must never observe failed epoch 2.
+        assert_eq!(db.stats().current_lsn, 1);
+        assert_eq!(
+            reader.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+        assert_eq!(reader.get(b"k2"), None);
+
+        // Writer is permanently poisoned; further writes and syncs must fail.
+        guard.set(None);
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            assert!(matches!(w.put(b"k3", b"after-poison"), Err(Error::Io(_))));
+            assert!(matches!(epoch.sync(), Err(Error::Io(_))));
+        }
+        drop(reader);
+        drop(db);
+
+        // Reopen must cleanly truncate the torn partial write and recover LSN 1.
+        let mut reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        assert_eq!(
+            reopened.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+        assert_eq!(reopened.get(b"k2"), None);
+
+        // New writes succeed cleanly after recovery.
+        {
+            let epoch = reopened.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"k2", b"post-recovery").unwrap();
+            assert_eq!(epoch.sync().unwrap(), 2);
+        }
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eio_on_fdatasync_poisons_in_process_and_recovers_consistently() {
+        let dir = fresh_dir("eio-sync");
+        let guard = FaultGuard::install(FaultSpec::ShortWrite {
+            max_bytes_per_call: usize::MAX,
+        });
+        guard.set(None);
+
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            ..Config::default()
+        };
+
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        let reader = db.reader();
+
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"acct", b"100").unwrap();
+            assert_eq!(epoch.sync().unwrap(), 1);
+        }
+
+        // Inject EIO on fdatasync for LSN 2 (after chunks + commit frame are written).
+        guard.set(Some(FaultSpec::FailSyncFile {
+            skip: 0,
+            raw_os_error: libc::EIO,
+        }));
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"acct", b"200").unwrap();
+            let err = epoch.sync().unwrap_err();
+            match err {
+                Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EIO)),
+                other => panic!("expected Error::Io(EIO), got {other:?}"),
+            }
+        }
+
+        // In-process committed LSN did not advance; reader stays on LSN 1.
+        assert_eq!(db.stats().current_lsn, 1);
+        assert_eq!(reader.get(b"acct").as_deref(), Some(b"100".as_slice()));
+        guard.set(None);
+        drop(reader);
+        drop(db);
+
+        // On POSIX, the valid commit frame reached disk before fdatasync returned EIO,
+        // so recovery deterministically accepts LSN 2 with complete state.
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 2);
+        assert_eq!(reopened.get(b"acct").as_deref(), Some(b"200".as_slice()));
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enospc_on_wal_rollover_preserves_committed_epoch_and_reopens_cleanly() {
+        let dir = fresh_dir("enospc-rollover");
+        let guard = FaultGuard::install(FaultSpec::ShortWrite {
+            max_bytes_per_call: usize::MAX,
+        });
+        guard.set(None);
+
+        // Low threshold so LSN 2 triggers a rollover immediately after commit sync.
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            wal_file_threshold: 256,
+            ..Config::default()
+        };
+
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        let reader = db.reader();
+
+        // Skip LSN 1's commit write_all_vectored (1 call), then fail the rollover
+        // FileHeader write with ENOSPC after a 10-byte partial header write.
+        guard.set(Some(FaultSpec::FailWrite {
+            skip: 1,
+            partial_bytes: Some(10),
+            raw_os_error: libc::ENOSPC,
+        }));
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"big-key", &[0xAB; 512]).unwrap();
+            // Commit sync succeeded before rollover failed.
+            assert_eq!(epoch.sync().unwrap(), 1);
+        }
+        assert_eq!(
+            reader.get(b"big-key").as_deref(),
+            Some([0xAB; 512].as_slice())
+        );
+
+        // Subsequent epoch must see the poisoned WAL writer from the failed rollover.
+        // Keep `guard` armed (it is one-shot and clears itself once rollover fires) so we
+        // don't race ahead of the background worker entering `create_wal_file`.
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            let put_res = w.put(b"next-key", b"must-fail");
+            let sync_res = epoch.sync();
+            assert!(
+                matches!(put_res, Err(Error::Io(_))) || matches!(sync_res, Err(Error::Io(_))),
+                "expected poisoned error after rollover ENOSPC: put={put_res:?}, sync={sync_res:?}"
+            );
+        }
+        guard.set(None);
+        drop(reader);
+        drop(db);
+
+        // Reopen must clean up the 10-byte truncated trailing rollover file and keep LSN 1.
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        assert_eq!(
+            reopened.get(b"big-key").as_deref(),
+            Some([0xAB; 512].as_slice())
+        );
+        assert_eq!(reopened.get(b"next-key"), None);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eio_on_rollover_sync_dir_poisons_and_reopens_cleanly() {
+        let dir = fresh_dir("eio-rollover-syncdir");
+        let guard = FaultGuard::install(FaultSpec::ShortWrite {
+            max_bytes_per_call: usize::MAX,
+        });
+        guard.set(None);
+
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            wal_file_threshold: 256,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+
+        // Fail sync_dir inside create_wal_file during LSN 1's post-commit rollover.
+        guard.set(Some(FaultSpec::FailSyncDir {
+            skip: 0,
+            raw_os_error: libc::EIO,
+        }));
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"k", &[0x55; 512]).unwrap();
+            assert_eq!(epoch.sync().unwrap(), 1);
+        }
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            let put_res = w.put(b"k2", b"v2");
+            let sync_res = epoch.sync();
+            assert!(
+                matches!(put_res, Err(Error::Io(_))) || matches!(sync_res, Err(Error::Io(_))),
+                "expected poisoned error after rollover sync_dir EIO: put={put_res:?}, sync={sync_res:?}"
+            );
+        }
+        guard.set(None);
+        drop(db);
+
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        assert_eq!(reopened.get(b"k").as_deref(), Some([0x55; 512].as_slice()));
+        assert_eq!(reopened.get(b"k2"), None);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

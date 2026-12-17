@@ -1278,3 +1278,187 @@ pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool
     }
     Ok(removed)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::os::fault::io_test_lock;
+    use crate::{Config, Database};
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ramdb-recovery-fuzz-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn next_u64(s: &mut u64) -> u64 {
+        *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn fuzz_wal_and_snapshot_mutations_never_panic_or_corrupt_state() {
+        let _lock = io_test_lock();
+        let seed_dir = fresh_dir("seed");
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            wal_file_threshold: 512,
+            min_retained_lsn: Some(0),
+            ..Config::default()
+        };
+
+        // Build a known multi-epoch history: LSN 1, LSN 2 (+ snapshot), LSN 3, LSN 4.
+        let mut expected_by_lsn: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = Vec::new();
+        expected_by_lsn.push(BTreeMap::new()); // LSN 0
+        {
+            let mut db = Database::open(&seed_dir, cfg.clone()).unwrap();
+            let mut state = BTreeMap::new();
+            for epoch_idx in 1u64..=4 {
+                let epoch = db.begin_epoch();
+                let mut w = epoch.writer();
+                for k in 0u64..12 {
+                    let key = format!("k{k:02}").into_bytes();
+                    let val = format!("v-{epoch_idx}-{k}").into_bytes();
+                    w.put(&key, &val).unwrap();
+                    state.insert(key, val);
+                }
+                if epoch_idx >= 3 {
+                    let rem = format!("k{:02}", epoch_idx).into_bytes();
+                    w.remove(&rem).unwrap();
+                    state.remove(&rem);
+                }
+                if epoch_idx == 2 {
+                    let (lsn, snap) = epoch.sync_and_snapshot().unwrap();
+                    assert_eq!(lsn, epoch_idx);
+                    snap.wait().unwrap();
+                } else {
+                    assert_eq!(epoch.sync().unwrap(), epoch_idx);
+                }
+                expected_by_lsn.push(state.clone());
+            }
+        }
+
+        // Capture all on-disk files from the valid seed directory.
+        let mut seed_files: Vec<(String, Vec<u8>)> = fs::read_dir(&seed_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name == "LOCK" {
+                    return None;
+                }
+                let data = fs::read(e.path()).ok()?;
+                Some((name, data))
+            })
+            .collect();
+        seed_files.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(seed_files.len() >= 2);
+        let _ = fs::remove_dir_all(&seed_dir);
+
+        let work_dir = fresh_dir("mut");
+        let mut rng: u64 = 0xD15C_C044_0971_0001;
+        let mut open_ok = 0usize;
+        let mut open_err = 0usize;
+
+        for _ in 0..240 {
+            let _ = fs::remove_dir_all(&work_dir);
+            fs::create_dir_all(&work_dir).unwrap();
+
+            let target = (next_u64(&mut rng) as usize) % seed_files.len();
+            for (idx, (name, bytes)) in seed_files.iter().enumerate() {
+                let mut data = bytes.clone();
+                if idx == target {
+                    match next_u64(&mut rng) % 6 {
+                        0 => {
+                            // Single random bit flip.
+                            if !data.is_empty() {
+                                let pos = (next_u64(&mut rng) as usize) % data.len();
+                                data[pos] ^= 1u8 << ((next_u64(&mut rng) as usize) % 8);
+                            }
+                        }
+                        1 => {
+                            // Truncate at random offset.
+                            if !data.is_empty() {
+                                let cut = (next_u64(&mut rng) as usize) % data.len();
+                                data.truncate(cut);
+                            }
+                        }
+                        2 => {
+                            // Zero-fill a random range.
+                            if !data.is_empty() {
+                                let start = (next_u64(&mut rng) as usize) % data.len();
+                                let span = 1 + ((next_u64(&mut rng) as usize) % 64);
+                                let end = (start + span).min(data.len());
+                                data[start..end].fill(0);
+                            }
+                        }
+                        3 => {
+                            // Append random trailing garbage.
+                            let extra = 1 + ((next_u64(&mut rng) as usize) % 48);
+                            for _ in 0..extra {
+                                data.push(next_u64(&mut rng) as u8);
+                            }
+                        }
+                        4 => {
+                            // Corrupt a u32 length-like field with u32::MAX.
+                            if data.len() >= 4 {
+                                let pos = (next_u64(&mut rng) as usize) % (data.len() - 3);
+                                data[pos..pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                            }
+                        }
+                        _ => {
+                            // Multi-byte overwrite.
+                            if !data.is_empty() {
+                                for _ in 0..4 {
+                                    let pos = (next_u64(&mut rng) as usize) % data.len();
+                                    data[pos] = next_u64(&mut rng) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+                fs::write(work_dir.join(name), &data).unwrap();
+            }
+
+            // Neither verify nor open may ever panic on arbitrary mutated files.
+            let _ = Database::verify(&work_dir);
+            match Database::open(&work_dir, cfg.clone()) {
+                Ok(db) => {
+                    open_ok += 1;
+                    let lsn = db.stats().current_lsn as usize;
+                    assert!(
+                        lsn < expected_by_lsn.len(),
+                        "recovered impossible LSN {lsn}"
+                    );
+                    let mut actual = BTreeMap::new();
+                    db.for_each(|k, v| {
+                        actual.insert(k.to_vec(), v.to_vec());
+                    });
+                    assert_eq!(
+                        actual, expected_by_lsn[lsn],
+                        "recovered state diverged from exact committed prefix at LSN {lsn}"
+                    );
+                }
+                Err(_) => {
+                    open_err += 1;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&work_dir);
+        assert!(open_ok > 0 && open_err > 0);
+    }
+}

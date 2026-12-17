@@ -45,6 +45,7 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
    `cleanup_mu` → `retention` (`RetentionState`).
    - `set_min_retained_lsn` takes `retention` alone when raising the floor (monotonic hot path), and acquires `cleanup_mu` before `retention` when lowering the floor so lowering never races an in-flight cleanup.
 5. **Callback rule:** `get_with` and `for_each` invoke user callbacks while holding a shard read lock; callbacks must not re-enter the database.
+6. **Fail-stop lock poisoning:** `ramdb` intentionally uses standard lock poisoning (`.lock().unwrap()`) rather than silently recovering poisoned locks. If a thread panics while mutating a shard, write head, or version tracker (or inside a `get_with`/`for_each` callback), subsequent calls fail-stop via poison panic instead of risking partial or divergent in-memory state being committed to the WAL. Callers that need recovery after a worker panic must restart/reopen the `Database` from its durable WAL and snapshots.
 
 ## In-Memory Table (`src/map.rs`)
 

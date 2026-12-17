@@ -607,3 +607,234 @@ pub fn read_response<R: Read>(r: &mut R) -> io::Result<Response> {
     c.finish()?;
     Ok(resp)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meta() -> ShardMeta {
+        ShardMeta {
+            cluster_id: 0x1122_3344_5566_7788,
+            shard_id: 2,
+            num_shards: 4,
+            topology_gen: 3,
+            partition: PartitionConfig {
+                seed_k0: 0xAAAA_BBBB_CCCC_DDDD,
+                seed_k1: 0x0102_0304_0506_0708,
+                prefix_len: 16,
+            },
+            coordinator_epoch: 9,
+        }
+    }
+
+    fn sample_status() -> ShardStatus {
+        ShardStatus {
+            meta: sample_meta(),
+            current_lsn: 42,
+            oldest_recoverable_lsn: 10,
+            max_snapshot_end_lsn: 40,
+        }
+    }
+
+    #[test]
+    fn roundtrip_all_requests_and_responses() {
+        let reqs = vec![
+            Request::Probe,
+            Request::Hello {
+                cluster_id: 7,
+                shard_id: 1,
+                num_shards: 4,
+                topology_gen: 2,
+                partition: sample_meta().partition,
+                coordinator_epoch: 5,
+            },
+            Request::ApplyBlock {
+                expected_lsn: 12,
+                force_snapshot: true,
+                ops: vec![
+                    WriteOp::Put {
+                        key: b"k1".to_vec(),
+                        value: b"v1".to_vec(),
+                    },
+                    WriteOp::Remove {
+                        key: b"k2".to_vec(),
+                    },
+                ],
+            },
+            Request::Truncate { target_lsn: 11 },
+            Request::GetAt {
+                lsn: 12,
+                keys: vec![b"a".to_vec(), b"bb".to_vec()],
+            },
+        ];
+
+        for req in reqs {
+            let mut wire = Vec::new();
+            write_request(&mut wire, &req).unwrap();
+            let mut slice = wire.as_slice();
+            assert_eq!(read_request(&mut slice).unwrap(), Some(req));
+            assert_eq!(read_request(&mut slice).unwrap(), None);
+        }
+
+        let resps = vec![
+            Response::ProbeOk(sample_status()),
+            Response::HelloOk(sample_status()),
+            Response::ApplyOk { committed_lsn: 13 },
+            Response::TruncateOk {
+                current_lsn: 11,
+                oldest_recoverable_lsn: 0,
+            },
+            Response::GetAtOk {
+                values: vec![Some(b"val".to_vec()), None, Some(Vec::new())],
+            },
+            Response::Err {
+                code: ErrorCode::Fenced,
+                message: "stale coordinator".into(),
+            },
+            Response::Err {
+                code: ErrorCode::IdentityMismatch,
+                message: String::new(),
+            },
+        ];
+
+        for resp in resps {
+            let mut wire = Vec::new();
+            write_response(&mut wire, &resp).unwrap();
+            let mut slice = wire.as_slice();
+            assert_eq!(read_response(&mut slice).unwrap(), resp);
+        }
+    }
+
+    #[test]
+    fn reject_malicious_length_and_count_bombs() {
+        // body_len = 0 and body_len = MAX_FRAME_BYTES + 1
+        for bad_len in [0u32, (MAX_FRAME_BYTES as u32) + 1, u32::MAX] {
+            let raw = bad_len.to_le_bytes();
+            assert!(read_request(&mut raw.as_slice()).is_err());
+            assert!(read_response(&mut raw.as_slice()).is_err());
+        }
+
+        // ApplyBlock with ops_count = u32::MAX inside a tiny frame (must reject before alloc).
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u64.to_le_bytes()); // expected_lsn
+        payload.push(0); // force_snapshot
+        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // ops_count bomb
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, MsgType::ApplyBlock, &payload).unwrap();
+        assert!(read_request(&mut wire.as_slice()).is_err());
+
+        // GetAt with keys_count = u32::MAX.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u64.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, MsgType::GetAt, &payload).unwrap();
+        assert!(read_request(&mut wire.as_slice()).is_err());
+
+        // GetAtOk with values_count = u32::MAX.
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, MsgType::GetAtOk, &u32::MAX.to_le_bytes()).unwrap();
+        assert!(read_response(&mut wire.as_slice()).is_err());
+
+        // Err with invalid UTF-8 message.
+        let mut payload = vec![ErrorCode::Invalid as u8];
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(&[0xFF, 0xFE]);
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, MsgType::Err, &payload).unwrap();
+        assert!(read_response(&mut wire.as_slice()).is_err());
+
+        // Trailing bytes on Probe frame.
+        let mut wire = Vec::new();
+        encode_frame(&mut wire, MsgType::Probe, &[0x01]).unwrap();
+        assert!(read_request(&mut wire.as_slice()).is_err());
+    }
+
+    #[test]
+    fn fuzz_wire_decoders_never_panic() {
+        let mut seed: u64 = 0xABCD_EF01_2345_6789;
+        let next = |s: &mut u64| -> u64 {
+            *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let mut seeds: Vec<Vec<u8>> = Vec::new();
+        for req in [
+            Request::Probe,
+            Request::Hello {
+                cluster_id: 1,
+                shard_id: 0,
+                num_shards: 2,
+                topology_gen: 1,
+                partition: sample_meta().partition,
+                coordinator_epoch: 1,
+            },
+            Request::ApplyBlock {
+                expected_lsn: 1,
+                force_snapshot: false,
+                ops: vec![
+                    WriteOp::Put {
+                        key: b"k".to_vec(),
+                        value: b"v".to_vec(),
+                    },
+                    WriteOp::Remove { key: b"r".to_vec() },
+                ],
+            },
+            Request::Truncate { target_lsn: 0 },
+            Request::GetAt {
+                lsn: 1,
+                keys: vec![b"k".to_vec()],
+            },
+        ] {
+            let mut w = Vec::new();
+            write_request(&mut w, &req).unwrap();
+            seeds.push(w);
+        }
+        for resp in [
+            Response::ProbeOk(sample_status()),
+            Response::ApplyOk { committed_lsn: 2 },
+            Response::GetAtOk {
+                values: vec![Some(b"v".to_vec()), None],
+            },
+            Response::Err {
+                code: ErrorCode::Unavailable,
+                message: "err".into(),
+            },
+        ] {
+            let mut w = Vec::new();
+            write_response(&mut w, &resp).unwrap();
+            seeds.push(w);
+        }
+
+        let mut buf = Vec::with_capacity(256);
+        for iter in 0..20_000usize {
+            buf.clear();
+            if iter % 3 != 0 {
+                // Mutate a valid framed message (including header length/type/payload).
+                let base = &seeds[iter % seeds.len()];
+                buf.extend_from_slice(base);
+                let flips = 1 + ((next(&mut seed) as usize) % 4);
+                for _ in 0..flips {
+                    let pos = (next(&mut seed) as usize) % buf.len();
+                    buf[pos] ^= (next(&mut seed) as u8).max(1);
+                }
+                if next(&mut seed) & 3 == 0 && !buf.is_empty() {
+                    let cut = (next(&mut seed) as usize) % buf.len();
+                    buf.truncate(cut);
+                }
+            } else {
+                // Pure random framed buffer with valid small body_len so parser reaches payload decode.
+                let body_len = 1 + ((next(&mut seed) as usize) % 128);
+                buf.extend_from_slice(&(body_len as u32).to_le_bytes());
+                for _ in 0..body_len {
+                    buf.push(next(&mut seed) as u8);
+                }
+            }
+            let _ = read_request(&mut buf.as_slice());
+            let _ = read_response(&mut buf.as_slice());
+        }
+    }
+}

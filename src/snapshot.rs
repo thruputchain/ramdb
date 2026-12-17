@@ -367,3 +367,146 @@ pub fn write_snapshot_from_view(
 
     writer.finish()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::error::Error;
+    use crate::os::fault::{FaultGuard, FaultSpec};
+    use crate::{Config, Database};
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ramdb-snap-fault-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn has_tmp_files(dir: &std::path::Path) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+    }
+
+    #[test]
+    fn enospc_during_snapshot_cleans_temp_file_and_allows_retry() {
+        let dir = fresh_dir("enospc");
+        let guard = FaultGuard::install(FaultSpec::ShortWrite {
+            max_bytes_per_call: usize::MAX,
+        });
+        guard.set(None);
+
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            for i in 0u64..200 {
+                w.put(&i.to_le_bytes(), &[i as u8; 128]).unwrap();
+            }
+            assert_eq!(epoch.sync().unwrap(), 1);
+        }
+
+        // Skip the WAL commit write (1 call) and the snapshot FileHeader write (1 call),
+        // then fail the snapshot chunk write with ENOSPC + partial bytes.
+        guard.set(Some(FaultSpec::FailWrite {
+            skip: 2,
+            partial_bytes: Some(17),
+            raw_os_error: libc::ENOSPC,
+        }));
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"extra", b"v2").unwrap();
+            let (lsn, snap) = epoch.sync_and_snapshot().unwrap();
+            assert_eq!(lsn, 2);
+            let err = snap.wait().unwrap_err();
+            match err {
+                Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::ENOSPC)),
+                other => panic!("expected Error::Io(ENOSPC), got {other:?}"),
+            }
+        }
+        assert!(!db.stats().snapshot_in_progress);
+        assert!(!has_tmp_files(&dir));
+
+        // Clear fault and verify a subsequent snapshot succeeds and recovers cleanly.
+        guard.set(None);
+        {
+            let epoch = db.begin_epoch();
+            let (lsn, snap) = epoch.sync_and_snapshot().unwrap();
+            assert_eq!(lsn, 3);
+            let stats = snap.wait().unwrap();
+            assert_eq!(stats.end_lsn, 3);
+            assert_eq!(stats.items, 201);
+        }
+        drop(db);
+
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 3);
+        assert_eq!(reopened.get(b"extra").as_deref(), Some(b"v2".as_slice()));
+        assert_eq!(reopened.stats().items, 201);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eio_on_snapshot_sync_file_cleans_temp_file_and_preserves_wal() {
+        let dir = fresh_dir("eio-sync");
+        let guard = FaultGuard::install(FaultSpec::ShortWrite {
+            max_bytes_per_call: usize::MAX,
+        });
+        guard.set(None);
+
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+
+        // Skip WAL commit sync_file (1 call), then fail snapshot's sync_file before rename.
+        guard.set(Some(FaultSpec::FailSyncFile {
+            skip: 1,
+            raw_os_error: libc::EIO,
+        }));
+        {
+            let epoch = db.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"k", b"val").unwrap();
+            let (lsn, snap) = epoch.sync_and_snapshot().unwrap();
+            assert_eq!(lsn, 1);
+            let err = snap.wait().unwrap_err();
+            match err {
+                Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EIO)),
+                other => panic!("expected Error::Io(EIO), got {other:?}"),
+            }
+        }
+        guard.set(None);
+        assert!(!db.stats().snapshot_in_progress);
+        assert!(!has_tmp_files(&dir));
+        assert!(!dir.join("1.snap").exists());
+        drop(db);
+
+        // Reopen recovers from WAL cleanly even though snapshot failed.
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        assert_eq!(reopened.get(b"k").as_deref(), Some(b"val".as_slice()));
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

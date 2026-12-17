@@ -595,4 +595,93 @@ mod tests {
             Err(Error::Corruption(_))
         ));
     }
+
+    #[test]
+    fn fuzz_decoders_never_panic() {
+        let mut seed: u64 = 0x5EED_F022_C0DE_1234;
+        let next = |s: &mut u64| -> u64 {
+            *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let valid_fhdr = FileHeader {
+            kind: FileKind::Wal,
+            begin_lsn: 7,
+        }
+        .encode();
+        let valid_frame = FrameHeader {
+            kind: FrameKind::DataChunk,
+            payload_len: 32,
+            payload_crc: 0x1234_5678,
+        }
+        .encode();
+        let valid_commit = CommitPayload {
+            lsn: 9,
+            chunk_count: 2,
+            chunks_crc: 0xAABB_CCDD,
+        }
+        .encode_frame();
+        let mut valid_chunk = Vec::new();
+        encode_put(&mut valid_chunk, 1, b"alpha", b"beta");
+        encode_remove(&mut valid_chunk, b"gamma");
+
+        let mut buf = Vec::with_capacity(256);
+        for iter in 0..20_000usize {
+            buf.clear();
+            let len = (next(&mut seed) as usize) % 96;
+            if iter % 2 == 0 {
+                // Mutate a valid encoded seed.
+                match iter % 8 {
+                    0 => buf.extend_from_slice(&valid_fhdr),
+                    2 => buf.extend_from_slice(&valid_frame),
+                    4 => buf.extend_from_slice(&valid_commit),
+                    _ => buf.extend_from_slice(&valid_chunk),
+                }
+                let flips = 1 + ((next(&mut seed) as usize) % 4);
+                for _ in 0..flips {
+                    if !buf.is_empty() {
+                        let idx = (next(&mut seed) as usize) % buf.len();
+                        buf[idx] ^= (next(&mut seed) as u8).max(1);
+                    }
+                }
+                if next(&mut seed) & 3 == 0 && !buf.is_empty() {
+                    let cut = (next(&mut seed) as usize) % buf.len();
+                    buf.truncate(cut);
+                }
+            } else {
+                // Pure random bytes.
+                for _ in 0..len {
+                    buf.push(next(&mut seed) as u8);
+                }
+            }
+
+            if buf.len() >= FILE_HEADER_SIZE {
+                let raw: [u8; FILE_HEADER_SIZE] = buf[..FILE_HEADER_SIZE].try_into().unwrap();
+                let _ = FileHeader::decode(&raw);
+            }
+            if buf.len() >= FRAME_HEADER_SIZE {
+                let raw: [u8; FRAME_HEADER_SIZE] = buf[..FRAME_HEADER_SIZE].try_into().unwrap();
+                let _ = FrameHeader::decode(&raw);
+            }
+            if buf.len() >= COMMIT_PAYLOAD_SIZE {
+                let raw: [u8; COMMIT_PAYLOAD_SIZE] = buf[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();
+                let _ = CommitPayload::decode(&raw);
+            }
+            let _ = decode_chunk_records(&buf, DEFAULT_MAX_ITEM_BYTES, iter & 1 == 0, |rec| {
+                assert!(!rec.key.is_empty());
+                assert!(item_fits(
+                    rec.key.len(),
+                    rec.value.len(),
+                    DEFAULT_MAX_ITEM_BYTES
+                ));
+                Ok(())
+            });
+            if let Ok(s) = std::str::from_utf8(&buf) {
+                let _ = DbFileName::parse(s);
+            }
+        }
+    }
 }

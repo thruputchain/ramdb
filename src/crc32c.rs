@@ -11,14 +11,14 @@ pub fn crc32c(data: &[u8]) -> u32 {
 /// Extend an existing CRC32C checksum `crc` with `data`.
 #[inline]
 pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         if std::arch::is_aarch64_feature_detected!("crc") {
             // SAFETY: Runtime feature check confirmed ARMv8 CRC instructions are available.
             return unsafe { crc32c_aarch64(crc, data) };
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("sse4.2") {
             // SAFETY: Runtime feature check confirmed SSE4.2 CRC32 instructions are available.
@@ -28,7 +28,8 @@ pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
     crc32c_sw(crc, data)
 }
 
-#[cfg(target_arch = "aarch64")]
+// SAFETY: Caller must verify ARMv8 `crc` target feature is enabled at runtime.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "crc")]
 unsafe fn crc32c_aarch64(crc: u32, mut data: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
@@ -79,7 +80,8 @@ unsafe fn crc32c_aarch64(crc: u32, mut data: &[u8]) -> u32 {
     !c
 }
 
-#[cfg(target_arch = "x86_64")]
+// SAFETY: Caller must verify x86_64 `sse4.2` target feature is enabled at runtime.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_x86_64(crc: u32, mut data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
