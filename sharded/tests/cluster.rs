@@ -1341,3 +1341,148 @@ fn apply_worker_buckets_distribute_evenly_and_preserve_same_key_order() {
         }
     }
 }
+
+#[test]
+fn active_writer_mid_frame_timeout_closes_instead_of_desyncing() {
+    use ramdb_shard::proto::{read_response, write_request};
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    let dir = TempDir::new("mid-frame-timeout");
+    let shard_dirs = init_cluster(dir.path(), 1, 0, PART);
+    let srv = ShardServer::start_with_limits(
+        &shard_dirs[0],
+        "127.0.0.1:0".parse().unwrap(),
+        db_cfg(),
+        8,
+        16,
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    let addr = srv.local_addr();
+
+    let hello = |epoch: u64| Request::Hello {
+        cluster_id: CLUSTER_ID,
+        shard_id: 0,
+        num_shards: 1,
+        topology_gen: 0,
+        partition: PART,
+        coordinator_epoch: epoch,
+    };
+
+    // 1. Quiet active writer across > idle timeout (0 bytes sent) MUST remain alive.
+    let mut s1 = TcpStream::connect(addr).unwrap();
+    s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write_request(&mut s1, &hello(1)).unwrap();
+    assert!(matches!(
+        read_response(&mut s1).unwrap(),
+        Response::HelloOk(_)
+    ));
+
+    thread::sleep(Duration::from_millis(320));
+    write_request(
+        &mut s1,
+        &Request::ApplyBlock {
+            expected_lsn: 0,
+            force_snapshot: false,
+            ops: vec![WriteOp::Put {
+                key: b"k0".to_vec(),
+                value: b"v0".to_vec(),
+            }],
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_response(&mut s1).unwrap(),
+        Response::ApplyOk { committed_lsn: 1 }
+    ));
+
+    // 2. Active writer sends 4-byte length + partial ApplyBlock body whose remaining 5 bytes
+    //    are a valid encoded Probe frame (`[1, 0, 0, 0, 1]`), stalls past the idle timeout,
+    //    and then sends those remaining 5 bytes. On the old desync bug, the server would
+    //    `continue` and reply `ProbeOk`; with the fix, the server closes the connection.
+    let mut probe_wire = Vec::new();
+    write_request(&mut probe_wire, &Request::Probe).unwrap();
+    assert_eq!(probe_wire, [1, 0, 0, 0, 1]);
+
+    let mut apply_wire = Vec::new();
+    write_request(
+        &mut apply_wire,
+        &Request::ApplyBlock {
+            expected_lsn: 1,
+            force_snapshot: false,
+            ops: vec![WriteOp::Put {
+                key: b"k1".to_vec(),
+                value: probe_wire.clone(),
+            }],
+        },
+    )
+    .unwrap();
+    let split = apply_wire.len() - probe_wire.len();
+    assert_eq!(&apply_wire[split..], probe_wire.as_slice());
+    s1.write_all(&apply_wire[..split]).unwrap();
+    s1.flush().unwrap();
+
+    thread::sleep(Duration::from_millis(350));
+
+    // Sending the remainder + reading a response must observe socket closure (EOF/reset),
+    // not a client read timeout and not a desynced ProbeOk.
+    let write_res = s1.write_all(&apply_wire[split..]).and_then(|_| s1.flush());
+    if write_res.is_ok() {
+        match read_response(&mut s1) {
+            Err(e)
+                if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::TimedOut => {
+            }
+            other => panic!(
+                "expected server to close stalled mid-frame writer connection (not hang or desync into ProbeOk), got {other:?}"
+            ),
+        }
+    }
+    drop(s1);
+
+    // 3. Active writer sends 2 of the 4 frame-length bytes, stalls past idle timeout, then sends
+    //    a full 5-byte Probe frame. On the old desync bug the server dropped those 2 bytes and
+    //    replied `ProbeOk`; with the fix the server closes the connection.
+    let mut s2 = TcpStream::connect(addr).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write_request(&mut s2, &hello(2)).unwrap();
+    assert!(matches!(
+        read_response(&mut s2).unwrap(),
+        Response::HelloOk(_)
+    ));
+
+    s2.write_all(&probe_wire[..2]).unwrap();
+    s2.flush().unwrap();
+
+    thread::sleep(Duration::from_millis(350));
+
+    let write_res = s2.write_all(&probe_wire).and_then(|_| s2.flush());
+    if write_res.is_ok() {
+        match read_response(&mut s2) {
+            Err(e)
+                if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::TimedOut => {
+            }
+            other => panic!(
+                "expected server to close stalled partial-length writer connection (not hang or accept Probe), got {other:?}"
+            ),
+        }
+    }
+    drop(s2);
+
+    // 4. Shard remains healthy at LSN 1 and a new Coordinator can reconnect and commit cleanly.
+    let mut coord =
+        Coordinator::connect_and_recover(cluster_cfg(std::slice::from_ref(&srv), 0, PART)).unwrap();
+    assert_eq!(coord.confirmed_lsn(), 1);
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"k1".to_vec(),
+                    value: b"clean".to_vec(),
+                }],
+                false,
+            )
+            .unwrap(),
+        2
+    );
+}

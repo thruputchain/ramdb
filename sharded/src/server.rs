@@ -31,8 +31,8 @@ use crate::meta::{
     PartitionConfig, ShardMeta, ShardRootLock, create_dir_all_durable, siphash24, sync_dir,
 };
 use crate::proto::{
-    ErrorCode, MAX_FRAME_BYTES, Request, Response, ShardStatus, WriteOp, read_request_checked,
-    write_response,
+    ErrorCode, FrameRead, MAX_FRAME_BYTES, Request, Response, ShardStatus, WriteOp,
+    read_request_checked, write_response,
 };
 
 const DB_SUBDIR: &str = "db";
@@ -946,12 +946,12 @@ fn handle_connection(stream: Arc<TcpStream>, session_id: u64, inner: Arc<ServerI
             }
             Ok(())
         }) {
-            Ok(Some(req)) => req,
-            Ok(None) => break,
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                // Keep quiet active coordinator sessions alive; reap idle non-writer connections.
+            Ok(FrameRead::Frame(req)) => req,
+            Ok(FrameRead::Eof) => break,
+            Ok(FrameRead::IdleTimeout(_)) => {
+                // Keep quiet active coordinator sessions alive only when zero bytes of the
+                // next frame were read; reap idle non-writer connections. Mid-frame timeouts
+                // return `Err(_)` and close the connection so partial frames cannot desync.
                 if inner.active_session_id.load(Ordering::Acquire) == session_id {
                     continue;
                 }

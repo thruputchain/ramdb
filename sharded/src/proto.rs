@@ -147,19 +147,34 @@ fn encode_frame<W: Write>(w: &mut W, ty: MsgType, payload: &[u8]) -> io::Result<
     w.flush()
 }
 
+/// Outcome of reading a framed message where an idle timeout before the first byte of
+/// the next frame is distinct from a mid-frame timeout (which desyncs the stream).
+#[derive(Debug)]
+pub(crate) enum FrameRead<T> {
+    Frame(T),
+    Eof,
+    /// `WouldBlock` / `TimedOut` before any byte of the next frame was consumed.
+    /// The stream remains aligned on a frame boundary.
+    IdleTimeout(io::Error),
+}
+
 fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
-    read_frame_checked(r, |_, _| Ok(()))
+    match read_frame_checked(r, |_, _| Ok(()))? {
+        FrameRead::Frame(f) => Ok(Some(f)),
+        FrameRead::Eof => Ok(None),
+        FrameRead::IdleTimeout(e) => Err(e),
+    }
 }
 
 fn read_frame_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
     r: &mut R,
     check_header: F,
-) -> io::Result<Option<(u8, Vec<u8>)>> {
+) -> io::Result<FrameRead<(u8, Vec<u8>)>> {
     let mut len_buf = [0u8; 4];
     let mut got = 0usize;
     while got < 4 {
         match r.read(&mut len_buf[got..]) {
-            Ok(0) if got == 0 => return Ok(None), // clean EOF
+            Ok(0) if got == 0 => return Ok(FrameRead::Eof), // clean EOF
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -168,6 +183,13 @@ fn read_frame_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
             }
             Ok(n) => got += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if got == 0
+                    && (e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut) =>
+            {
+                return Ok(FrameRead::IdleTimeout(e));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -183,7 +205,7 @@ fn read_frame_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
     check_header(ty_buf[0], body_len)?;
     let mut payload = vec![0u8; body_len - 1];
     r.read_exact(&mut payload)?;
-    Ok(Some((ty_buf[0], payload)))
+    Ok(FrameRead::Frame((ty_buf[0], payload)))
 }
 
 struct Cursor<'a> {
@@ -392,16 +414,23 @@ pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
 
 /// Read and decode one `Request` (`Ok(None)` on clean EOF).
 pub fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Request>> {
-    read_request_checked(r, |_, _| Ok(()))
+    match read_request_checked(r, |_, _| Ok(()))? {
+        FrameRead::Frame(req) => Ok(Some(req)),
+        FrameRead::Eof => Ok(None),
+        FrameRead::IdleTimeout(e) => Err(e),
+    }
 }
 
 /// Read and decode one `Request`, invoking `check_header(msg_type, body_len)` BEFORE
 /// allocating the payload buffer (for early rejection of oversized or unauthorized frames).
+///
+/// Returns `FrameRead::IdleTimeout` only when a read timeout occurs before any byte of the
+/// next frame has been consumed; mid-frame timeouts always return `Err`.
 pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
     r: &mut R,
     check_header: F,
-) -> io::Result<Option<Request>> {
-    let Some((ty, payload)) = read_frame_checked(r, |ty, body_len| {
+) -> io::Result<FrameRead<Request>> {
+    let (ty, payload) = match read_frame_checked(r, |ty, body_len| {
         // Validate exact sizes of fixed-length requests before allocating any payload buffer.
         match ty {
             1 if body_len != 1 => {
@@ -425,9 +454,10 @@ pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<(
             _ => {}
         }
         check_header(ty, body_len)
-    })?
-    else {
-        return Ok(None);
+    })? {
+        FrameRead::Frame(f) => f,
+        FrameRead::Eof => return Ok(FrameRead::Eof),
+        FrameRead::IdleTimeout(e) => return Ok(FrameRead::IdleTimeout(e)),
     };
     let mut c = Cursor::new(&payload);
     let req = match ty {
@@ -516,7 +546,7 @@ pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<(
         }
     };
     c.finish()?;
-    Ok(Some(req))
+    Ok(FrameRead::Frame(req))
 }
 
 /// Write a `Response` frame (checks `MAX_FRAME_BYTES`).
@@ -882,5 +912,96 @@ mod tests {
             let _ = read_request(&mut buf.as_slice());
             let _ = read_response(&mut buf.as_slice());
         }
+    }
+
+    #[test]
+    fn read_request_checked_distinguishes_idle_and_mid_frame_timeouts() {
+        use std::collections::VecDeque;
+        use std::io::BufReader;
+
+        enum Step {
+            Bytes(Vec<u8>),
+            Err(io::ErrorKind),
+        }
+
+        struct ScriptedReader {
+            steps: VecDeque<Step>,
+        }
+
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    None => Ok(0),
+                    Some(Step::Err(kind)) => Err(io::Error::new(kind, "scripted")),
+                    Some(Step::Bytes(mut bytes)) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        if n < bytes.len() {
+                            self.steps.push_front(Step::Bytes(bytes.split_off(n)));
+                        }
+                        Ok(n)
+                    }
+                }
+            }
+        }
+
+        let mut probe_wire = Vec::new();
+        write_request(&mut probe_wire, &Request::Probe).unwrap();
+        let mut trunc_wire = Vec::new();
+        write_request(&mut trunc_wire, &Request::Truncate { target_lsn: 7 }).unwrap();
+
+        // 1. Timeout at byte 0 (after an EINTR) -> IdleTimeout, followed by clean Probe & EOF.
+        let mut r = BufReader::new(ScriptedReader {
+            steps: VecDeque::from([
+                Step::Err(io::ErrorKind::Interrupted),
+                Step::Err(io::ErrorKind::WouldBlock),
+                Step::Bytes(probe_wire.clone()),
+            ]),
+        });
+        assert!(matches!(
+            read_request_checked(&mut r, |_, _| Ok(())).unwrap(),
+            FrameRead::IdleTimeout(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(matches!(
+            read_request_checked(&mut r, |_, _| Ok(())).unwrap(),
+            FrameRead::Frame(Request::Probe)
+        ));
+        assert!(matches!(
+            read_request_checked(&mut r, |_, _| Ok(())).unwrap(),
+            FrameRead::Eof
+        ));
+
+        // 2. Pipelined Frame1 + 2 length bytes of Frame2 in one BufReader fill, then WouldBlock -> Err.
+        let mut pipelined = probe_wire.clone();
+        pipelined.extend_from_slice(&trunc_wire[..2]);
+        let mut r = BufReader::new(ScriptedReader {
+            steps: VecDeque::from([Step::Bytes(pipelined), Step::Err(io::ErrorKind::WouldBlock)]),
+        });
+        assert!(matches!(
+            read_request_checked(&mut r, |_, _| Ok(())).unwrap(),
+            FrameRead::Frame(Request::Probe)
+        ));
+        let err = read_request_checked(&mut r, |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // 3. Timeout after all 4 length bytes (before ty byte) -> Err, not IdleTimeout.
+        let mut r = BufReader::new(ScriptedReader {
+            steps: VecDeque::from([
+                Step::Bytes(trunc_wire[..4].to_vec()),
+                Step::Err(io::ErrorKind::TimedOut),
+            ]),
+        });
+        let err = read_request_checked(&mut r, |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // 4. Timeout mid-payload (after length + ty + partial payload) -> Err, not IdleTimeout.
+        let mut r = BufReader::new(ScriptedReader {
+            steps: VecDeque::from([
+                Step::Bytes(trunc_wire[..7].to_vec()),
+                Step::Err(io::ErrorKind::TimedOut),
+            ]),
+        });
+        let err = read_request_checked(&mut r, |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }
