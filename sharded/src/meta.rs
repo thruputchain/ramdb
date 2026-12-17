@@ -44,14 +44,18 @@ impl PartitionConfig {
     }
 
     /// Hash a `(key, tag, value)` record into a 64-bit digest for offline reshard verification.
+    /// Tag zero preserves the original digest. Append nonzero tags after the
+    /// length-prefixed value so the optional byte cannot alias a length field.
     #[inline]
     pub fn record_digest_tagged(&self, key: &[u8], tag: u8, value: &[u8]) -> u64 {
         let mut h = SipHasher24::new(self.seed_k0, self.seed_k1);
         h.write(&(key.len() as u64).to_le_bytes());
         h.write(key);
-        h.write(&[tag]);
         h.write(&(value.len() as u64).to_le_bytes());
         h.write(value);
+        if tag != 0 {
+            h.write(&[tag]);
+        }
         h.finish()
     }
 

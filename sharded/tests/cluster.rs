@@ -1488,6 +1488,27 @@ fn active_writer_mid_frame_timeout_closes_instead_of_desyncing() {
 }
 
 #[test]
+fn record_digest_preserves_untagged_encoding() {
+    // Captured from record_digest before tagged records (fa43635).
+    let legacy = 0x800a_5b97_312c_c788;
+    assert_eq!(PART.record_digest(b"acct:1", b"same-payload"), legacy);
+    assert_eq!(
+        PART.record_digest_tagged(b"acct:1", 0, b"same-payload"),
+        legacy
+    );
+
+    // An optional tag before the value length would encode these identically.
+    assert_ne!(
+        PART.record_digest(b"k", &[0]),
+        PART.record_digest_tagged(b"k", 1, b"")
+    );
+    assert_ne!(
+        PART.record_digest(b"k", b""),
+        PART.record_digest_tagged(b"k", 1, b"")
+    );
+}
+
+#[test]
 fn reshard_offline_preserves_and_verifies_record_tags() {
     use std::collections::BTreeMap;
 
@@ -1495,10 +1516,6 @@ fn reshard_offline_preserves_and_verifies_record_tags() {
     assert_ne!(
         PART.record_digest_tagged(b"acct:1", 1, b"same-payload"),
         PART.record_digest_tagged(b"acct:1", 2, b"same-payload")
-    );
-    assert_eq!(
-        PART.record_digest(b"acct:1", b"same-payload"),
-        PART.record_digest_tagged(b"acct:1", 0, b"same-payload")
     );
 
     // 2. Populate 2 source shards directly via `ramdb::Database::put_tagged` (mixing tag 0,
