@@ -1569,7 +1569,7 @@ fn empty_commits_trigger_snapshot_recommended_consistently_across_reopen_and_cle
     );
     drop(db);
 
-    // Straddling WAL across snapshot boundary (Codex P2 repro): snapshot at LSN 7 inside `0.log`
+    // Straddling WAL across snapshot boundary: snapshot at LSN 7 inside `0.log`
     // (before rollover at 256B), then empty commits through LSN 32. Reopen must subtract the
     // covered prefix in `0.log` so `snapshot_recommended()` stays identical across reopen.
     let straddle_dir = TempDir::new("empty-commit-straddle");

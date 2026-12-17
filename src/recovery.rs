@@ -1324,16 +1324,17 @@ pub(crate) fn cleanup_stale_temp_files(dir: &Path, full_fsync: bool) -> Result<u
 ///
 /// Validates all truncation offsets on remaining WAL files FIRST before mutating or
 /// deleting any files, then deletes snapshots with `end_lsn > target_lsn` and WAL files
-/// with `begin_lsn >= target_lsn` newest-first (syncing the directory after each unlink),
+/// with `begin_lsn >= target_lsn` newest-first (keeping `0.log` when `target_lsn == 0` so
+/// it is truncated in-place rather than unlinked, syncing the directory after each unlink),
 /// and truncates remaining WAL files immediately after their last commit `< target_lsn`.
 pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Result<()> {
     let (snaps, wals) = list_db_files(dir)?;
 
     // Phase 1 (read-only): compute and validate truncation points before deleting anything.
     // When rolling back to LSN 0 and `0.log` already exists, truncate `0.log` in-place to 0
-    // bytes instead of unlinking and recreating it (`recover(Some(0))` already validated it,
-    // `load_wal_file` recovers a 0-byte `0.log` to LSN 0, and `WalWriter::start` rewrites the
-    // 24-byte header right after), so a crash mid-`open_truncate(0)` never leaves an empty `db/`.
+    // bytes instead of unlinking and recreating it (`load_wal_file` recovers a 0-byte `0.log`
+    // to LSN 0, and `WalWriter::start` rewrites the 24-byte header right after), so a crash
+    // mid-`open_truncate(0)` never leaves an empty `db/` directory.
     let mut kept_wals: Vec<(std::path::PathBuf, u64, bool)> = Vec::new();
     for (idx, wal) in wals.iter().enumerate() {
         if wal.begin_lsn == 0 && target_lsn == 0 {

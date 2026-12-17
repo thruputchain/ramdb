@@ -74,7 +74,7 @@ let stats = snap.wait()?;
 println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
 ```
 
-> **Important — `Epoch` drop semantics (no automatic rollback):** `Epoch` is `#[must_use]` and does **not** roll back writes if dropped without calling `sync()` or `sync_and_snapshot()`. Mutations already applied via `Writer::put` / `remove` remain invisible to `Reader` and `ReadView`, and stay buffered in memory and the WAL to be committed by the next `sync()`. Callers that need all-or-nothing rollback on mid-block failure must stage and validate mutations before opening an `Epoch`.
+> **Important — `Epoch` drop semantics (no automatic rollback):** `Epoch` is `#[must_use]` and does **not** roll back writes if dropped without calling `sync()` or `sync_and_snapshot()`. Mutations already applied via `Writer::put` / `remove` remain visible to `Database::get*`, invisible to `Reader` and `ReadView`, and buffered in memory and the WAL to be committed by the next `sync()`. Callers that need all-or-nothing rollback on mid-block failure must stage and validate mutations before opening an `Epoch`.
 
 ## Performance at a Glance
 

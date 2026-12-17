@@ -51,6 +51,7 @@ const MAX_UNAUTH_APPLY_FRAME_BYTES: usize = 64 * 1024;
 /// independent of the low bits already constrained by `PartitionConfig::shard_for`
 /// (`h % num_shards == shard_id`), while deterministically mapping identical keys to the
 /// same worker bucket to preserve input order within an epoch.
+#[doc(hidden)]
 #[inline]
 pub fn apply_worker_bucket(partition: &PartitionConfig, key: &[u8], workers: usize) -> usize {
     assert!(workers > 0, "workers must be > 0");

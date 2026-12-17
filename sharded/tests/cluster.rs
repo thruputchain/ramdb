@@ -1210,9 +1210,8 @@ fn wiped_shard_db_fails_loudly_and_interrupted_truncate_to_zero_recovers() {
     }
     srv0.shutdown();
 
-    // 2. Legitimate `open_truncate(0)` truncates `0.log` in-place (never unlinks it), so even a
-    //    0-byte or 24-byte header-only `0.log` left by a crash mid-`Truncate(0)` recovers cleanly
-    //    to LSN 0 without needing any sidecar marker file.
+    // 2. Simulate a crash mid-`Truncate(0)` after in-place truncation of `0.log` to 0 bytes
+    //    (never unlinked): shard 1 must recover cleanly to LSN 0 without any sidecar marker.
     fs::remove_file(s1_db.join("1.snap")).unwrap();
     fs::write(s1_db.join("0.log"), b"").unwrap();
     let srv1 =

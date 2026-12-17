@@ -212,6 +212,8 @@ pub fn reshard_offline(
     let mut src_metas = Vec::with_capacity(source_canons.len());
     for src in &source_canons {
         src_metas.push(ShardMeta::load(src)?);
+        // Fail fast before creating target directories if any source `db/` was wiped (also
+        // catches wiped genesis sources when `target_lsn == 0`).
         let src_db = src.join(DB_SUBDIR);
         if !src_db.is_dir() || !crate::server::has_ramdb_state_files(&src_db)? {
             return Err(io::Error::new(
