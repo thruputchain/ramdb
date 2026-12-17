@@ -1389,15 +1389,31 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         f.write_all(&[0u8; 128]).unwrap();
         drop(f);
 
-        // verify() stays strict; open() recovers LSN 2 and truncates torn write-ahead chunk.
+        // verify() stays strict; open() recovers LSN 2, truncates torn write-ahead chunk,
+        // and surfaces the truncated tail size and reason via stats().
         assert!(matches!(
             Database::verify(dir.path()),
             Err(Error::Corruption(_))
         ));
         let db = Database::open(dir.path(), test_cfg()).unwrap();
-        assert_eq!(db.stats().current_lsn, 2);
+        let st = db.stats();
+        assert_eq!(st.current_lsn, 2);
+        assert_eq!(
+            st.torn_tail_bytes_truncated,
+            (FRAME_HEADER_SIZE + 128) as u64
+        );
+        assert_eq!(
+            st.torn_tail_reason,
+            Some("uncommitted data chunk without commit")
+        );
         assert_eq!(fs::metadata(&log).unwrap().len(), orig_len);
         assert_eq!(db.get(b"k2").as_deref(), Some(b"v2".as_slice()));
+        drop(db);
+
+        // Clean reopen after truncation reports zero truncated bytes and no reason.
+        let db2 = Database::open(dir.path(), test_cfg()).unwrap();
+        assert_eq!(db2.stats().torn_tail_bytes_truncated, 0);
+        assert_eq!(db2.stats().torn_tail_reason, None);
     }
 
     // 2. Commit frame split across a sector boundary (bad commit payload CRC) + open_truncate
@@ -1431,8 +1447,52 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         // open_truncate(1) must stop at LSN 0 (lsn == target - 1) and succeed cleanly!
         let db = Database::open_truncate(dir.path(), 1, test_cfg()).unwrap();
         assert_eq!(db.stats().current_lsn, 1);
+        assert_eq!(db.stats().torn_tail_bytes_truncated, 0);
+        assert_eq!(db.stats().torn_tail_reason, None);
         assert_eq!(db.get(b"k1").as_deref(), Some(b"v1".as_slice()));
         assert_eq!(db.get(b"k2"), None);
+    }
+
+    // 3. Bitflip in the last committed Commit frame: verify() rejects, open() truncates back
+    //    to LSN 1 and surfaces the exact truncated byte count and reason; clean reopen clears it.
+    {
+        let dir = TempDir::new("torn-last-acked-commit");
+        let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        let lsn1_len = fs::metadata(dir.path().join("0.log")).unwrap().len();
+        db.put(b"k2", b"v2").unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        drop(db);
+
+        let log = dir.path().join("0.log");
+        let mut raw = fs::read(&log).unwrap();
+        let lsn2_bytes = raw.len() as u64 - lsn1_len;
+        assert!(lsn2_bytes > 0);
+        // Flip a byte inside the final Commit frame's payload.
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(&log, &raw).unwrap();
+
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::Corruption(_))
+        ));
+
+        let db = Database::open(dir.path(), test_cfg()).unwrap();
+        let st = db.stats();
+        assert_eq!(st.current_lsn, 1);
+        assert_eq!(st.torn_tail_bytes_truncated, lsn2_bytes);
+        assert_eq!(st.torn_tail_reason, Some("commit payload CRC mismatch"));
+        assert_eq!(db.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(db.get(b"k2"), None);
+        drop(db);
+
+        assert_eq!(Database::verify(dir.path()).unwrap(), 1);
+        let db2 = Database::open(dir.path(), test_cfg()).unwrap();
+        assert_eq!(db2.stats().current_lsn, 1);
+        assert_eq!(db2.stats().torn_tail_bytes_truncated, 0);
+        assert_eq!(db2.stats().torn_tail_reason, None);
     }
 }
 

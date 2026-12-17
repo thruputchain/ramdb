@@ -158,6 +158,12 @@ pub struct DbStats {
     pub oldest_active_view_lsn: Option<u64>,
     /// Number of historical MVCC version nodes currently retained in memory.
     pub retained_old_versions: usize,
+    /// Trailing WAL bytes truncated from a torn or corrupt final tail during [`Database::open`]
+    /// (`0` after a clean open or [`Database::open_truncate`]).
+    pub torn_tail_bytes_truncated: u64,
+    /// Short reason why trailing WAL bytes were truncated during [`Database::open`],
+    /// or `None` when recovery did not truncate a tail.
+    pub torn_tail_reason: Option<&'static str>,
 }
 
 struct BgState {
@@ -196,6 +202,8 @@ struct Inner {
     covered_wal_bytes: AtomicU64,
     last_snapshot_bytes: AtomicU64,
     snap_bytes_out: AtomicU64,
+    torn_tail_bytes_truncated: u64,
+    torn_tail_reason: Option<&'static str>,
 
     bg_wakeup: Arc<(Mutex<BgState>, Condvar)>,
     /// Serializes GC sweeps between `ramdb-bg` and manual `Database::collect_garbage()` so a
@@ -743,6 +751,8 @@ impl Database {
             covered_wal_bytes: AtomicU64::new(0),
             last_snapshot_bytes: AtomicU64::new(info.max_snapshot_bytes),
             snap_bytes_out: AtomicU64::new(0),
+            torn_tail_bytes_truncated: info.torn_tail_bytes_truncated,
+            torn_tail_reason: info.torn_tail_reason,
             bg_wakeup: Arc::clone(&bg_wakeup),
             gc_sweep_mu: Mutex::new(()),
             cleanup_mu: Mutex::new(()),
@@ -995,6 +1005,8 @@ impl Database {
             active_read_views,
             oldest_active_view_lsn,
             retained_old_versions: self.inner.map.retained_old_versions(),
+            torn_tail_bytes_truncated: self.inner.torn_tail_bytes_truncated,
+            torn_tail_reason: self.inner.torn_tail_reason,
         }
     }
 
