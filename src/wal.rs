@@ -500,6 +500,7 @@ fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File>
 
 fn write_worker(shared: Arc<Shared>, mut file: File) {
     let mut file_bytes: u64 = FILE_HEADER_SIZE as u64;
+    let mut last_synced_file_bytes: u64 = FILE_HEADER_SIZE as u64;
     let mut batch_chunk_crcs: Vec<u32> = Vec::with_capacity(64);
     let mut local_q: VecDeque<WorkItem> = VecDeque::with_capacity(128);
     let mut pending_chunks: Vec<SealedChunk> = Vec::with_capacity(64);
@@ -585,9 +586,16 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                         None
                     };
                     if let Err(err) = sync_file(&file, shared.full_fsync) {
+                        // Best-effort truncate back to the last durably synced commit offset before
+                        // poisoning so a still-writable filesystem drops the unacked commit frame
+                        // from the kernel page cache (reducing non-reboot restart replay on Linux).
+                        // If the filesystem went read-only or the host crashed beforehand, this is
+                        // a no-op and callers must still treat EIO as a storage fault.
+                        let _ = file.set_len(last_synced_file_bytes);
                         shared.signal_io_error(&err);
                         return;
                     }
+                    last_synced_file_bytes = file_bytes;
                     if let Some(s0) = s0 {
                         st_stats.fdatasync = s0.elapsed();
                     }
@@ -613,6 +621,7 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                             Ok(next_file) => {
                                 file = next_file;
                                 file_bytes = FILE_HEADER_SIZE as u64;
+                                last_synced_file_bytes = FILE_HEADER_SIZE as u64;
                                 shared
                                     .disk_bytes_out
                                     .fetch_add(FILE_HEADER_SIZE as u64, Ordering::Release);
@@ -872,6 +881,7 @@ mod tests {
             w.put(b"acct", b"100").unwrap();
             assert_eq!(epoch.sync().unwrap(), 1);
         }
+        let lsn1_wal_len = fs::metadata(dir.join("0.log")).unwrap().len();
 
         // Inject EIO on fdatasync for LSN 2 (after chunks + commit frame are written).
         guard.set(Some(FaultSpec::FailSyncFile {
@@ -892,17 +902,98 @@ mod tests {
         // In-process committed LSN did not advance; reader stays on LSN 1.
         assert_eq!(db.stats().current_lsn, 1);
         assert_eq!(reader.get(b"acct").as_deref(), Some(b"100".as_slice()));
+        // Best-effort truncation rolled the active WAL back to the last synced commit offset.
+        assert_eq!(fs::metadata(dir.join("0.log")).unwrap().len(), lsn1_wal_len);
         guard.set(None);
         drop(reader);
         drop(db);
 
-        // On POSIX, the valid commit frame reached disk before fdatasync returned EIO,
-        // so recovery deterministically accepts LSN 2 with complete state.
-        let reopened = Database::open(&dir, cfg).unwrap();
-        assert_eq!(reopened.stats().current_lsn, 2);
-        assert_eq!(reopened.get(b"acct").as_deref(), Some(b"200".as_slice()));
+        // Because the unacked commit frame was truncated before poisoning on a writable FS,
+        // reopen cleanly recovers LSN 1 without replaying the failed commit.
+        let reopened = Database::open(&dir, cfg.clone()).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        assert_eq!(reopened.stats().torn_tail_bytes_truncated, 0);
+        assert_eq!(reopened.get(b"acct").as_deref(), Some(b"100".as_slice()));
         drop(reopened);
+
+        // Also verify EIO on the very first commit of a fresh WAL truncates back to FILE_HEADER_SIZE.
+        let dir2 = fresh_dir("eio-sync-first");
+        let mut db2 = Database::open(&dir2, cfg.clone()).unwrap();
+        guard.set(Some(FaultSpec::FailSyncFile {
+            skip: 0,
+            raw_os_error: libc::EIO,
+        }));
+        {
+            let epoch = db2.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"k", b"v").unwrap();
+            assert!(matches!(epoch.sync(), Err(Error::Io(_))));
+        }
+        assert_eq!(
+            fs::metadata(dir2.join("0.log")).unwrap().len(),
+            super::FILE_HEADER_SIZE as u64
+        );
+        guard.set(None);
+        drop(db2);
+
+        let reopened2 = Database::open(&dir2, cfg).unwrap();
+        assert_eq!(reopened2.stats().current_lsn, 0);
+        assert_eq!(reopened2.get(b"k"), None);
+        drop(reopened2);
+
+        // Also verify EIO after a WAL rollover with write-ahead enabled resets
+        // `last_synced_file_bytes` on the new WAL and truncates early-flushed chunks.
+        let dir3 = fresh_dir("eio-sync-post-rollover-wa");
+        let wa_cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_file_threshold: 128,
+            wal_write_ahead_bytes: 32,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db3 = Database::open(&dir3, wa_cfg.clone()).unwrap();
+        {
+            let epoch = db3.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"k1", &[b'a'; 128]).unwrap();
+            assert_eq!(epoch.sync().unwrap(), 1);
+        }
+        // Empty LSN 2 serializes behind the async rollover to `1.log` without rolling again
+        // (`24 + 32 = 56 < 128`), guaranteeing `1.log` is open and strictly smaller than `0.log`.
+        assert_eq!(db3.begin_epoch().sync().unwrap(), 2);
+        let log0_len = fs::metadata(dir3.join("0.log")).unwrap().len();
+        let log1_lsn2_len = fs::metadata(dir3.join("1.log")).unwrap().len();
+        assert!(log1_lsn2_len < log0_len);
+
+        guard.set(Some(FaultSpec::FailSyncFile {
+            skip: 0,
+            raw_os_error: libc::EIO,
+        }));
+        {
+            let epoch = db3.begin_epoch();
+            let mut w = epoch.writer();
+            w.put(b"k2", &[b'b'; 64]).unwrap();
+            w.put(b"k3", &[b'c'; 64]).unwrap();
+            assert!(matches!(epoch.sync(), Err(Error::Io(_))));
+        }
+        assert_eq!(
+            fs::metadata(dir3.join("1.log")).unwrap().len(),
+            log1_lsn2_len
+        );
+        guard.set(None);
+        drop(db3);
+
+        let reopened3 = Database::open(&dir3, wa_cfg).unwrap();
+        assert_eq!(reopened3.stats().current_lsn, 2);
+        assert_eq!(reopened3.stats().torn_tail_bytes_truncated, 0);
+        assert_eq!(reopened3.get(b"k2"), None);
+        assert_eq!(reopened3.get(b"k3"), None);
+        drop(reopened3);
+
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir3);
     }
 
     #[test]

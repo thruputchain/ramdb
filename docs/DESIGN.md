@@ -47,6 +47,12 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 5. **Callback rule:** `get_with` and `for_each` invoke user callbacks while holding a shard read lock; callbacks must not re-enter the database.
 6. **Fail-stop lock poisoning:** `ramdb` intentionally uses standard lock poisoning (`.lock().unwrap()`) rather than silently recovering poisoned locks. If a thread panics while mutating a shard, write head, or version tracker (or inside a `get_with`/`for_each` callback), subsequent calls fail-stop via poison panic instead of risking partial or divergent in-memory state being committed to the WAL. Callers that need recovery after a worker panic must restart/reopen the `Database` from its durable WAL and snapshots.
 
+## WAL `fdatasync` Failure & Linux Page-Cache Limit
+
+When `sync_file` fails during a commit, `ramdb-wal` issues a best-effort `ftruncate` back to the last durably synced commit offset before poisoning the writer so a writable filesystem invalidates the unacked commit frame in the page cache. On writable open, `load_wal_file` also syncs the final retained WAL file (even when all surviving commits are snapshot-covered) so any prior unsynced truncation is durable before a replacement WAL file is created.
+
+This is best-effort defense-in-depth, not a cure for storage faults: on Linux, failed writeback marks the affected page-cache pages clean while per-fd error reporting (`errseq_t`) allows a freshly opened fd's re-`fsync` to return `0`. If `ftruncate` fails (for example `EROFS`) or the process dies beforehand, a restart without a reboot can still read the unacked commit from cache and accept it. Treat storage `EIO` as a host-level fault at the supervisor/ops layer rather than blindly auto-restarting.
+
 ## In-Memory Table (`src/map.rs`)
 
 - **Single-hash routing:** Each key is hashed once with keyed SipHash-2-4 (random 128-bit OS entropy key generated on open). Low bits select the shard; middle bits index the open-addressed table; top 7 bits form a 1-byte `ctrl` fingerprint (`0x80..=0xFF`, 64 tags per cache line; `0x00` = empty, `0x01` = deleted slot).

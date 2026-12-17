@@ -1406,9 +1406,11 @@ fn load_wal_file(
             (truncated, (truncated > 0).then_some(reason))
         }
     } else {
-        if is_last_file && truncate_tail && applied_commits {
-            // Ensure any complete commit accepted at clean EOF (e.g., crash after write
-            // before fdatasync) is durable before a new WAL file is started.
+        if is_last_file && truncate_tail && (applied_commits || covered_prefix_off > 0) {
+            // Ensure any complete commit accepted at clean EOF (e.g. crash after write
+            // before fdatasync) or any prior unsynced best-effort truncation (even when
+            // all surviving commits in this file are snapshot-covered) is durable before
+            // a new WAL file is started.
             let f = reader.into_inner();
             sync_file(&f, full_fsync)?;
         }
