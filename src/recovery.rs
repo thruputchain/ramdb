@@ -2131,4 +2131,134 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cleanup_phase2_wal_unlink_and_sync_dir_failures_keep_wals_contiguous() {
+        use crate::Error;
+        use crate::os::fault::{FaultGuard, FaultSpec};
+
+        let guard = FaultGuard::install(FaultSpec::ShortWrite {
+            max_bytes_per_call: usize::MAX,
+        });
+        guard.set(None);
+
+        let dir = fresh_dir("cleanup-phase2-fault");
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            wal_file_threshold: 64,
+            min_retained_lsn: Some(0),
+            full_fsync: false,
+            ..Config::default()
+        };
+
+        let snap_end;
+        let latest_lsn = 6u64;
+        {
+            let mut db = Database::open(&dir, cfg.clone()).unwrap();
+            for i in 1u64..=latest_lsn {
+                db.put(format!("k{i}").as_bytes(), &[i as u8; 64]).unwrap();
+                if i == 5 {
+                    let (lsn, snap) = db.sync_and_snapshot().unwrap();
+                    assert_eq!(lsn, 5);
+                    snap.wait().unwrap();
+                } else {
+                    assert_eq!(db.sync().unwrap(), i);
+                }
+            }
+            snap_end = 5;
+        }
+
+        let (snaps_before, wals_before) = super::list_db_files(&dir).unwrap();
+        assert_eq!(snaps_before.len(), 1);
+        assert_eq!(snaps_before[0].end_lsn, snap_end);
+        let superseded_before = wals_before
+            .iter()
+            .filter(|w| w.begin_lsn < snap_end)
+            .count();
+        assert!(
+            superseded_before >= 4,
+            "expected >= 4 superseded WALs, got {superseded_before}"
+        );
+        let wal_names_before: Vec<String> = wals_before.iter().map(|w| w.name.clone()).collect();
+
+        // 1. FailRemoveFile(skip=1): first WAL unlink + sync_dir succeed; second WAL unlink fails.
+        guard.set(Some(FaultSpec::FailRemoveFile {
+            skip: 1,
+            raw_os_error: libc::EACCES,
+        }));
+        let err = super::cleanup(&dir, snap_end, false).unwrap_err();
+        guard.set(None);
+        match err {
+            Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EACCES)),
+            other => panic!("expected EACCES Io error, got {other:?}"),
+        }
+
+        let (_, wals_after_unlink_err) = super::list_db_files(&dir).unwrap();
+        assert_eq!(
+            wals_after_unlink_err
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>(),
+            wal_names_before[1..],
+            "remaining WALs must be an exact contiguous suffix after Phase 2 unlink error"
+        );
+        assert_eq!(Database::verify(&dir).unwrap(), latest_lsn);
+        {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            assert_eq!(db.stats().current_lsn, latest_lsn);
+            assert_eq!(db.stats().oldest_recoverable_lsn, snap_end);
+        }
+
+        // Capture current WAL list before Part 2 (reopen ensures `{latest_lsn}.log` exists).
+        let (_, wals_mid) = super::list_db_files(&dir).unwrap();
+        let wal_names_mid: Vec<String> = wals_mid.iter().map(|w| w.name.clone()).collect();
+        let superseded_mid = wals_mid.iter().filter(|w| w.begin_lsn < snap_end).count();
+        assert!(
+            superseded_mid >= 3,
+            "expected >= 3 superseded WALs left for Part 2, got {superseded_mid}"
+        );
+
+        // 2. FailSyncDir(skip=1): first WAL unlink + sync_dir succeed; second WAL's sync_dir fails.
+        guard.set(Some(FaultSpec::FailSyncDir {
+            skip: 1,
+            raw_os_error: libc::EIO,
+        }));
+        let err = super::cleanup(&dir, snap_end, false).unwrap_err();
+        guard.set(None);
+        match err {
+            Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EIO)),
+            other => panic!("expected EIO Io error, got {other:?}"),
+        }
+
+        let (_, wals_after_sync_err) = super::list_db_files(&dir).unwrap();
+        assert_eq!(
+            wals_after_sync_err
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>(),
+            wal_names_mid[2..],
+            "remaining WALs must stay a contiguous suffix after Phase 2 sync_dir error"
+        );
+        assert_eq!(Database::verify(&dir).unwrap(), latest_lsn);
+        {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            assert_eq!(db.stats().current_lsn, latest_lsn);
+            assert_eq!(db.stats().oldest_recoverable_lsn, snap_end);
+        }
+
+        // 3. Clean cleanup removes the rest of the superseded WALs and verifies cleanly.
+        let removed = super::cleanup(&dir, snap_end, false).unwrap();
+        assert!(removed >= 1, "expected remaining superseded WALs removed");
+        let (_, wals_final) = super::list_db_files(&dir).unwrap();
+        assert!(
+            wals_final.first().unwrap().begin_lsn == snap_end,
+            "expected first retained WAL at {snap_end}, got {}",
+            wals_final.first().unwrap().begin_lsn
+        );
+        assert_eq!(Database::verify(&dir).unwrap(), latest_lsn);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
