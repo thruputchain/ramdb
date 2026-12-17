@@ -117,6 +117,8 @@ struct Shared {
     max_free_bufs: usize,
 
     bytes_out: AtomicU64,
+    disk_bytes_out: AtomicU64,
+    synced_disk_bytes: AtomicU64,
     poisoned: AtomicBool,
     sync_begin_ns: AtomicU64,
     epoch_origin: Instant,
@@ -283,6 +285,8 @@ impl WalWriter {
             free_bufs: Mutex::new(Vec::with_capacity(write_heads * 2)),
             max_free_bufs: write_heads * 2 + 16,
             bytes_out: AtomicU64::new(0),
+            disk_bytes_out: AtomicU64::new(0),
+            synced_disk_bytes: AtomicU64::new(0),
             poisoned: AtomicBool::new(false),
             sync_begin_ns: AtomicU64::new(0),
             epoch_origin: Instant::now(),
@@ -318,6 +322,21 @@ impl WalWriter {
     #[inline]
     pub fn bytes_out(&self) -> u64 {
         self.shared.bytes_out.load(Ordering::Relaxed)
+    }
+
+    /// Total on-disk WAL bytes written by this writer since open (including frame headers,
+    /// commit frames, and rolled WAL file headers; excludes the initial open file header
+    /// already accounted for by `wal_bytes_at_open`).
+    #[inline]
+    pub fn disk_bytes_out(&self) -> u64 {
+        self.shared.disk_bytes_out.load(Ordering::Acquire)
+    }
+
+    /// Exact on-disk WAL bytes written up through the latest completed `sync()` commit frame
+    /// (captured before any post-commit WAL rollover header is written).
+    #[inline]
+    pub fn synced_disk_bytes(&self) -> u64 {
+        self.shared.synced_disk_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -574,6 +593,10 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                     }
 
                     let synced_lsn = lsn + 1;
+                    shared.synced_disk_bytes.store(
+                        shared.disk_bytes_out.load(Ordering::Relaxed),
+                        Ordering::Release,
+                    );
                     {
                         let mut st = shared.queue_mu.lock().unwrap();
                         st.synced_lsn = synced_lsn;
@@ -590,6 +613,9 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                             Ok(next_file) => {
                                 file = next_file;
                                 file_bytes = FILE_HEADER_SIZE as u64;
+                                shared
+                                    .disk_bytes_out
+                                    .fetch_add(FILE_HEADER_SIZE as u64, Ordering::Release);
                                 if let Some(ref cb) = shared.wal_grew_cb {
                                     cb();
                                 }
@@ -672,6 +698,9 @@ fn flush_chunks(
 
     write_all_vectored(file, &slices)?;
     *file_bytes += total_wire_bytes as u64;
+    shared
+        .disk_bytes_out
+        .fetch_add(total_wire_bytes as u64, Ordering::Release);
 
     if collect {
         let t1_ns = shared.now_ns();

@@ -1493,3 +1493,107 @@ fn verify_accepts_large_custom_max_item_bytes_cleans_tmp_and_catches_below_snap_
         ));
     }
 }
+
+#[test]
+fn empty_commits_trigger_snapshot_recommended_consistently_across_reopen_and_cleanup() {
+    let dir = TempDir::new("empty-commit-wal-growth");
+    let mut cfg = test_cfg();
+    cfg.wal_file_threshold = 256; // snapshot recommendation threshold = 4 * 256 = 1,024 bytes.
+
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert!(!db.snapshot_recommended());
+
+    // Exact repro scenario: 128 empty commits with wal_file_threshold = 256.
+    // Must flip `snapshot_recommended()` to true in-process once on-disk WAL bytes reach 1,024,
+    // while preserving payload-only semantics on `DbStats::wal_bytes_written` (0 payload bytes).
+    let mut first_recommended_at = None;
+    for i in 1u64..=128 {
+        assert_eq!(db.sync().unwrap(), i);
+        if first_recommended_at.is_none() && db.snapshot_recommended() {
+            first_recommended_at = Some(i);
+        }
+    }
+    let rec_at = first_recommended_at.expect("empty commits must trigger snapshot_recommended()");
+    assert!(
+        rec_at <= 40,
+        "expected recommendation near 1,024B (~30-35 empty commits), got commit {rec_at}"
+    );
+    assert!(db.snapshot_recommended());
+    assert_eq!(
+        db.stats().wal_bytes_written,
+        0,
+        "DbStats::wal_bytes_written must preserve payload-byte semantics"
+    );
+
+    // Reopen WITHOUT taking a snapshot: must still recommend a snapshot.
+    drop(db);
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert!(db.snapshot_recommended());
+
+    // Take a snapshot: uncovered WAL bytes drop below threshold and obsolete WALs are cleaned up.
+    let (snap_lsn, handle) = db.sync_and_snapshot().unwrap();
+    assert_eq!(snap_lsn, 129);
+    handle.wait().unwrap();
+    assert!(!db.snapshot_recommended());
+
+    let (_, wals_after_snap) = ramdb::recovery::list_db_files(dir.path()).unwrap();
+    assert!(
+        wals_after_snap.len() <= 2,
+        "obsolete empty-commit WALs must be cleaned up after snapshot, found {}",
+        wals_after_snap.len()
+    );
+
+    // Reopen right after snapshot: must STILL report `snapshot_recommended() == false`.
+    drop(db);
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert!(!db.snapshot_recommended());
+
+    // Reopen with min_retained_lsn pinning old WALs below a snapshot: old covered WALs must not
+    // cause a false recommendation immediately after reopen.
+    db.set_min_retained_lsn(Some(129));
+    for _ in 0..40 {
+        db.sync().unwrap();
+    }
+    assert!(db.snapshot_recommended());
+    let (_, h2) = db.sync_and_snapshot().unwrap();
+    h2.wait().unwrap();
+    assert!(!db.snapshot_recommended());
+    drop(db);
+
+    let mut pinned_cfg = cfg.clone();
+    pinned_cfg.min_retained_lsn = Some(129);
+    let db = Database::open(dir.path(), pinned_cfg).unwrap();
+    assert!(
+        !db.snapshot_recommended(),
+        "covered WALs retained for min_retained_lsn must not trigger false recommendation on reopen"
+    );
+    drop(db);
+
+    // Straddling WAL across snapshot boundary (Codex P2 repro): snapshot at LSN 7 inside `0.log`
+    // (before rollover at 256B), then empty commits through LSN 32. Reopen must subtract the
+    // covered prefix in `0.log` so `snapshot_recommended()` stays identical across reopen.
+    let straddle_dir = TempDir::new("empty-commit-straddle");
+    let mut db = Database::open(straddle_dir.path(), cfg.clone()).unwrap();
+    for _ in 0..6 {
+        db.sync().unwrap();
+    }
+    let (lsn7, h) = db.sync_and_snapshot().unwrap();
+    assert_eq!(lsn7, 7);
+    h.wait().unwrap();
+    for _ in 7..32 {
+        db.sync().unwrap();
+    }
+    let rec_before_reopen = db.snapshot_recommended();
+    assert!(
+        !rec_before_reopen,
+        "25 empty commits after snapshot (800B + rollovers < 1024B) should stay below threshold"
+    );
+    drop(db);
+
+    let db = Database::open(straddle_dir.path(), cfg).unwrap();
+    assert_eq!(
+        db.snapshot_recommended(),
+        rec_before_reopen,
+        "snapshot_recommended() must not flip from false to true across reopen on a straddling WAL"
+    );
+}

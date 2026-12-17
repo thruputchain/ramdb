@@ -74,6 +74,8 @@ let stats = snap.wait()?;
 println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
 ```
 
+> **Important — `Epoch` drop semantics (no automatic rollback):** `Epoch` is `#[must_use]` and does **not** roll back writes if dropped without calling `sync()` or `sync_and_snapshot()`. Mutations already applied via `Writer::put` / `remove` remain invisible to `Reader` and `ReadView`, and stay buffered in memory and the WAL to be committed by the next `sync()`. Callers that need all-or-nothing rollback on mid-block failure must stage and validate mutations before opening an `Epoch`.
+
 ## Performance at a Glance
 
 All numbers below are measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, `jemalloc`). Write throughput is **batched durable throughput** (one `fdatasync` per epoch/block; single-commit latency is bounded by the storage `fdatasync` floor). Full Linux and macOS tables, allocator comparisons, and reproduce commands live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -89,7 +91,7 @@ All numbers below are measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext
 
 - **Minimal dependencies:** the `ramdb` library crate depends only on `libc` (zero transitive dependencies). Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with software fallback), framing, and threading use `std` only.
 - **100% safe map backend:** per-shard open-addressed hash table with 1-byte fingerprint metadata (`ctrl`), single contiguous `key || value` allocation per entry, and descending-LSN MVCC version chains. `unsafe` is limited to POSIX I/O/locking wrappers (`src/os.rs`) and CPU CRC32C intrinsics (`src/crc32c.rs`).
-- **Single-coordinator epochs with parallel workers:** `Epoch<'_>` (`#[must_use]`) borrows `&mut Database` and spawns per-worker `Writer` handles (`Send`, `!Sync`). Consuming the epoch with `sync()` or `sync_and_snapshot()` statically guarantees all worker writes finish before WAL heads drain. Note: if two concurrent `Writer`s mutate the **same key** inside one epoch, the winning value is nondeterministic (though in-memory state and WAL replay always agree); deterministic state machines should partition keys across writers or serialize conflicting keys before applying.
+- **Single-coordinator epochs with parallel workers:** `Epoch<'_>` (`#[must_use]`) borrows `&mut Database` and spawns per-worker `Writer` handles (`Send`, `!Sync`). Consuming the epoch with `sync()` or `sync_and_snapshot()` statically guarantees all worker writes finish before WAL heads drain. Dropping an `Epoch` without syncing does **not** roll back its writes (they remain pending for the next `sync()`). If two concurrent `Writer`s mutate the **same key** inside one epoch, the winning value is nondeterministic (though in-memory state and WAL replay always agree); deterministic state machines should partition keys across writers or serialize conflicting keys before applying.
 - **Consistent committed reads:** `Reader` serves concurrent single-key reads without a global mutex at the latest durable LSN. `ReadView` pins an exact committed LSN for multi-key atomic reads and scans, isolated from ongoing epochs and subsequent `sync()` calls.
 - **Unified online snapshots:** `sync_and_snapshot()` pins a `ReadView` at the new committed LSN, stages each shard under a short read lock (dropping the lock before CRC or disk I/O), releases the view before `fdatasync` + atomic `rename` + `sync_dir`, and cleans up obsolete WAL and snapshot files only after the new snapshot is durable.
 

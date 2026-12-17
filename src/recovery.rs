@@ -187,7 +187,11 @@ pub struct WalFile {
 pub(crate) struct RecoveryInfo {
     pub loaded_lsn: u64,
     pub max_snapshot_end_lsn: u64,
+    pub max_snapshot_bytes: u64,
     pub oldest_recoverable_lsn: u64,
+    /// Exact uncovered on-disk WAL bytes remaining after recovery (excluding frames
+    /// `< max_snapshot_end_lsn` inside a WAL file that straddles the snapshot boundary).
+    pub uncovered_wal_bytes: u64,
 }
 
 /// List all canonical snapshot and WAL files in `dir`, sorted ascending by LSN.
@@ -376,6 +380,7 @@ pub(crate) fn recover(
 
     let mut cur_lsn = 0u64;
     let mut max_snapshot_end_lsn = 0u64;
+    let mut max_snapshot_bytes = 0u64;
 
     if verify_all {
         // Validate every snapshot file present in the directory.
@@ -396,6 +401,7 @@ pub(crate) fn recover(
         }
         cur_lsn = snap.end_lsn;
         max_snapshot_end_lsn = snap.end_lsn;
+        max_snapshot_bytes = snap.bytes;
     }
 
     let oldest_recoverable_lsn = compute_oldest_recoverable_lsn(&snaps, &wals, None);
@@ -429,6 +435,7 @@ pub(crate) fn recover(
     };
 
     let mut prev_wal_end_lsn: Option<u64> = None;
+    let mut uncovered_wal_bytes = 0u64;
     for (i, wal) in wal_slice.iter().enumerate() {
         if target_lsn.is_some_and(|t| cur_lsn >= t) {
             break;
@@ -452,7 +459,7 @@ pub(crate) fn recover(
             )));
         }
         let is_last_file = i + 1 == wal_slice.len();
-        let file_end_lsn = load_wal_file(
+        let (file_end_lsn, file_uncovered_bytes) = load_wal_file(
             dir,
             wal,
             &mut cur_lsn,
@@ -467,6 +474,7 @@ pub(crate) fn recover(
             &mut map,
         )?;
         prev_wal_end_lsn = Some(file_end_lsn);
+        uncovered_wal_bytes = uncovered_wal_bytes.saturating_add(file_uncovered_bytes);
     }
 
     if let Some(target) = target_lsn
@@ -478,7 +486,9 @@ pub(crate) fn recover(
     Ok(RecoveryInfo {
         loaded_lsn: cur_lsn,
         max_snapshot_end_lsn,
+        max_snapshot_bytes,
         oldest_recoverable_lsn,
+        uncovered_wal_bytes,
     })
 }
 
@@ -671,7 +681,7 @@ fn load_wal_file(
     max_threads: usize,
     full_fsync: bool,
     map: &mut Option<&mut ShardedMap>,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     let tolerate_corrupt_tail = is_last_file && !verify_all;
     let path = dir.join(&wal.name);
     let file = if is_last_file && truncate_tail {
@@ -694,7 +704,7 @@ fn load_wal_file(
                 f.set_len(0)?;
                 sync_file(&f, full_fsync)?;
             }
-            return Ok(wal.begin_lsn);
+            return Ok((wal.begin_lsn, 0));
         }
         return Err(Error::corruption(format!(
             "truncated WAL file header in {}",
@@ -711,7 +721,7 @@ fn load_wal_file(
             f.set_len(0)?;
             sync_file(&f, full_fsync)?;
         }
-        return Ok(wal.begin_lsn);
+        return Ok((wal.begin_lsn, 0));
     }
     let fhdr = FileHeader::decode(&fhdr_raw)?;
     if fhdr.kind != FileKind::Wal || fhdr.begin_lsn != wal.begin_lsn {
@@ -792,6 +802,7 @@ fn load_wal_file(
 
     let mut pos: u64 = FILE_HEADER_SIZE as u64;
     let mut last_commit_off: u64 = FILE_HEADER_SIZE as u64;
+    let mut covered_prefix_off: u64 = 0;
     let mut expected_file_lsn: u64 = wal.begin_lsn;
     let mut applied_commits = false;
     let mut uncommitted = false;
@@ -1103,6 +1114,7 @@ fn load_wal_file(
                     spilled = false;
                     uncommitted = false;
                     last_commit_off = pos;
+                    covered_prefix_off = pos;
                     continue;
                 }
 
@@ -1214,7 +1226,17 @@ fn load_wal_file(
         sync_file(&f, full_fsync)?;
     }
 
-    Ok(expected_file_lsn)
+    // Subtract already-covered prefix (commits < snap_end_lsn in a straddling WAL) from this
+    // file's committed byte length so reopen matches in-process uncovered WAL tracking.
+    // An empty trailing WAL file (`wal.begin_lsn == *cur_lsn`, no commits) is overwritten by
+    // `WalWriter::start`, whose 24-byte FileHeader is accounted for once in `wal_bytes_at_open`.
+    let file_uncovered_bytes =
+        if !applied_commits && covered_prefix_off == 0 && wal.begin_lsn == *cur_lsn {
+            0
+        } else {
+            last_commit_off.saturating_sub(covered_prefix_off)
+        };
+    Ok((expected_file_lsn, file_uncovered_bytes))
 }
 
 /// Returns `true` if any valid `Commit` frame with `lsn >= min_lsn` appears at or after

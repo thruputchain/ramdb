@@ -680,8 +680,6 @@ impl Database {
         }
         let _ = recovery::cleanup_stale_temp_files(&dir, cfg.full_fsync)?;
 
-        let wal_bytes_at_open = recovery::total_wal_bytes(&dir);
-
         let bg_wakeup: Arc<(Mutex<BgState>, Condvar)> = Arc::new((
             Mutex::new(BgState {
                 cleanup_requested: false,
@@ -721,6 +719,13 @@ impl Database {
             Some(wal_grew_cb),
         )?;
 
+        // Recovery already computed the exact uncovered on-disk WAL bytes across the recovery
+        // chain (excluding frames `< max_snapshot_end_lsn` in a straddling WAL). Add the 24-byte
+        // FileHeader of the newly opened `{loaded_lsn}.log` active WAL file.
+        let wal_bytes_at_open = info
+            .uncovered_wal_bytes
+            .saturating_add(format::FILE_HEADER_SIZE as u64);
+
         let min_retained_lsn = cfg.min_retained_lsn;
         let inner = Arc::new(Inner {
             dir,
@@ -736,7 +741,7 @@ impl Database {
             oldest_recoverable_lsn: AtomicU64::new(info.oldest_recoverable_lsn),
             wal_bytes_at_open,
             covered_wal_bytes: AtomicU64::new(0),
-            last_snapshot_bytes: AtomicU64::new(0),
+            last_snapshot_bytes: AtomicU64::new(info.max_snapshot_bytes),
             snap_bytes_out: AtomicU64::new(0),
             bg_wakeup: Arc::clone(&bg_wakeup),
             gc_sweep_mu: Mutex::new(()),
@@ -856,7 +861,7 @@ impl Database {
         let view = self.snapshot();
         debug_assert_eq!(view.lsn(), end_lsn);
 
-        let wal_bytes_at_sync = self.inner.wal_bytes_at_open + self.inner.wal.bytes_out();
+        let wal_bytes_at_sync = self.inner.wal_bytes_at_open + self.inner.wal.synced_disk_bytes();
 
         let slot = Arc::new(SnapshotResultSlot {
             result: Mutex::new(None),
@@ -949,12 +954,13 @@ impl Database {
         Ok((end_lsn, SnapshotHandle { slot }))
     }
 
-    /// Returns `true` when uncovered WAL bytes have grown large enough to recommend a full snapshot.
+    /// Returns `true` when uncovered on-disk WAL bytes (including commit frames and rolled
+    /// WAL headers, even for empty epochs) have grown large enough to recommend a full snapshot.
     pub fn snapshot_recommended(&self) -> bool {
         if self.inner.snapshot_running.load(Ordering::Acquire) {
             return false;
         }
-        let total = self.inner.wal_bytes_at_open + self.inner.wal.bytes_out();
+        let total = self.inner.wal_bytes_at_open + self.inner.wal.disk_bytes_out();
         let covered = self.inner.covered_wal_bytes.load(Ordering::Relaxed);
         let uncovered = total.saturating_sub(covered);
         let threshold = WAL_CLEANUP_RATIO
