@@ -75,17 +75,6 @@ println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, s
 
 > **Note on `Epoch` drop semantics & allocators:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). On multi-core Linux, configure `jemalloc` or `mimalloc` in your application binary to avoid glibc `malloc` contention. See [docs/architecture.md](docs/architecture.md) for the full durability, failure, and allocator guide.
 
-## Performance at a Glance
-
-Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, `jemalloc`). Write numbers are **batched durable throughput** (one `fdatasync` per epoch/block). Full Linux and macOS tables, allocator comparisons, and reproduce commands live in [docs/benchmarks.md](docs/benchmarks.md).
-
-| Workload | Result | Context |
-| --- | --- | --- |
-| **Batched durable writes** | **7.55M puts/s** | 64 workers, 65,536 × 128B ops/epoch (`3.14 ms` put + `5.54 ms` `fdatasync`, ~115 epochs/s) |
-| **Concurrent committed reads** | **295–307M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get*`, no global mutex) |
-| **Sharded cluster (`ramdb-shard`)** | **2.12M durable ops/s** | 8 `shardd` processes, single-host TCP loopback, 50k × 128B ops/block (`p50 = 23.9 ms`; 1.80M/s on 4 shards) |
-| **Offline resharding (`4 → 8`)** | **1.07M items/s** | 1M × 128B items in **0.93 s** including full read-only CRC + XOR-digest verification |
-
 ## Origin & Lineage
 
 `ramdb` builds on the RAM-resident persistent storage engine originally created in C++ by the [Thruput (`hogd`)](https://github.com/thruputchain/hogd) team — initially co-authored by [Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah), with major contributions from Stutsman, [Geoffrey Ramseyer](https://www.scs.stanford.edu/~geoff/), and the broader Thruput engineering team.
@@ -115,6 +104,17 @@ cargo run --example sharded
 ```
 
 See [docs/testing.md](docs/testing.md) for lints, rustdoc, crash tests, and release checks.
+
+## Performance at a Glance
+
+Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, `jemalloc`). Write numbers are **batched durable throughput** (one `fdatasync` per epoch/block). Full Linux and macOS tables, allocator comparisons, and reproduce commands live in [docs/benchmarks.md](docs/benchmarks.md).
+
+| Workload | Result | Context |
+| --- | --- | --- |
+| **Batched durable writes** | **7.55M puts/s** | 64 workers, 65,536 × 128B ops/epoch (`3.14 ms` put + `5.54 ms` `fdatasync`, ~115 epochs/s) |
+| **Concurrent committed reads** | **295–307M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get*`, no global mutex) |
+| **Sharded cluster (`ramdb-shard`)** | **2.12M durable ops/s** | 8 `shardd` processes, single-host TCP loopback, 50k × 128B ops/block (`p50 = 23.9 ms`; 1.80M/s on 4 shards) |
+| **Offline resharding (`4 → 8`)** | **1.07M items/s** | 1M × 128B items in **0.93 s** including full read-only CRC + XOR-digest verification |
 
 ## License
 
