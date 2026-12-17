@@ -55,10 +55,10 @@ Hot-key overwrite on `qualify` at 64w is ~0.8M ops/s. Disk `fdatasync` floor on 
 | ---: | --- | --- | --- |
 | 1 | 702k/s (26.6 / 30.1 ms) | 793k/s (25.6 / 27.6 / 28.1 ms) | 1.21M/s (1.46 / 1.94 ms) |
 | 2 | 978k/s (19.3 / 21.7 ms) | 1.04M/s (19.3 / 20.6 / 21.2 ms) | 2.25M/s (0.80 / 1.03 ms) |
-| 4 | 998k/s (19.7 / 20.0 ms) | 1.03M/s (19.7 / 20.2 / 20.3 ms) | 3.12M/s (0.63 / 0.77 ms) |
-| 8 | 1.10M/s (17.6 / 18.8 ms) | 1.17M/s (17.5 / 18.4 / 18.4 ms) | 3.48M/s (0.57 / 0.65 ms) |
+| 4 | 1.02M/s (18.1 / 25.8 ms) | 1.10M/s (18.2 / 21.5 / 22.2 ms) | 3.74M/s (0.51 / 0.73 ms) |
+| 8 | 1.10M/s (18.0 / 19.6 ms) | 1.28M/s (15.9 / 17.3 / 18.3 ms) | 4.12M/s (0.48 / 0.54 ms) |
 
-At **50,000 ops/block** on 4 shards (1M × 128B keys), steady replace reaches **1.69M durable ops/s** (`p50 = 29.7 ms`, `max = 31.6 ms`), and offline `4 -> 8` resharding of 1,000,000 × 128B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **0.93 s** (**1.07M items/s**).
+At **50,000 ops/block** (1M × 128B keys), steady replace reaches **1.80M durable ops/s** on 4 shards (`p50 = 27.2 ms`, `max = 31.0 ms`) and **2.12M durable ops/s** on 8 shards (`p50 = 23.9 ms`, `max = 26.1 ms`), and offline `4 -> 8` resharding of 1,000,000 × 128B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **0.93 s** (**1.07M items/s**).
 
 ## macOS — Apple M4 Max (16c, APFS, `full_fsync: false`)
 

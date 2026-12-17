@@ -84,7 +84,7 @@ All numbers below are measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext
 | --- | --- | --- |
 | **Batched durable writes** | **7.55M puts/s** | 64 workers, 65,536 × 128B ops/epoch (`3.14 ms` put + `5.54 ms` `fdatasync`, ~115 epochs/s) |
 | **Concurrent committed reads** | **295–307M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get*`, no global mutex) |
-| **Sharded cluster (`ramdb-shard`)** | **1.69M durable ops/s** | 4 `shardd` processes, single-host TCP loopback, 50k × 128B ops/block (`p50 = 29.7 ms`) |
+| **Sharded cluster (`ramdb-shard`)** | **2.12M durable ops/s** | 8 `shardd` processes, single-host TCP loopback, 50k × 128B ops/block (`p50 = 23.9 ms`; 1.80M/s on 4 shards) |
 | **Offline resharding (`4 → 8`)** | **1.07M items/s** | 1M × 128B items in **0.93 s** including full read-only CRC + XOR-digest verification |
 
 ## Highlights
