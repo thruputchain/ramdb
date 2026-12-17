@@ -459,11 +459,14 @@ impl Drop for WalWriter {
 }
 
 fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let path = dir.join(DbFileName::wal_name(begin_lsn));
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
     let hdr = FileHeader {
         kind: FileKind::Wal,

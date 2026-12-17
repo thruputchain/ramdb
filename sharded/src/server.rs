@@ -25,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use ramdb::{Config, Database, ReadView, SnapshotHandle, format::item_fits};
+use ramdb::{Config, Database, ReadView, SnapshotHandle, format::item_fits, recovery};
 
 use crate::meta::{ShardMeta, ShardRootLock, create_dir_all_durable, siphash24, sync_dir};
 use crate::proto::{
@@ -42,6 +42,15 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum `ApplyBlock` frame size buffered on a connection that does not hold the active writer session.
 const MAX_UNAUTH_APPLY_FRAME_BYTES: usize = 64 * 1024;
+
+/// Returns `true` if `db_dir` contains at least one canonical `ramdb` WAL (`*.log`) or
+/// snapshot (`*.snap`) regular file using the exact `ramdb::recovery::list_db_files` scan
+/// (`lstat`, ignoring symlinks and propagating metadata I/O errors).
+pub(crate) fn has_ramdb_state_files(db_dir: &Path) -> io::Result<bool> {
+    let (snaps, wals) = recovery::list_db_files(db_dir)
+        .map_err(|e| io::Error::other(format!("failed to scan {}: {e}", db_dir.display())))?;
+    Ok(!snaps.is_empty() || !wals.is_empty())
+}
 
 /// Explicitly initialize a brand-new shard root directory at LSN 0.
 ///
@@ -78,13 +87,13 @@ pub fn init_shard(shard_root: impl AsRef<Path>, meta: ShardMeta, db_cfg: Config)
                 ));
             }
         }
-    } else {
-        let mut cfg = db_cfg;
-        cfg.min_retained_lsn = Some(0);
-        let db = Database::open(&db_dir, cfg)
-            .map_err(|e| io::Error::other(format!("ramdb open during init failed: {e}")))?;
-        drop(db);
     }
+    // Always open `ramdb` so `db/0.log` is guaranteed to exist durably before `SHARD_META` is saved.
+    let mut cfg = db_cfg;
+    cfg.min_retained_lsn = Some(0);
+    let db = Database::open(&db_dir, cfg)
+        .map_err(|e| io::Error::other(format!("ramdb open during init failed: {e}")))?;
+    drop(db);
     meta.save_atomic(&canon_root)?;
     sync_dir(&canon_root)?;
     Ok(())
@@ -149,6 +158,21 @@ impl ServerInner {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("missing ramdb directory at {}", db_dir.display()),
+            ));
+        }
+
+        // Distinguish wiped/empty storage from a legitimate initialized shard: `init_shard`
+        // always creates `db/0.log`, `reshard_offline` always creates `db/0.log` or
+        // `db/{lsn}.snap`, and `open_truncate(0)` truncates `0.log` in-place rather than
+        // unlinking it, so an initialized shard `db/` must always contain at least one WAL or
+        // snapshot file.
+        if !has_ramdb_state_files(&db_dir)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "shard database directory {} contains no WAL or snapshot files (possible wiped storage)",
+                    db_dir.display()
+                ),
             ));
         }
 

@@ -212,6 +212,16 @@ pub fn reshard_offline(
     let mut src_metas = Vec::with_capacity(source_canons.len());
     for src in &source_canons {
         src_metas.push(ShardMeta::load(src)?);
+        let src_db = src.join(DB_SUBDIR);
+        if !src_db.is_dir() || !crate::server::has_ramdb_state_files(&src_db)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "source shard database {} contains no WAL or snapshot files",
+                    src_db.display()
+                ),
+            ));
+        }
     }
     let base = src_metas[0];
     if base.num_shards != m {

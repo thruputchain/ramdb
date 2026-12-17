@@ -1185,3 +1185,107 @@ fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
         1
     );
 }
+
+#[test]
+fn wiped_shard_db_fails_loudly_and_interrupted_truncate_to_zero_recovers() {
+    let dir = TempDir::new("wiped-shard-db");
+    let shard_dirs = init_cluster(dir.path(), 2, 0, PART);
+    let srvs = start_cluster(&shard_dirs, 8);
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+
+    // Commit block 0 across both shards (confirmed LSN 1).
+    let ops: Vec<WriteOp> = (0u64..20)
+        .map(|i| WriteOp::Put {
+            key: format!("k{i:03}").into_bytes(),
+            value: format!("v{i:03}").into_bytes(),
+        })
+        .collect();
+    assert_eq!(coord.commit_block(&ops, false).unwrap(), 1);
+    drop(coord);
+    for s in srvs {
+        s.shutdown();
+    }
+
+    // 1. Replace shard 1's db/ with an empty directory while preserving SHARD_META.
+    let s1_db = shard_dirs[1].join("db");
+    fs::remove_dir_all(&s1_db).unwrap();
+    fs::create_dir(&s1_db).unwrap();
+
+    // Shard 1 MUST fail loudly instead of silently opening at LSN 0 and rolling back shard 0.
+    let err = ShardServer::start(&shard_dirs[1], "127.0.0.1:0".parse().unwrap(), db_cfg(), 8)
+        .err()
+        .expect("wiped shard db/ must fail loudly on start");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // Even with a stray LOCK file or a symlink named `1.snap -> ../SHARD_META` (no real regular
+    // WAL/snapshot file), shard 1 must still refuse to open.
+    fs::write(s1_db.join("LOCK"), b"").unwrap();
+    std::os::unix::fs::symlink("../SHARD_META", s1_db.join("1.snap")).unwrap();
+    let err2 = ShardServer::start(&shard_dirs[1], "127.0.0.1:0".parse().unwrap(), db_cfg(), 8)
+        .err()
+        .expect("shard db/ with only LOCK/symlink and no real WAL/snapshot must fail loudly");
+    assert_eq!(err2.kind(), io::ErrorKind::NotFound);
+
+    // Healthy shard 0 remains completely untouched at LSN 1.
+    let srv0 =
+        ShardServer::start(&shard_dirs[0], "127.0.0.1:0".parse().unwrap(), db_cfg(), 8).unwrap();
+    let mut probe_stream = std::net::TcpStream::connect(srv0.local_addr()).unwrap();
+    ramdb_shard::proto::write_request(&mut probe_stream, &Request::Probe).unwrap();
+    match read_response(&mut probe_stream).unwrap() {
+        Response::ProbeOk(st) => assert_eq!(st.current_lsn, 1),
+        other => panic!("unexpected probe response: {other:?}"),
+    }
+    srv0.shutdown();
+
+    // 2. Legitimate `open_truncate(0)` truncates `0.log` in-place (never unlinks it), so even a
+    //    0-byte or 24-byte header-only `0.log` left by a crash mid-`Truncate(0)` recovers cleanly
+    //    to LSN 0 without needing any sidecar marker file.
+    fs::remove_file(s1_db.join("1.snap")).unwrap();
+    fs::write(s1_db.join("0.log"), b"").unwrap();
+    let srv1 =
+        ShardServer::start(&shard_dirs[1], "127.0.0.1:0".parse().unwrap(), db_cfg(), 8).unwrap();
+    assert!(s1_db.join("0.log").is_file(), "db/0.log must exist");
+    srv1.shutdown();
+
+    // Coordinator now legitimately sees shard 0 at LSN 1 and shard 1 at LSN 0, rolls shard 0
+    // back to LSN 0 via in-place `open_truncate(0)` (preserving `db/0.log` inode so it is never
+    // unlinked), and commits cleanly!
+    use std::os::unix::fs::MetadataExt;
+    let s0_wal = shard_dirs[0].join("db").join("0.log");
+    let wal_ino_before = fs::symlink_metadata(&s0_wal).unwrap().ino();
+    let _wal_pin = fs::File::open(&s0_wal).unwrap();
+
+    let srvs2 = start_cluster(&shard_dirs, 8);
+    let mut coord2 = Coordinator::connect_and_recover(cluster_cfg(&srvs2, 0, PART)).unwrap();
+    assert_eq!(coord2.confirmed_lsn(), 0);
+    let wal_ino_after = fs::symlink_metadata(&s0_wal).unwrap().ino();
+    assert_eq!(
+        wal_ino_before, wal_ino_after,
+        "open_truncate(0) must truncate 0.log in-place rather than unlink-and-recreate"
+    );
+    assert_eq!(coord2.commit_block(&ops, false).unwrap(), 1);
+
+    // 3. init_shard refuses a symlink at db/0.log without following or truncating its target.
+    let sym_shard = dir.path().join("sym-init");
+    let sym_db = sym_shard.join("db");
+    fs::create_dir_all(&sym_db).unwrap();
+    let victim = dir.path().join("victim.txt");
+    fs::write(&victim, b"do-not-truncate").unwrap();
+    std::os::unix::fs::symlink(&victim, sym_db.join("0.log")).unwrap();
+    let init_err = init_shard(
+        &sym_shard,
+        ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 1,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+        },
+        db_cfg(),
+    )
+    .unwrap_err();
+    assert_eq!(init_err.kind(), io::ErrorKind::Other);
+    assert_eq!(fs::read(&victim).unwrap(), b"do-not-truncate");
+    assert!(!sym_shard.join(ShardMeta::FILENAME).exists());
+}
