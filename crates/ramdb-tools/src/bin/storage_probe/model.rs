@@ -1,5 +1,5 @@
-//! Sync cost model: a sync costs a fixed flush plus the time to move all of
-//! the epoch's WAL bytes at the device's write bandwidth.
+//! Sync cost model: a sync costs a fixed flush plus the part of the epoch's WAL
+//! transfer that did not overlap the put phase. An estimate, not an exact model.
 
 /// One `tx_bench` batch: about 16 transfers × 2 puts × 24 B records plus frame overhead.
 pub const TX_BATCH_BYTES: f64 = 1024.0;
@@ -24,10 +24,22 @@ pub fn break_even_bytes(flush_s: f64, bandwidth_bps: f64) -> f64 {
     flush_s * bandwidth_bps
 }
 
-/// Sync seconds = flush cost + `wal_bytes` ÷ bandwidth. Write-ahead bytes count
-/// in full: they wait in the page cache until the sync writes them back.
-pub fn predict_sync_s(flush_s: f64, wal_bytes: f64, bandwidth_bps: f64) -> f64 {
-    flush_s + wal_bytes / bandwidth_bps
+/// Sync seconds ≈ flush + max(transfer − put, tail), where transfer = `wal_bytes` ÷
+/// bandwidth and tail = (`wal_bytes` − `writeback_bytes`) ÷ bandwidth.
+///
+/// Early writeback starts moving `writeback_bytes` during the put phase, so at best the put
+/// time hides that much transfer. The tail, written after the last writeback call, always moves
+/// inside the sync. Without writeback (`writeback_bytes` = 0) this is flush + transfer.
+pub fn predict_sync_s(
+    flush_s: f64,
+    wal_bytes: f64,
+    writeback_bytes: f64,
+    put_s: f64,
+    bandwidth_bps: f64,
+) -> f64 {
+    let transfer = wal_bytes / bandwidth_bps;
+    let tail = (wal_bytes - writeback_bytes).max(0.0) / bandwidth_bps;
+    flush_s + (transfer - put_s).max(tail)
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -71,10 +83,22 @@ mod tests {
     }
 
     #[test]
-    fn predict_adds_flush_and_transfer() {
+    fn predict_without_writeback_adds_flush_and_transfer() {
         // qualify on md0: 5.0 ms + 9.44 MB / 3.9 GB/s = 7.42 ms
-        let s = predict_sync_s(5.0e-3, QUALIFY_EPOCH_BYTES, 3.9e9);
+        let s = predict_sync_s(5.0e-3, QUALIFY_EPOCH_BYTES, 0.0, 3.0e-3, 3.9e9);
         assert!((s - 7.42e-3).abs() < 0.01e-3);
+    }
+
+    #[test]
+    fn predict_with_writeback_hides_transfer_behind_puts() {
+        // 25 MB at 500 MB/s = 50 ms of transfer, 24 MB written back early, 1 MB tail = 2 ms.
+        let (flush, wal, wb, bw) = (0.1e-3, 25.0e6, 24.0e6, 500.0e6);
+        // Puts (13 ms) shorter than the transfer: the rest of the transfer remains.
+        let s = predict_sync_s(flush, wal, wb, 13.0e-3, bw);
+        assert!((s - (0.1e-3 + 37.0e-3)).abs() < 1.0e-6);
+        // Puts (100 ms) longer than the transfer: only the tail remains.
+        let s = predict_sync_s(flush, wal, wb, 100.0e-3, bw);
+        assert!((s - (0.1e-3 + 2.0e-3)).abs() < 1.0e-6);
     }
 
     #[test]

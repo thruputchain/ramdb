@@ -25,6 +25,7 @@ pub struct SweepRow {
     pub sync_s: f64,
     pub wal_bytes: f64,
     pub early_bytes: f64,
+    pub writeback_bytes: f64,
 }
 
 /// Runs `epochs` epochs for each size in `sizes` with one writer thread.
@@ -62,6 +63,7 @@ fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Res
     let mut sync_s = Vec::with_capacity(epochs);
     let mut wal_bytes = Vec::with_capacity(epochs);
     let mut early_bytes = Vec::with_capacity(epochs);
+    let mut writeback_bytes = Vec::with_capacity(epochs);
     for _ in 0..epochs {
         let epoch = db.begin_epoch();
         let t0 = Instant::now();
@@ -74,6 +76,7 @@ fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Res
         sync_s.push(t1.elapsed().as_secs_f64());
         let stats = db.last_sync_stats().expect("collect_sync_stats is enabled");
         early_bytes.push(stats.bytes_early as f64);
+        writeback_bytes.push(stats.writeback_bytes as f64);
         wal_bytes.push((stats.bytes_early + stats.bytes_synced) as f64);
     }
     Ok(SweepRow {
@@ -83,6 +86,7 @@ fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Res
         sync_s: percentile(&mut sync_s, 50.0),
         wal_bytes: percentile(&mut wal_bytes, 50.0),
         early_bytes: percentile(&mut early_bytes, 50.0),
+        writeback_bytes: percentile(&mut writeback_bytes, 50.0),
     })
 }
 

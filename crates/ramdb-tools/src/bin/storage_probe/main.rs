@@ -177,6 +177,8 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
     put("concurrent_flush_p50_us", us(m.conc_p50));
     put("concurrent_flush_p99_us", us(m.conc_p99));
 
+    put("wal_writeback_bytes", writeback_bytes().to_string());
+
     let bw = model_bandwidth(m, model_applies);
     let break_even = bw.map(|b| break_even_bytes(m.flush_p50, b));
     put("break_even_bytes", break_even.map_or_else(na, bytes));
@@ -192,7 +194,7 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
     }
 
     for ((name, _), row) in SIZES.iter().zip(&m.rows) {
-        let pred = bw.map(|b| predict_sync_s(m.flush_p50, row.wal_bytes, b));
+        let pred = bw.map(|b| predict_row(m.flush_p50, row, b));
         put(&format!("sweep_{name}_put_ms"), ms(row.put_s));
         put(&format!("sweep_{name}_sync_ms"), ms(row.sync_s));
         put(
@@ -201,8 +203,32 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
         );
         put(&format!("sweep_{name}_wal_bytes"), bytes(row.wal_bytes));
         put(&format!("sweep_{name}_early_bytes"), bytes(row.early_bytes));
+        put(
+            &format!("sweep_{name}_writeback_bytes"),
+            bytes(row.writeback_bytes),
+        );
     }
     out
+}
+
+fn predict_row(flush_s: f64, row: &SweepRow, bandwidth_bps: f64) -> f64 {
+    predict_sync_s(
+        flush_s,
+        row.wal_bytes,
+        row.writeback_bytes,
+        row.put_s,
+        bandwidth_bps,
+    )
+}
+
+/// Early-writeback threshold the sweep runs with: the default `Config`, which only applies it on
+/// Linux.
+fn writeback_bytes() -> usize {
+    if cfg!(target_os = "linux") {
+        ramdb::Config::default().wal_writeback_bytes
+    } else {
+        0
+    }
 }
 
 /// Runs all phases and returns the stdout `key=value` pairs in print order.
@@ -329,17 +355,18 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
         (None, _) => eprintln!("bandwidth not measured; no model prediction"),
     }
     for ((name, _), row) in SIZES.iter().zip(&m.rows) {
-        let pred = bw.map(|b| predict_sync_s(flush_p50, row.wal_bytes, b));
+        let pred = bw.map(|b| predict_row(flush_p50, row, b));
         eprintln!(
             "sweep {name:>3} ({} B target, {} ops): put {} ms, \
-             sync measured {} ms vs predicted {} ({} of {} WAL bytes early)",
+             sync measured {} ms vs predicted {} ({} of {} WAL bytes early, {} written back)",
             row.target_bytes,
             row.ops,
             ms(row.put_s),
             ms(row.sync_s),
             pred.map_or("NA".into(), |s| format!("{} ms", ms(s))),
             bytes(row.early_bytes),
-            bytes(row.wal_bytes)
+            bytes(row.wal_bytes),
+            bytes(row.writeback_bytes)
         );
     }
 
@@ -408,6 +435,7 @@ mod tests {
                     sync_s: 2e-3,
                     wal_bytes: size as f64,
                     early_bytes: 0.0,
+                    writeback_bytes: 0.0,
                 })
                 .collect(),
         }
@@ -421,8 +449,8 @@ mod tests {
     fn report_prints_every_key_once() {
         let out = report(&measured(Some(1e9)), true);
         let keys: std::collections::HashSet<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(out.len(), 34);
-        assert_eq!(keys.len(), 34);
+        assert_eq!(out.len(), 39);
+        assert_eq!(keys.len(), 39);
         assert!(out.iter().all(|(_, v)| v != "NA"));
     }
 
@@ -430,7 +458,7 @@ mod tests {
     fn report_prints_na_without_model_bandwidth() {
         // No bandwidth: the bandwidth itself and every model value are NA.
         let out = report(&measured(None), true);
-        assert_eq!(out.len(), 34);
+        assert_eq!(out.len(), 39);
         for (k, v) in &out {
             let want_na = is_model_key(k) || k == "bandwidth_mb_s";
             assert_eq!(v == "NA", want_na, "{k}={v}");
@@ -438,7 +466,7 @@ mod tests {
 
         // tmpfs or ramfs: the bandwidth stays measured, the model values are NA.
         let out = report(&measured(Some(1e9)), false);
-        assert_eq!(out.len(), 34);
+        assert_eq!(out.len(), 39);
         for (k, v) in &out {
             assert_eq!(v == "NA", is_model_key(k), "{k}={v}");
         }
