@@ -484,13 +484,8 @@ fn snapshot_ongoing_puts_removes_repeatable_and_drop_awaits() {
     let (snap_lsn, handle) = db.sync_and_snapshot().unwrap();
     assert_eq!(snap_lsn, 2);
 
-    // Overlapping sync_and_snapshot ALWAYS commits the epoch cleanly and reports Busy
-    // via SnapshotHandle so block-to-LSN alignment is never broken.
-    let (busy_lsn, busy_handle) = db.sync_and_snapshot().unwrap();
-    assert_eq!(busy_lsn, 3);
-    assert!(matches!(busy_handle.wait(), Err(Error::Busy)));
-
-    // Mutate & remove keys WHILE the snapshot is in flight (hits pre-mutation hook).
+    // Mutate & remove keys while the snapshot is in flight (hits MVCC history isolation;
+    // deterministic overlapping-Busy coverage lives in `lib.rs` with a snapshot barrier).
     for k in 0..2000u64 {
         if k % 3 == 0 {
             db.remove(&key_bytes(k)).unwrap();
@@ -499,7 +494,7 @@ fn snapshot_ongoing_puts_removes_repeatable_and_drop_awaits() {
         }
     }
     let post_lsn = db.sync().unwrap();
-    assert_eq!(post_lsn, 4);
+    assert_eq!(post_lsn, 3);
 
     let stats = handle.wait().unwrap();
     assert_eq!(stats.end_lsn, 2);
@@ -519,13 +514,13 @@ fn snapshot_ongoing_puts_removes_repeatable_and_drop_awaits() {
 
     // Second snapshot dropped without explicit wait -> Database::drop must await it cleanly.
     let (snap2_lsn, _dropped_handle) = db.sync_and_snapshot().unwrap();
-    assert_eq!(snap2_lsn, 5);
+    assert_eq!(snap2_lsn, 4);
     drop(db);
 
-    // Full reopen recovers latest state (LSN 5) from snapshot 5.snap!
-    assert!(dir.path().join("5.snap").exists());
+    // Full reopen recovers latest state (LSN 4) from snapshot 4.snap!
+    assert!(dir.path().join("4.snap").exists());
     let db = Database::open(dir.path(), test_cfg()).unwrap();
-    assert_eq!(db.stats().current_lsn, 5);
+    assert_eq!(db.stats().current_lsn, 4);
     for k in 0..2000u64 {
         if k % 3 == 0 {
             assert_eq!(db.get(&key_bytes(k)), None);
@@ -2892,9 +2887,9 @@ fn live_apply_partitions_poison_semantics() {
         assert_eq!(db.get_tagged(b"prior"), Some((5, b"keep-me".to_vec())));
     }
 
-    // Case C: Inline mid-batch failure (op #0 succeeds, op #1 TooBig) poisons the Database.
+    // Case C: Inline mid-batch TooBig is caught up front without applying or poisoning.
     {
-        let dir = TempDir::new("live-apply-inline-poison");
+        let dir = TempDir::new("live-apply-inline-prevalidate");
         let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
         let committed = db.reader();
         let live = db.latest_reader();
@@ -2905,7 +2900,7 @@ fn live_apply_partitions_poison_semantics() {
             PartitionOp::Put {
                 key: b"partial",
                 tag: 9,
-                value: b"leaked-in-mem",
+                value: b"never-applied",
             },
             PartitionOp::Put {
                 key: b"boom",
@@ -2918,35 +2913,19 @@ fn live_apply_partitions_poison_semantics() {
             Err(Error::TooBig { .. })
         ));
 
-        // Every subsequent writer operation returns Poisoned (even empty apply_partitions).
-        assert!(matches!(db.apply_partitions(&[]), Err(Error::Poisoned)));
-        assert!(matches!(db.put(b"k", b"v"), Err(Error::Poisoned)));
-        assert!(matches!(db.remove(b"base"), Err(Error::Poisoned)));
-        assert!(matches!(db.sync(), Err(Error::Poisoned)));
-        assert!(matches!(db.sync_and_snapshot(), Err(Error::Poisoned)));
-
-        // Documented behavior: committed Reader hides partial write, LatestReader ignores poison.
+        // No mutation entered the map or WAL, and the Database stays healthy.
         assert_eq!(committed.get(b"partial"), None);
-        assert_eq!(
-            live.get_tagged(b"partial"),
-            Some((9, b"leaked-in-mem".to_vec()))
-        );
-
-        drop(committed);
-        drop(live);
-        drop(db);
-
-        // Reopen recovers cleanly to LSN 1 without the partial write.
-        let db2 = Database::open(dir.path(), cfg.clone()).unwrap();
-        assert_eq!(db2.stats().current_lsn, 1);
-        assert_eq!(db2.get_tagged(b"base"), Some((1, b"v0".to_vec())));
-        assert_eq!(db2.get(b"partial"), None);
+        assert_eq!(live.get(b"partial"), None);
+        assert_eq!(db.get(b"partial"), None);
+        db.put_tagged(b"after", 2, b"ok").unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        assert_eq!(committed.get_tagged(b"after"), Some((2, b"ok".to_vec())));
     }
 
-    // Case D: Parallel mid-batch failure with write-ahead enabled poisons the Database,
-    // joins all workers, and discards uncommitted write-ahead chunks on reopen.
+    // Case D: Parallel-sized batch with a mid-batch TooBig is caught up front without applying
+    // any partition or poisoning the Database.
     {
-        let dir = TempDir::new("live-apply-parallel-poison");
+        let dir = TempDir::new("live-apply-parallel-prevalidate");
         let mut wa_cfg = cfg.clone();
         wa_cfg.wal_write_ahead_bytes = 256;
         let mut db = Database::open(dir.path(), wa_cfg.clone()).unwrap();
@@ -2967,8 +2946,6 @@ fn live_apply_partitions_poison_semantics() {
         for (p, part_keys) in keys.iter().enumerate() {
             let mut ops = Vec::with_capacity(ops_per_part);
             for (i, key) in part_keys.iter().enumerate() {
-                // Partition 3 writes valid ops first so batch_mutated is guaranteed true before
-                // hitting TooBig at i == 16.
                 let val: &[u8] = if p == 3 && i == 16 { &oversized } else { b"ok" };
                 ops.push(PartitionOp::Put {
                     key,
@@ -2984,11 +2961,13 @@ fn live_apply_partitions_poison_semantics() {
             db.apply_partitions(&slices),
             Err(Error::TooBig { .. })
         ));
-        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+        assert_eq!(db.get(b"par-0-0"), None);
+        assert_eq!(db.get(b"par-3-0"), None);
+        assert_eq!(db.sync().unwrap(), 2);
         drop(db);
 
         let db2 = Database::open(dir.path(), wa_cfg).unwrap();
-        assert_eq!(db2.stats().current_lsn, 1);
+        assert_eq!(db2.stats().current_lsn, 2);
         assert_eq!(db2.get_tagged(b"base"), Some((1, b"v0".to_vec())));
         assert_eq!(db2.get(b"par-3-0"), None);
     }
@@ -3003,7 +2982,7 @@ fn live_apply_partitions_poison_semantics() {
         assert!(matches!(db.apply_partitions(&[]), Err(Error::Poisoned)));
     }
 
-    // Case F: Empty-key InvalidArgument before vs after a mutation.
+    // Case F: Invalid ops anywhere in partitions are rejected up front without applying or poisoning.
     {
         let dir = TempDir::new("live-apply-empty-key");
         let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
@@ -3012,7 +2991,6 @@ fn live_apply_partitions_poison_semantics() {
             db.apply_partitions(&[&bad_first]),
             Err(Error::InvalidArgument(_))
         ));
-        // Clean failure did not poison.
         assert_eq!(db.sync().unwrap(), 1);
 
         let bad_second = [
@@ -3031,7 +3009,28 @@ fn live_apply_partitions_poison_semantics() {
             db.apply_partitions(&[&bad_second]),
             Err(Error::InvalidArgument(_))
         ));
-        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+        assert_eq!(db.get(b"good"), None);
+        assert_eq!(db.sync().unwrap(), 2);
+
+        let oversized = vec![0xAAu8; cfg.max_item_bytes + 1];
+        let bad_too_big = [
+            PartitionOp::Put {
+                key: b"good2",
+                tag: 1,
+                value: b"v",
+            },
+            PartitionOp::Put {
+                key: b"big",
+                tag: 1,
+                value: &oversized,
+            },
+        ];
+        assert!(matches!(
+            db.apply_partitions(&[&bad_too_big]),
+            Err(Error::TooBig { .. })
+        ));
+        assert_eq!(db.get(b"good2"), None);
+        assert_eq!(db.sync().unwrap(), 3);
     }
 }
 

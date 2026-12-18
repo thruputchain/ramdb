@@ -10,12 +10,12 @@ use std::time::Duration;
 use ramdb::{Config, SnapshotWriter};
 use ramdb_shard::meta::ShardRootLock;
 use ramdb_shard::proto::{
-    ErrorCode, Request, Response, ShardStatus, read_request, read_response, write_request,
-    write_response,
+    ErrorCode, MAX_FRAME_BYTES, MAX_GET_AT_KEYS, Request, Response, ShardStatus, read_request,
+    read_response, write_request, write_response,
 };
 use ramdb_shard::{
-    ClusterConfig, Coordinator, PartitionConfig, ShardMeta, ShardServer, WriteOp, init_shard,
-    reshard_offline,
+    ClusterConfig, Coordinator, PartitionConfig, ReadAtError, ShardMeta, ShardReadPool,
+    ShardServer, WriteOp, init_shard, reshard_offline,
 };
 
 struct TempDir(PathBuf);
@@ -1672,13 +1672,41 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
         2
     );
 
-    // 22 * 3 MiB = 66 MiB > MAX_FRAME_BYTES (64 MiB): server must reject with ErrorCode::Invalid,
-    // clear/trim its response buffer, and decrement in_flight_reads.
+    // 22 * 3 MiB = 66 MiB > MAX_FRAME_BYTES (64 MiB):
+    // 1) A raw GetAt request must receive ErrorCode::ResponseTooLarge (cleaning up resp_buf and
+    //    decrementing in_flight_reads).
     let too_many_big: Vec<Vec<u8>> = vec![b"big".to_vec(); 22];
-    let err = coord.get_multi_at(2, &too_many_big).unwrap_err();
+    {
+        let raw_stream = TcpStream::connect(addr).unwrap();
+        raw_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut r = BufReader::new(raw_stream.try_clone().unwrap());
+        let mut w = BufWriter::new(raw_stream);
+        write_request(
+            &mut w,
+            &Request::GetAt {
+                lsn: 2,
+                keys: too_many_big.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_response(&mut r).unwrap(),
+            Response::Err {
+                code: ErrorCode::ResponseTooLarge,
+                ..
+            }
+        ));
+    }
+
+    // 2) Coordinator::get_multi_at automatically bisects on ResponseTooLarge and returns all 22.
+    let bisected = coord.get_multi_at(2, &too_many_big).unwrap();
+    assert_eq!(bisected.len(), 22);
     assert!(
-        err.to_string().contains("Invalid"),
-        "expected Invalid for oversized GetAt response, got: {err}"
+        bisected
+            .iter()
+            .all(|v| v.as_deref() == Some(big_val.as_slice()))
     );
 
     // The same TCP connection must cleanly serve a subsequent GetAt without buffer corruption.
@@ -1721,4 +1749,124 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
         read_response(&mut r).unwrap(),
         Response::TruncateOk { current_lsn: 1, .. }
     ));
+}
+
+#[test]
+fn read_pool_confirmed_lsn_bound_rejects_future_lsn_locally() {
+    let root = TempDir::new("read-pool-bound");
+    let dirs = init_cluster(root.path(), 2, 0, PART);
+    let servers: Vec<ShardServer> = dirs
+        .iter()
+        .map(|d| ShardServer::start(d, "127.0.0.1:0".parse().unwrap(), db_cfg(), 16).unwrap())
+        .collect();
+    let cfg = cluster_cfg(&servers, 0, PART);
+    let mut coord = Coordinator::connect_and_recover(cfg.clone()).unwrap();
+    let pool = ShardReadPool::new(cfg, 4)
+        .unwrap()
+        .with_confirmed_lsn(coord.confirmed_lsn_handle());
+
+    // At confirmed_lsn == 0, requesting lsn 1 fails locally with FutureLsn.
+    assert!(matches!(
+        pool.get_at(1, b"k1"),
+        Err(ReadAtError::FutureLsn(_))
+    ));
+    assert!(matches!(
+        pool.get_multi_at(1, &[b"k1", b"k2"]),
+        Err(ReadAtError::FutureLsn(_))
+    ));
+
+    // Once commit_block advances confirmed_lsn to 1, reads at lsn 1 succeed while lsn 2 fails.
+    assert_eq!(
+        coord
+            .commit_block(
+                &[
+                    WriteOp::Put {
+                        key: b"k1".to_vec(),
+                        value: b"v1".to_vec(),
+                    },
+                    WriteOp::Put {
+                        key: b"k2".to_vec(),
+                        value: b"v2".to_vec(),
+                    },
+                ],
+                false
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(pool.get_at(1, b"k1").unwrap(), Some(b"v1".to_vec()));
+    assert_eq!(
+        pool.get_multi_at(1, &[b"k1", b"k2"]).unwrap(),
+        vec![Some(b"v1".to_vec()), Some(b"v2".to_vec())]
+    );
+    assert!(matches!(
+        pool.get_at(2, b"k1"),
+        Err(ReadAtError::FutureLsn(_))
+    ));
+}
+
+#[test]
+fn coordinator_chunks_large_get_multi_at_and_encode_invalid_input_does_not_poison() {
+    let root = TempDir::new("coord-chunk-encode");
+    let dirs = init_cluster(root.path(), 1, 0, PART);
+    let servers =
+        vec![ShardServer::start(&dirs[0], "127.0.0.1:0".parse().unwrap(), db_cfg(), 16).unwrap()];
+    let cfg = cluster_cfg(&servers, 0, PART);
+    let mut coord = Coordinator::connect_and_recover(cfg).unwrap();
+
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"hit".to_vec(),
+                    value: b"found".to_vec(),
+                }],
+                false,
+            )
+            .unwrap(),
+        1
+    );
+
+    // 1. Coordinator::get_multi_at with > MAX_GET_AT_KEYS (256,001 keys) on a single shard
+    //    chunks cleanly instead of killing the writer session.
+    let mut many_keys = vec![b"m".to_vec(); MAX_GET_AT_KEYS + 1];
+    many_keys[0] = b"hit".to_vec();
+    many_keys[MAX_GET_AT_KEYS] = b"hit".to_vec();
+    let vals = coord.get_multi_at(1, &many_keys).unwrap();
+    assert_eq!(vals.len(), MAX_GET_AT_KEYS + 1);
+    assert_eq!(vals[0].as_deref(), Some(b"found".as_slice()));
+    assert_eq!(vals[1], None);
+    assert_eq!(vals[MAX_GET_AT_KEYS].as_deref(), Some(b"found".as_slice()));
+
+    // 2. Oversized ApplyBlock fails encode-side validation with InvalidInput without tainting
+    //    or poisoning the Coordinator writer session.
+    let oversized_val = vec![0xAAu8; MAX_FRAME_BYTES];
+    let err = coord
+        .commit_block(
+            &[WriteOp::Put {
+                key: b"too-big".to_vec(),
+                value: oversized_val,
+            }],
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Subsequent valid commit_block on the exact same Coordinator must still succeed.
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"after".to_vec(),
+                    value: b"healthy".to_vec(),
+                }],
+                false,
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        coord.get_multi_at(2, &[b"after".to_vec()]).unwrap(),
+        vec![Some(b"healthy".to_vec())]
+    );
 }

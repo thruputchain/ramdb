@@ -682,11 +682,13 @@ pub(crate) struct TcLog {
 }
 
 impl TcLog {
-    /// Open and validate a TC redo log directory without mutating any `.tlog` segments on disk.
+    /// Open and validate a TC redo log directory without mutating `TC_META` or `.tlog` segments.
     ///
-    /// Disk mutations (genesis initialization, torn rollover removal, torn-tail truncation, and
-    /// pre-replay fsync) are deferred to [`TcLog::finalize_after_fence`], called only after
-    /// shards are fenced and validated against `(gc_base_lsn, current_lsn)`.
+    /// Creates `dir` if absent, acquires `TC_LOCK`, and removes any leftover `TC_META.tmp` file.
+    /// All state-changing log mutations (genesis `TC_META` creation, epoch update, torn rollover
+    /// removal, torn-tail truncation, and pre-replay fsync) are deferred to
+    /// [`TcLog::finalize_after_fence`], called only after shards are fenced and validated against
+    /// `(gc_base_lsn, current_lsn)`.
     pub(crate) fn open(
         dir: &Path,
         cluster_cfg: &ClusterConfig,

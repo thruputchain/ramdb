@@ -950,3 +950,31 @@ fn snapshot_failure_surfaced_without_subsequent_write() {
     assert!(!stats.poisoned);
     assert_eq!(stats.current_lsn, 3);
 }
+
+#[test]
+fn transact_retries_overloaded_with_backoff() {
+    assert!(TxError::Overloaded("queue full".into()).is_retryable());
+
+    let dir = TempDir::new("retry-overloaded");
+    let tx_cfg = TxConfig {
+        max_retries: 8,
+        ..TxConfig::default()
+    };
+    let engine = TxEngine::open_local(dir.path(), fast_db_cfg(), tx_cfg).unwrap();
+
+    let mut calls = 0usize;
+    engine
+        .transact(|tx| {
+            calls += 1;
+            if calls <= 2 {
+                return Err(TxError::Overloaded("simulated backpressure".into()));
+            }
+            tx.put(b"ok", b"after-retry")
+        })
+        .unwrap();
+    assert_eq!(calls, 3);
+
+    let mut ro = engine.begin().unwrap();
+    assert_eq!(ro.get(b"ok").unwrap(), Some(b"after-retry".to_vec()));
+    ro.commit().unwrap();
+}

@@ -91,10 +91,13 @@ impl ShardedTxConfig {
         if u32::try_from(self.cluster.endpoints.len()).is_err() {
             return Err(TxError::InvalidArgument("too many shard endpoints".into()));
         }
-        if self.read_pool_conns_per_shard == 0 {
-            return Err(TxError::InvalidArgument(
-                "read_pool_conns_per_shard must be >= 1".into(),
-            ));
+        if self.read_pool_conns_per_shard == 0
+            || self.read_pool_conns_per_shard >= ramdb_shard::server::DEFAULT_MAX_CONNECTIONS
+        {
+            return Err(TxError::InvalidArgument(format!(
+                "read_pool_conns_per_shard must be in 1..{}",
+                ramdb_shard::server::DEFAULT_MAX_CONNECTIONS
+            )));
         }
         if self.tc_log_segment_bytes < 4096 {
             return Err(TxError::InvalidArgument(
@@ -314,7 +317,8 @@ impl ShardedBackend {
             sharded_cfg.read_pool_conns_per_shard,
             coordinator.coordinator_epoch(),
         )
-        .map_err(|e| TxError::Storage(ramdb::Error::Io(e)))?;
+        .map_err(|e| TxError::Storage(ramdb::Error::Io(e)))?
+        .with_confirmed_lsn(coordinator.confirmed_lsn_handle());
 
         Ok(Self {
             num_shards,

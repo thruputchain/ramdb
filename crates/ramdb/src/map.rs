@@ -619,8 +619,16 @@ impl ShardArena {
         if self.seg_count <= active_heads {
             return None;
         }
-
+        // Every closed segment has `write_off >= SEGMENT_BYTES / 2` (both `ensure_head` rollovers
+        // and `maybe_close_sparse_heads` enforce this), so qualifying `< max_live_pct` requires
+        // strictly more than `(SEGMENT_BYTES / 2) * (100 - max_live_pct) / 100` dead bytes in
+        // that segment alone. Short-circuit in O(1) during dense bulk loads to avoid O(S^2) scans.
         let max_live_pct: u64 = if background { 65 } else { 50 };
+        let min_dead_bytes = (SEGMENT_BYTES / 2) * (100 - max_live_pct as usize) / 100;
+        if self.total_used_bytes.saturating_sub(self.total_live_bytes) <= min_dead_bytes {
+            return None;
+        }
+
         let mut best_idx: Option<u32> = None;
         let mut best_score = 0u64;
         for (i, slot) in self.segments.iter().enumerate() {
@@ -645,8 +653,12 @@ impl ShardArena {
         if self.seg_count <= active_heads {
             return Vec::new();
         }
-
         let max_live_pct: u64 = if background { 65 } else { 50 };
+        let min_dead_bytes = (SEGMENT_BYTES / 2) * (100 - max_live_pct as usize) / 100;
+        if self.total_used_bytes.saturating_sub(self.total_live_bytes) <= min_dead_bytes {
+            return Vec::new();
+        }
+
         let mut victims = Vec::new();
         for (i, slot) in self.segments.iter().enumerate() {
             let Some(s) = slot.as_ref() else {
@@ -3196,5 +3208,31 @@ mod tests {
         assert_eq!(shard.retained_count, retained_before_rm);
         let e = shard.slots[idx].as_ref().unwrap();
         assert_eq!(shard.latest_tagged(e), Some((1, v4k.as_slice())));
+    }
+
+    #[test]
+    fn dense_bulk_load_short_circuits_victim_selection_without_missing_boundary_victims() {
+        let pool = SegmentPool::new();
+        let mut shard = ShardTable::with_capacity(256, 0, Arc::clone(&pool));
+        // Bulk load 64 dense segments with zero dead bytes.
+        let v4k = vec![0x12u8; 4064];
+        for i in 0..1024u64 {
+            let k = format!("bulk-{i:04}");
+            shard
+                .put(0xD000 + i, 0, k.as_bytes(), &v4k, 0, 0, false)
+                .unwrap();
+        }
+        assert!(shard.arena.seg_count >= 64);
+        assert_eq!(shard.arena.total_used_bytes, shard.arena.total_live_bytes);
+        assert!(shard.arena.pick_victim_segment(false).is_none());
+        assert!(shard.arena.pick_victim_segment(true).is_none());
+
+        // Delete 9 of the 16 keys in the first closed segment (~36 KiB dead > 16 KiB floor)
+        // and verify foreground victim selection still finds it.
+        for i in 0..9u64 {
+            let k = format!("bulk-{i:04}");
+            shard.remove(0xD000 + i, k.as_bytes(), 0, true).unwrap();
+        }
+        assert!(shard.arena.pick_victim_segment(false).is_some());
     }
 }

@@ -52,13 +52,15 @@ fn main() -> ramdb_tx::Result<()> {
 - **`Tx` lifecycle and errors:**
   - Dropping a `Tx` without calling `commit()` aborts it cleanly with zero side effects (unlike raw `ramdb::Epoch`).
   - Any method on `Tx` returning `Err` poisons that `Tx` (`TxError::TxPoisoned`) so partial work cannot commit.
-  - `TxEngine::transact` automatically retries retryable errors (`TxError::Conflict`, `TxError::SnapshotExpired`) up to `TxConfig::max_retries`.
-  - Terminal errors: `TxError::Overloaded` (commit queue full), `TxError::LimitExceeded` (item or per-shard frame limit), `TxError::ReadIo` (transient sharded read I/O), `TxError::CommitUnknown` (uncertain sync failure after durability may have been reached; fail-stops the engine), and `TxError::EnginePoisoned` (engine fail-stopped; drop and reopen to recover).
+  - `TxEngine::transact` automatically retries retryable errors (`TxError::Conflict`, `TxError::SnapshotExpired`, `TxError::Overloaded`) with backoff up to `TxConfig::max_retries`.
+  - **OCC starvation under contention:** Large read-write transactions that read many hot keys can exhaust `TxConfig::max_retries` under heavy write contention because OCC validates read sets at commit time. Use read-only transactions (which commit with zero validation and never conflict) for audits and multi-key scans.
+  - Terminal errors: `TxError::LimitExceeded` (item or per-shard frame limit), `TxError::ReadIo` (transient sharded read I/O), `TxError::CommitUnknown` (uncertain sync failure after durability may have been reached; fail-stops the engine), and `TxError::EnginePoisoned` (engine fail-stopped; drop and reopen to recover).
 - **Disaggregated TC redo log (`TcLog`) & crash recovery:**
   - `tc_wal_dir` holds an exclusive `TC_LOCK`, atomic topology/GC metadata (`TC_META`), and CRC32C-framed `.tlog` segments.
   - `TxEngine::open_sharded` fences all shards with `Coordinator::connect_and_recover_with_check` and verifies `max_shard_lsn <= tc_wal_lsn` and `common_shard_lsn >= tc_gc_base` *before* any ahead shard is truncated and before any deferred TC-log mutation is applied to disk.
   - Any epochs durable in `TcLog` beyond `common_shard_lsn` replay deterministically to all shards before new transactions are accepted.
   - `TcLog` garbage collection only reclaims closed segments up to `dc_confirmed_lsn` (never past unshipped epochs).
+  - **No online resharding:** A `ramdb-tx` cluster cannot be resharded today because `TC_META` binds `topology_gen` and `num_shards` to the `TcLog` history.
 - **Operational requirements for pipelined async mode (`max_inflight_epochs > 0`):**
   - Enforce single-TC exclusivity above `TcLog` (single-host `TC_LOCK`, an external lease, or a replicated TC log). Because async commits acknowledge on local `TcLog` sync and hot keys hit `TcOverlay` without contacting shards, a second TC using a *different* `tc_wal_dir` will not fence the old TC until the background shipper observes `ErrorCode::Fenced`.
   - Configure shard servers with `ring_capacity > max_inflight_epochs` so readers pinned at `dc_base` do not hit `TxError::SnapshotExpired` while the shipper drains.

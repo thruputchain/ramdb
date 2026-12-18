@@ -1435,3 +1435,14 @@ fn sharded_async_reopen_after_external_fence_fails_closed_instead_of_dropping_ac
     engine_b.transact(|tx| tx.put(b"k2", b"still-B")).unwrap();
     assert_eq!(engine_b.stats().current_lsn, 2);
 }
+
+#[test]
+fn sharded_config_bounds_read_pool_conns_below_server_connection_cap() {
+    let cluster = TestCluster::start("read-pool-cap", 1, 16);
+    let mut scfg = cluster.sharded_tx_cfg();
+    scfg.read_pool_conns_per_shard = ramdb_shard::server::DEFAULT_MAX_CONNECTIONS;
+    assert!(matches!(scfg.validate(), Err(TxError::InvalidArgument(_))));
+
+    scfg.read_pool_conns_per_shard = ramdb_shard::server::DEFAULT_MAX_CONNECTIONS - 1;
+    assert!(scfg.validate().is_ok());
+}

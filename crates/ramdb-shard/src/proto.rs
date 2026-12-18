@@ -55,7 +55,7 @@ pub(crate) fn trim_rx_buf(buf: &mut Vec<u8>) {
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MsgType {
+pub(crate) enum MsgType {
     // Requests
     Probe = 1,
     Hello = 2,
@@ -83,6 +83,7 @@ pub enum ErrorCode {
     FutureLsn = 5,
     Unavailable = 6,
     IdentityMismatch = 7,
+    ResponseTooLarge = 8,
 }
 
 impl ErrorCode {
@@ -95,6 +96,7 @@ impl ErrorCode {
             5 => Ok(Self::FutureLsn),
             6 => Ok(Self::Unavailable),
             7 => Ok(Self::IdentityMismatch),
+            8 => Ok(Self::ResponseTooLarge),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown ErrorCode {v}"),
@@ -174,7 +176,7 @@ pub enum Response {
     },
 }
 
-fn encode_frame<W: Write>(w: &mut W, ty: MsgType, payload: &[u8]) -> io::Result<()> {
+pub(crate) fn encode_frame<W: Write>(w: &mut W, ty: MsgType, payload: &[u8]) -> io::Result<()> {
     let body_len = 1usize
         .checked_add(payload.len())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame length overflow"))?;
@@ -464,31 +466,27 @@ fn checked_u32_len(len: usize) -> io::Result<u32> {
 /// Write and flush a framed `Request` (returns error if it exceeds `MAX_FRAME_BYTES`).
 pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
     let mut buf = Vec::new();
-    write_request_into(w, &mut buf, req)
+    let ty = encode_request_into(&mut buf, req)?;
+    encode_frame(w, ty, &buf)
 }
 
-/// Write and flush a framed `Request`, reusing `buf` as scratch space.
-pub(crate) fn write_request_into<W: Write>(
-    w: &mut W,
-    buf: &mut Vec<u8>,
-    req: &Request,
-) -> io::Result<()> {
+/// Encode a `Request` into `buf` and validate frame bounds without touching any socket.
+pub(crate) fn encode_request_into(buf: &mut Vec<u8>, req: &Request) -> io::Result<MsgType> {
     match req {
         Request::ApplyBlock {
             expected_lsn,
             force_snapshot,
             ops,
-        } => return write_apply_block_iter(w, buf, *expected_lsn, *force_snapshot, ops.iter()),
+        } => return encode_apply_block_iter(buf, *expected_lsn, *force_snapshot, ops.iter()),
         Request::GetAt { lsn, keys } => {
-            return write_get_at_iter(w, buf, None, *lsn, keys.iter().map(Vec::as_slice));
+            return encode_get_at_iter(buf, None, *lsn, keys.iter().map(Vec::as_slice));
         }
         Request::GetAtFenced {
             coordinator_epoch,
             lsn,
             keys,
         } => {
-            return write_get_at_iter(
-                w,
+            return encode_get_at_iter(
                 buf,
                 Some(*coordinator_epoch),
                 *lsn,
@@ -536,19 +534,27 @@ pub(crate) fn write_request_into<W: Write>(
         }
     };
     debug_assert_eq!(buf.len(), payload_len);
-    encode_frame(w, ty, buf)
+    Ok(ty)
 }
 
-fn write_apply_block_iter<'a, W: Write, I>(
-    w: &mut W,
+fn encode_apply_block_iter<'a, I>(
     buf: &mut Vec<u8>,
     expected_lsn: u64,
     force_snapshot: bool,
     ops: I,
-) -> io::Result<()>
+) -> io::Result<MsgType>
 where
     I: ExactSizeIterator<Item = &'a WriteOp> + Clone,
 {
+    if ops.len() > MAX_APPLY_OPS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "ApplyBlock op count exceeds MAX_APPLY_OPS ({} > {MAX_APPLY_OPS})",
+                ops.len()
+            ),
+        ));
+    }
     let count = checked_u32_len(ops.len())?;
     let mut payload_len = 8 + 1 + 4;
     for op in ops.clone() {
@@ -590,19 +596,27 @@ where
         }
     }
     debug_assert_eq!(buf.len(), payload_len);
-    encode_frame(w, MsgType::ApplyBlock, buf)
+    Ok(MsgType::ApplyBlock)
 }
 
-fn write_get_at_iter<'a, W: Write, I>(
-    w: &mut W,
+fn encode_get_at_iter<'a, I>(
     buf: &mut Vec<u8>,
     fenced_epoch: Option<u64>,
     lsn: u64,
     keys: I,
-) -> io::Result<()>
+) -> io::Result<MsgType>
 where
     I: ExactSizeIterator<Item = &'a [u8]> + Clone,
 {
+    if keys.len() > MAX_GET_AT_KEYS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "GetAt key count exceeds MAX_GET_AT_KEYS ({} > {MAX_GET_AT_KEYS})",
+                keys.len()
+            ),
+        ));
+    }
     let count = checked_u32_len(keys.len())?;
     let mut payload_len = if fenced_epoch.is_some() {
         8 + 8 + 4
@@ -626,15 +640,44 @@ where
         buf.extend_from_slice(k);
     }
     debug_assert_eq!(buf.len(), payload_len);
-    let ty = if fenced_epoch.is_some() {
+    Ok(if fenced_epoch.is_some() {
         MsgType::GetAtFenced
     } else {
         MsgType::GetAt
-    };
-    encode_frame(w, ty, buf)
+    })
+}
+
+/// Encode an `ApplyBlock` payload from borrowed `&WriteOp` references without touching a socket.
+pub(crate) fn encode_apply_block_refs(
+    buf: &mut Vec<u8>,
+    expected_lsn: u64,
+    force_snapshot: bool,
+    ops: &[&WriteOp],
+) -> io::Result<MsgType> {
+    encode_apply_block_iter(buf, expected_lsn, force_snapshot, ops.iter().copied())
+}
+
+/// Encode a `GetAt` payload from borrowed key slices without touching a socket.
+pub(crate) fn encode_get_at_refs(
+    buf: &mut Vec<u8>,
+    lsn: u64,
+    keys: &[&[u8]],
+) -> io::Result<MsgType> {
+    encode_get_at_iter(buf, None, lsn, keys.iter().copied())
+}
+
+/// Encode a `GetAtFenced` payload from borrowed key slices without touching a socket.
+pub(crate) fn encode_get_at_fenced_refs(
+    buf: &mut Vec<u8>,
+    coordinator_epoch: u64,
+    lsn: u64,
+    keys: &[&[u8]],
+) -> io::Result<MsgType> {
+    encode_get_at_iter(buf, Some(coordinator_epoch), lsn, keys.iter().copied())
 }
 
 /// Write and flush an `ApplyBlock` frame directly from borrowed `&WriteOp` references.
+#[cfg(test)]
 pub(crate) fn write_apply_block_refs<W: Write>(
     w: &mut W,
     buf: &mut Vec<u8>,
@@ -642,28 +685,20 @@ pub(crate) fn write_apply_block_refs<W: Write>(
     force_snapshot: bool,
     ops: &[&WriteOp],
 ) -> io::Result<()> {
-    write_apply_block_iter(w, buf, expected_lsn, force_snapshot, ops.iter().copied())
+    let ty = encode_apply_block_refs(buf, expected_lsn, force_snapshot, ops)?;
+    encode_frame(w, ty, buf)
 }
 
 /// Write and flush a `GetAt` frame directly from borrowed key slices.
+#[cfg(test)]
 pub(crate) fn write_get_at_refs<W: Write>(
     w: &mut W,
     buf: &mut Vec<u8>,
     lsn: u64,
     keys: &[&[u8]],
 ) -> io::Result<()> {
-    write_get_at_iter(w, buf, None, lsn, keys.iter().copied())
-}
-
-/// Write and flush a `GetAtFenced` frame directly from borrowed key slices.
-pub(crate) fn write_get_at_fenced_refs<W: Write>(
-    w: &mut W,
-    buf: &mut Vec<u8>,
-    coordinator_epoch: u64,
-    lsn: u64,
-    keys: &[&[u8]],
-) -> io::Result<()> {
-    write_get_at_iter(w, buf, Some(coordinator_epoch), lsn, keys.iter().copied())
+    let ty = encode_get_at_refs(buf, lsn, keys)?;
+    encode_frame(w, ty, buf)
 }
 
 /// Read and decode one `Request` (`Ok(None)` on clean EOF).
@@ -687,7 +722,8 @@ pub(crate) fn read_borrowed_request_checked<'a, R: Read, F: FnOnce(u8, usize) ->
     check_header: F,
 ) -> io::Result<FrameRead<BorrowedRequest<'a>>> {
     let (ty, payload_len) = match read_frame_into_checked(r, buf, |ty, body_len| {
-        // Validate exact sizes of fixed-length requests before resizing the payload buffer.
+        // Validate known request types and minimum/exact frame sizes before resizing `buf`
+        // or reading payload bytes from the socket.
         match ty {
             1 if body_len != 1 => {
                 return Err(io::Error::new(
@@ -701,13 +737,37 @@ pub(crate) fn read_borrowed_request_checked<'a, R: Read, F: FnOnce(u8, usize) ->
                     "invalid Hello frame length",
                 ));
             }
+            3 if body_len < APPLY_BLOCK_HEADER_BYTES => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ApplyBlock frame length",
+                ));
+            }
             4 if body_len != 1 + 8 => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid Truncate frame length",
                 ));
             }
-            _ => {}
+            5 if body_len < GET_AT_HEADER_BYTES => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid GetAt frame length",
+                ));
+            }
+            6 if body_len < GET_AT_FENCED_HEADER_BYTES => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid GetAtFenced frame length",
+                ));
+            }
+            1..=6 => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown Request msg_type {ty}"),
+                ));
+            }
         }
         check_header(ty, body_len)
     })? {
@@ -859,7 +919,17 @@ impl<'a> GetAtOkEncoder<'a> {
 
     #[inline]
     pub(crate) fn reserve(&mut self, additional: usize) {
-        self.buf.reserve(additional);
+        let target = self
+            .buf
+            .len()
+            .saturating_add(additional)
+            .min(Self::MAX_PAYLOAD_BYTES);
+        if target > self.buf.capacity() {
+            // Grow geometrically while capping capacity at `MAX_PAYLOAD_BYTES` (never doubling to 128 MiB).
+            let doubled = self.buf.capacity().saturating_mul(2).max(target);
+            let capped = doubled.min(Self::MAX_PAYLOAD_BYTES);
+            self.buf.reserve_exact(capped - self.buf.len());
+        }
     }
 
     #[inline]
@@ -1495,6 +1565,41 @@ mod tests {
         }
         assert_eq!(pushed, 15);
         assert!(cap_buf.len() < MAX_FRAME_BYTES);
+        assert!(
+            cap_buf.capacity() <= MAX_FRAME_BYTES,
+            "resp_buf capacity grew past MAX_FRAME_BYTES: {}",
+            cap_buf.capacity()
+        );
+
+        // Unknown request msg_type is rejected in check_header before reading any body bytes.
+        let mut bad_hdr = Vec::new();
+        bad_hdr.extend_from_slice(&(1_000_000u32).to_le_bytes());
+        bad_hdr.push(99u8);
+        let mut r = bad_hdr.as_slice();
+        let mut scratch_rx = Vec::new();
+        let err =
+            read_borrowed_request_checked(&mut r, &mut scratch_rx, |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(scratch_rx.is_empty());
+
+        // ErrorCode::ResponseTooLarge wire roundtrip.
+        let mut resp_wire = Vec::new();
+        write_response(
+            &mut resp_wire,
+            &Response::Err {
+                code: ErrorCode::ResponseTooLarge,
+                message: "too large".into(),
+            },
+        )
+        .unwrap();
+        let mut r = resp_wire.as_slice();
+        assert_eq!(
+            read_response(&mut r).unwrap(),
+            Response::Err {
+                code: ErrorCode::ResponseTooLarge,
+                message: "too large".into(),
+            }
+        );
 
         // Oversized scratch buffers shrink back to MAX_RETAINED_CONN_BUF.
         let mut big_tx = Vec::with_capacity(MAX_RETAINED_CONN_BUF * 2);

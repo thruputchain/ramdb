@@ -580,7 +580,8 @@ impl TxEngine {
     }
 
     /// Execute `f` inside a strictly serializable transaction, automatically retrying on
-    /// [`TxError::Conflict`] or [`TxError::SnapshotExpired`] up to [`TxConfig::max_retries`].
+    /// [`TxError::Conflict`], [`TxError::SnapshotExpired`], or [`TxError::Overloaded`] up to
+    /// [`TxConfig::max_retries`].
     ///
     /// Because `f` may execute more than once, it must not perform irreversible external side
     /// effects before `transact` returns `Ok`.

@@ -801,7 +801,7 @@ impl ServerInner {
         if too_large {
             resp_buf.clear();
             ServerReply::Response(Response::Err {
-                code: ErrorCode::Invalid,
+                code: ErrorCode::ResponseTooLarge,
                 message: "GetAt response exceeds MAX_FRAME_BYTES".into(),
             })
         } else {
@@ -958,6 +958,7 @@ fn accept_loop(listener: TcpListener, inner: Arc<ServerInner>) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(inner.idle_read_timeout));
+        let _ = stream.set_write_timeout(Some(inner.idle_read_timeout));
         enable_keepalive(&stream);
 
         let stream = Arc::new(stream);

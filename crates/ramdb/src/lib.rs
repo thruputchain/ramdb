@@ -256,6 +256,9 @@ impl RetentionState {
     }
 }
 
+#[cfg(test)]
+type SnapshotGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
 pub(crate) struct Inner {
     dir: PathBuf,
     cfg: Config,
@@ -295,6 +298,8 @@ pub(crate) struct Inner {
     /// Serializes obsolete WAL/snapshot cleanup and `oldest_recoverable_lsn` updates between
     /// the snapshot thread and `ramdb-bg`.
     cleanup_mu: Mutex<()>,
+    #[cfg(test)]
+    snapshot_gate: Mutex<Option<SnapshotGate>>,
 }
 
 impl Inner {
@@ -1056,6 +1061,8 @@ impl Database {
             bg_wakeup: Arc::clone(&bg_wakeup),
             gc_sweep_mu: Mutex::new(()),
             cleanup_mu: Mutex::new(()),
+            #[cfg(test)]
+            snapshot_gate: Mutex::new(None),
         });
 
         let bg_inner = Arc::clone(&inner);
@@ -1265,17 +1272,32 @@ impl Database {
     /// nondeterministic (though in-memory state and WAL replay always agree).
     ///
     /// All worker threads are joined before this method returns, including on error or panic.
-    /// If an error or panic occurs after at least one mutation from this batch has entered the
-    /// WAL/map, the [`Database`] is permanently poisoned (`Error::Poisoned`) so partial batch
-    /// writes can never commit under a later LSN. If an error occurs before any mutation from
-    /// this batch is applied, the database is not poisoned.
+    /// All operation keys and sizes are validated before any mutation is applied, so invalid
+    /// input (`Error::InvalidArgument`, `Error::TooBig`) returns an error without mutating or
+    /// poisoning the database. If an I/O, out-of-memory, or panic failure occurs after at least
+    /// one mutation from this batch has entered the WAL/map, the [`Database`] is permanently
+    /// poisoned (`Error::Poisoned`) so partial batch writes can never commit under a later LSN.
     pub fn apply_partitions(&mut self, partitions: &[&[live::PartitionOp<'_>]]) -> Result<()> {
+        self.reap_forgotten_epoch();
+        self.inner.check_not_poisoned()?;
+        self.inner.wal.check_poisoned()?;
+
         let mut non_empty_count = 0usize;
         let mut total_ops = 0usize;
         for part in partitions {
             if !part.is_empty() {
                 non_empty_count += 1;
                 total_ops = total_ops.saturating_add(part.len());
+                for op in *part {
+                    match *op {
+                        live::PartitionOp::Put { key, value, .. } => {
+                            self.inner.validate_key_val(key, value)?;
+                        }
+                        live::PartitionOp::Remove { key } => {
+                            self.inner.validate_key(key)?;
+                        }
+                    }
+                }
             }
         }
 
@@ -1468,6 +1490,16 @@ impl Database {
                     slot: Arc::clone(&thread_slot),
                     finished: false,
                 };
+                #[cfg(test)]
+                if let Some(gate) = thread_inner.snapshot_gate.lock().unwrap().clone() {
+                    let (mu, cv) = &*gate;
+                    let mut st = mu.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
                 let res = write_snapshot_from_view(
                     &thread_inner.dir,
                     &thread_inner.map,
@@ -1855,6 +1887,49 @@ mod tests {
         }
 
         drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_sync_and_snapshot_returns_busy_deterministically() {
+        let dir = temp_dir("snap_busy_gate");
+        let cfg = Config::default();
+        let mut db = Database::open(&dir, cfg).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        *db.inner.snapshot_gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+        let (snap_lsn, handle) = db.sync_and_snapshot().unwrap();
+        assert_eq!(snap_lsn, 1);
+
+        // Wait until the snapshot thread is guaranteed to be running and paused inside the gate.
+        {
+            let (mu, cv) = &*gate;
+            let mut st = mu.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+
+        // Overlapping sync_and_snapshot must still commit its epoch and report Error::Busy.
+        db.put(b"k2", b"v2").unwrap();
+        let (busy_lsn, busy_handle) = db.sync_and_snapshot().unwrap();
+        assert_eq!(busy_lsn, 2);
+        assert!(matches!(busy_handle.wait(), Err(Error::Busy)));
+
+        // Release the first snapshot and verify it completes cleanly at LSN 1.
+        {
+            let (mu, cv) = &*gate;
+            let mut st = mu.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        let stats = handle.wait().unwrap();
+        assert_eq!(stats.end_lsn, 1);
+        assert_eq!(stats.items, 1);
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
