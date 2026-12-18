@@ -48,6 +48,7 @@ cargo run -p ramdb-tx --example transactions
 cargo run -p ramdb --example game_server
 cargo run -p ramdb --example ledger
 cargo run -p ramdb --example sharded
+cargo run -p ramdb-shard --example shard_client
 cargo run -p ramdb --example group_commit
 
 # Multi-process SIGKILL crash oracles

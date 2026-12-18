@@ -1,34 +1,64 @@
 # ramdb-shard
 
-Zero-2PC multi-process / multi-host sharded state layer built on [RamDB](https://github.com/thruputchain/ramdb) (`ramdb` + `libc` only, zero extra dependencies).
+Split a [RamDB](https://github.com/thruputchain/ramdb) database across processes or hosts when the live data outgrows one machine.
+Each shard stores part of the key space. One coordinator sends each batch (a *block*) to all shards and confirms it when every shard has committed.
 
-`ramdb-shard` scales deterministic RAM-resident state horizontally across machines when dataset size exceeds one host's memory, without distributed two-phase commit (`2PC`) or per-shard Raft. Each shard owns an independent `ramdb::Database` (WAL, snapshot stream, and lock domain), and the coordinator aligns shard heights on crash recovery by rolling ahead shards back to `min(shard_lsns)` and replaying from an external deterministic block log.
+## Try a stock report across two shards
+
+Run this from the repository root. The [client](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-shard/examples/shard_client.rs) starts two temporary TCP servers on loopback. One stores bolts and the other stores nuts.
+
+```sh
+cargo run -p ramdb-shard --example shard_client
+```
+
+The client applies two blocks and calls `get_multi_at` to read both counts at the same log sequence number (LSN).
+
+```text
+Replayed 2 of 2 blocks. At LSN 2: 15 bolts and 28 nuts.
+```
+
+In your own Rust project (Rust 1.96 or later on Unix), run `cargo add ramdb-shard`.
+You can copy [the full example](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-shard/examples/shard_client.rs) into `src/main.rs` and run it with `cargo run`.
+
+## What your application owns
+
+- **The log.** Persist each block in order before calling `commit_block`. The example uses two fixed blocks that it can always reconstruct. A service needs its own durable log.
+- **The writer.** Use one coordinator at a time. `connect_and_recover` takes over as writer, fences the previous coordinator and rolls any ahead shard back to the last common LSN. For read-only access, use `ShardReadPool` at a confirmed LSN. For shard status, use `ramdb_shard::proto::write_request` to send `Request::Probe` over TCP and `read_response` to read the reply.
+- **Replay.** After recovery, skip the first `confirmed_lsn()` blocks in your log and apply the rest before serving reads. At LSN 10, the next block is block 11, stored at `log[10]`. The client uses `connect_and_recover_with_check` to reject shards ahead of its log after fencing the previous writer but before rollback.
+- **An uncertain commit.** If `commit_block` fails, drop the coordinator, reconnect and replay from the log. A shard may have committed even if its reply never arrived.
 
 > **Network trust boundary:** `shardd` speaks an unauthenticated binary TCP protocol (zero external TLS dependencies). Deploy `shardd` only on a **trusted private cluster network** (or behind an authenticating tunnel such as WireGuard or an mTLS proxy).
 
-## Components
-
-- **`shardd` (`ShardServer`, `init_shard`):** standalone TCP daemon wrapping one `ramdb` shard, with durable fencing (`SHARD_META`), exclusive locking (`SHARD_LOCK`), parallel intra-shard apply, and a bounded `ReadView` ring for consistent cross-shard `GetAt`.
-- **`Coordinator` (`ClusterConfig`):** client library that connects to all `N` shards, fences stale coordinators (with an optional pre-truncate recovery check via `connect_and_recover_with_check`), aligns shard heights on startup, fans out per-block `ApplyBlock` in parallel (1 RTT + 1 local `fdatasync` per shard), and serves consistent cross-shard `get_multi_at`.
-- **`ShardReadPool`:** concurrent, thread-safe cross-shard read pool (`new` / `new_fenced`) that pipelines multi-shard `GetAt` / `GetAtFenced` requests across pooled `Probe`-verified connections, transparently reconnects after idle timeouts, and bisects oversized responses above `MAX_FRAME_BYTES`.
-- **`reshard_offline` (`ReshardReport`):** offline `M -> N` scale-out resharding built on `ramdb::SnapshotWriter`, with full read-only verification before publishing the new topology generation.
-
 ## Running `shardd`
 
-Initialize each shard directory explicitly before starting `shardd serve`:
+To try separate processes, build the daemon once with `cargo build -p ramdb-shard --bin shardd`.
+Open three terminals at the repository root. Use fresh directories and unused ports.
+**Only point the example at these disposable shards.** Connecting replaces any active writer and can roll back a shard.
 
-```bash
-# Build binaries
-cargo build --release -p ramdb-shard --bins
+In terminal 1, start shard 0.
 
-# Initialize a 2-shard cluster (cluster_id=1, topology_gen=1, SipHash seeds k0/k1)
-target/release/shardd init /var/lib/ramdb/shard-0 1 0 2 1 111 222
-target/release/shardd init /var/lib/ramdb/shard-1 1 1 2 1 111 222
-
-# Start shard daemons (prints `READY <addr>` once bound and listening)
-target/release/shardd serve /var/lib/ramdb/shard-0 127.0.0.1:7100
-target/release/shardd serve /var/lib/ramdb/shard-1 127.0.0.1:7101
+```sh
+dir=$(mktemp -d)
+target/debug/shardd init "$dir/shard-0" 424242 0 2 1 111 222
+target/debug/shardd serve "$dir/shard-0" 127.0.0.1:7100
 ```
+
+In terminal 2, start shard 1.
+
+```sh
+dir=$(mktemp -d)
+target/debug/shardd init "$dir/shard-1" 424242 1 2 1 111 222
+target/debug/shardd serve "$dir/shard-1" 127.0.0.1:7101
+```
+
+Wait for both servers to print `READY`. In terminal 3, pass the addresses in shard ID order.
+
+```sh
+cargo run -p ramdb-shard --example shard_client -- 127.0.0.1:7100 127.0.0.1:7101
+```
+
+Run the client again. It should replay zero blocks and report the same counts at LSN 2.
+Press Ctrl-C in each server terminal, then remove the temporary directory created there (`$dir`).
 
 CLI syntax:
 
@@ -37,7 +67,16 @@ CLI syntax:
 
 Defaults: `PREFIX_LEN = 0` (full-key hash), `WAL_THRESHOLD_BYTES = 128 MiB`, `RING_CAPACITY = 8` pinned `ReadView`s, and `full_fsync = true` (`F_FULLFSYNC` on macOS; pass `--no-full-fsync` only for macOS benchmarking). If a shard hits a fatal storage or WAL error, `ShardServer` enters an `Unavailable` fail-stop state and `shardd` exits with status `1` for supervisor restart.
 
+## Components
+
+- **`shardd` (`ShardServer`, `init_shard`):** standalone TCP daemon wrapping one `ramdb` shard, with durable fencing (`SHARD_META`), exclusive locking (`SHARD_LOCK`), parallel intra-shard apply, and a bounded `ReadView` ring for consistent cross-shard `GetAt`.
+- **`Coordinator` (`ClusterConfig`):** client library that connects to all `N` shards, fences stale coordinators (with an optional pre-truncate recovery check via `connect_and_recover_with_check`), aligns shard heights on startup, fans out per-block `ApplyBlock` in parallel (1 RTT + 1 local `fdatasync` per shard), and serves consistent cross-shard `get_multi_at`.
+- **`ShardReadPool`:** concurrent, thread-safe cross-shard read pool (`new` / `new_fenced`) that pipelines multi-shard `GetAt` / `GetAtFenced` requests across pooled `Probe`-verified connections, transparently reconnects after idle timeouts, and bisects oversized responses above `MAX_FRAME_BYTES`.
+- **`reshard_offline` (`ReshardReport`):** offline `M -> N` scale-out resharding built on `ramdb::SnapshotWriter`, with full read-only verification before publishing the new topology generation.
+
 ## Protocol & Safety Invariants
+
+The protocol avoids distributed two-phase commit (2PC) by allowing one block in flight and relying on deterministic replay. The coordinator epoch identifies the current writer. The LSN tracks committed blocks.
 
 - **Deterministic partitioning (`PartitionConfig`):** Keyed SipHash-2-4 over the full key (`prefix_len == 0`) or a fixed account prefix (`prefix_len > 0`), with modulo computed in `u64` for identical cross-architecture routing.
 - **Independent intra-shard worker bucketing:** For batches of 512 or more ops (smaller batches apply inline), `ApplyBlock` distributes mutations across local `ramdb::Writer` threads by hashing the full key with the `PartitionConfig` SipHash seeds and mixing all 64 bits through a SplitMix64 finalizer before taking `mixed % workers`. This decorrelates worker assignment from shard routing across all `num_shards` / worker-count combinations while preserving deterministic arrival order for multiple operations on the same key.

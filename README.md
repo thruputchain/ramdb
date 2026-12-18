@@ -24,15 +24,22 @@ Start with the embedded [`ramdb`](crates/ramdb/) crate. It handles the write-ahe
 | A server that batches individual client writes and acknowledges them after commit | [Group commit example](crates/ramdb/examples/group_commit.rs) |
 | A ledger that can audit balances while transfers continue | [Ledger example](crates/ramdb/examples/ledger.rs) |
 | A service that partitions data across several databases in one process | [Sharding example](crates/ramdb/examples/sharded.rs) |
-| A store that splits state across hosts and replays batches from your own log | [`ramdb-shard`](crates/ramdb-shard/README.md) |
+| A stock report across two servers | [Shard client example](crates/ramdb-shard/examples/shard_client.rs) · [`ramdb-shard`](crates/ramdb-shard/README.md) |
 | An application that needs strictly serializable transactions, locally or across shards | [`ramdb-tx`](crates/ramdb-tx/README.md) |
 
 RamDB supports point lookups, overwrites, deletes, and full scans. Choose another store if you need ordered range scans, secondary indexes, or SQL. See [tradeoffs and alternatives](#tradeoffs-and-alternatives).
 
 ## Quick Start
 
+RamDB runs on Unix and requires Rust 1.96 or later. We test on Linux (x86-64 and ARM64) and macOS (ARM64).
+
+```sh
+cargo add ramdb
+```
+
+A shipment updates two stock counts. `sync()` makes both changes durable and publishes them together.
+
 ```rust
-use std::thread;
 use ramdb::{Config, Database};
 
 fn main() -> ramdb::Result<()> {
@@ -41,38 +48,28 @@ fn main() -> ramdb::Result<()> {
     let mut db = Database::open(&dir, Config::default())?;
     let reader = db.reader();
 
-    // Write in parallel across worker threads inside one scoped epoch.
-    let epoch = db.begin_epoch();
-    thread::scope(|s| {
-        for shard in 0..4u64 {
-            let mut writer = epoch.writer();
-            s.spawn(move || {
-                for i in 0..1000u64 {
-                    let k = (shard * 1000 + i).to_le_bytes();
-                    writer.put(&k, b"value").unwrap();
-                }
-            });
-        }
-    });
+    let shipment = db.begin_epoch();
+    shipment.put(b"bolts", b"15")?;
+    shipment.put(b"nuts", b"28")?;
+    assert_eq!(reader.get(b"bolts"), None);
+    let lsn = shipment.sync()?;
 
-    // Uncommitted writes are invisible to `reader` until `sync()` completes.
-    assert_eq!(reader.get(&0u64.to_le_bytes()), None);
+    let report = reader.snapshot();
+    assert_eq!(report.lsn(), lsn);
+    assert_eq!(report.get(b"bolts").unwrap(), b"15");
+    assert_eq!(report.get(b"nuts").unwrap(), b"28");
 
-    let (lsn, snap) = epoch.sync_and_snapshot()?;
-    assert_eq!(lsn, 1);
-
-    // Pin a view of the committed batch.
-    let view = reader.snapshot();
-    assert_eq!(view.lsn(), 1);
-    assert_eq!(view.get(&0u64.to_le_bytes()).as_deref(), Some(b"value".as_slice()));
-
-    let stats = snap.wait()?;
-    println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
     drop(db);
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 ```
+
+- **Epochs and transactions.** Use an epoch when one coordinator decides what to write. If two customers race to reserve the last box, use [`ramdb-tx`](crates/ramdb-tx/README.md) to detect conflicts and retry.
+- **Log sequence number (LSN).** A new database starts at LSN 0. The first `sync()` commits epoch 0 and returns LSN 1. A view at LSN N sees epochs below N.
+- **Snapshots.** `reader.snapshot()` pins a committed view in memory. Drop it when the report is done so RamDB can reclaim old versions. `epoch.sync_and_snapshot()` commits the batch and starts a full snapshot on disk for faster recovery.
+
+See [inventory](crates/ramdb/examples/inventory.rs) for a report that spans a commit and [game server](crates/ramdb/examples/game_server.rs) for parallel writes in one tick.
 
 ## Tradeoffs and Alternatives
 
@@ -119,7 +116,7 @@ RamDB combines RAMCloud’s in-memory storage model with Silo’s epoch-based gr
 
 | Path | Contents |
 | --- | --- |
-| [examples/README.md](examples/README.md) | Runnable examples for `ramdb` and `ramdb-tx` |
+| [examples/README.md](examples/README.md) | Runnable examples for all three crates |
 | [docs/religion.md](docs/religion.md) | Systems beliefs, engineering contract (invariants & boundaries), and open architectural directions |
 | [docs/architecture.md](docs/architecture.md) | Architecture, lock hierarchy, durability & failure contract, segment pool & memory layout, MVCC/GC proof, online snapshots, `ramdb::live`, and `unsafe` audit |
 | [docs/storage-format.md](docs/storage-format.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
