@@ -206,11 +206,14 @@ pub fn sustained_bandwidth(dir: &Path, total: u64, full_fsync: bool) -> io::Resu
 }
 
 /// Pooled seconds per sync with one thread per file, each in a 4 KiB
-/// append + sync loop for `dur`.
+/// append + sync loop for `dur` or `max_samples` appends, whichever ends
+/// first. `max_samples` bounds file growth on tmpfs, where a sync takes a
+/// few microseconds.
 pub fn concurrent_flush(
     dir: &Path,
     files: usize,
     dur: Duration,
+    max_samples: usize,
     full_fsync: bool,
 ) -> io::Result<Vec<f64>> {
     let barrier = Barrier::new(files);
@@ -229,7 +232,7 @@ pub fn concurrent_flush(
                     let mut samples = Vec::new();
                     loop {
                         samples.push(file.timed_write_sync(&buf, full_fsync)?);
-                        if Instant::now() >= end {
+                        if samples.len() >= max_samples || Instant::now() >= end {
                             return Ok(samples);
                         }
                     }
@@ -276,11 +279,20 @@ mod tests {
         assert_eq!(write_sync(&dir, 64 * 1024, 2, false).unwrap().len(), 2);
         assert!(sustained_bandwidth(&dir, 4 << 20, false).unwrap() > 0.0);
         assert!(
-            !concurrent_flush(&dir, 2, Duration::from_millis(50), false)
+            !concurrent_flush(&dir, 2, Duration::from_millis(50), 1000, false)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_flush_stops_at_max_samples() {
+        let dir = std::env::temp_dir().join(format!("storage-probe-cap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let samples = concurrent_flush(&dir, 2, Duration::from_secs(600), 3, false).unwrap();
+        assert_eq!(samples.len(), 6);
         std::fs::remove_dir(&dir).unwrap();
     }
 }

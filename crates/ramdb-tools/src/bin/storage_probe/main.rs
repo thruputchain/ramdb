@@ -61,6 +61,7 @@ struct Params {
     bandwidth_bytes: u64,
     concurrent_files: usize,
     concurrent_dur: Duration,
+    concurrent_max_samples: usize,
     sweep_epochs: usize,
 }
 
@@ -73,6 +74,7 @@ impl Params {
                 bandwidth_bytes: 256 * MIB,
                 concurrent_files: 5,
                 concurrent_dur: Duration::from_millis(500),
+                concurrent_max_samples: 1024,
                 sweep_epochs: 2,
             }
         } else {
@@ -82,6 +84,7 @@ impl Params {
                 bandwidth_bytes: 2 * GIB,
                 concurrent_files: 5,
                 concurrent_dur: Duration::from_secs(2),
+                concurrent_max_samples: 4096,
                 sweep_epochs: 5,
             }
         }
@@ -265,13 +268,20 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
     };
 
     eprintln!(
-        "phase 4/5: concurrent flush, {} files for {:.1} s",
+        "phase 4/5: concurrent flush, {} files for up to {:.1} s or {} syncs each",
         p.concurrent_files,
-        p.concurrent_dur.as_secs_f64()
+        p.concurrent_dur.as_secs_f64(),
+        p.concurrent_max_samples
     );
     let mut conc = phase(
         "concurrent flush",
-        device::concurrent_flush(dir, p.concurrent_files, p.concurrent_dur, ff),
+        device::concurrent_flush(
+            dir,
+            p.concurrent_files,
+            p.concurrent_dur,
+            p.concurrent_max_samples,
+            ff,
+        ),
     )?;
     let conc_p50 = percentile(&mut conc, 50.0);
     let conc_p99 = percentile(&mut conc, 99.0);
