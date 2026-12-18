@@ -627,6 +627,17 @@ pub(crate) mod trace {
         events: Vec<TraceEvent>,
     }
 
+    impl TraceState {
+        /// Forget the OS identity of a file that left the trace directory. The OS can give its
+        /// inode number to an unrelated file at once (ext4 does), and that file's I/O must not
+        /// be recorded here. Keep the key if a newer trace file already owns it.
+        fn forget_unlinked(&mut self, (os_key, sim_ino): (OsFileKey, SimInode)) {
+            if self.active_inodes.get(&os_key) == Some(&sim_ino) {
+                self.active_inodes.remove(&os_key);
+            }
+        }
+    }
+
     static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
     static STATE: Mutex<Option<TraceState>> = Mutex::new(None);
 
@@ -851,8 +862,12 @@ pub(crate) mod trace {
         else {
             return;
         };
-        if let Some(entry) = st.live_dir.remove(&from_name) {
-            st.live_dir.insert(to_name.clone(), entry);
+        let replaced = match st.live_dir.remove(&from_name) {
+            Some(entry) => st.live_dir.insert(to_name.clone(), entry),
+            None => st.live_dir.remove(&to_name),
+        };
+        if let Some(entry) = replaced {
+            st.forget_unlinked(entry);
         }
         st.events.push(TraceEvent::Rename {
             from: from_name,
@@ -871,7 +886,9 @@ pub(crate) mod trace {
         let Some(name) = dir_entry_name(&st.dir, path) else {
             return;
         };
-        st.live_dir.remove(&name);
+        if let Some(entry) = st.live_dir.remove(&name) {
+            st.forget_unlinked(entry);
+        }
         st.events.push(TraceEvent::Unlink { name });
     }
 
@@ -933,5 +950,61 @@ mod tests {
         let expected: Vec<u8> = slices.iter().flat_map(|s| s.iter().copied()).collect();
         assert_eq!(got, expected);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn trace_ignores_untracked_file_that_reuses_an_unlinked_inode() {
+        use trace::TraceEvent;
+
+        // A hard link outside the trace directory keeps the unlinked file's `(st_dev, st_ino)`,
+        // like an unrelated new file that reuses its inode number.
+        let root =
+            std::env::temp_dir().join(format!("ramdb-os-trace-reuse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let guard = trace::TraceGuard::start(&root.join("db"));
+
+        let traced = root.join("db").join("3.log");
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&traced)
+            .unwrap();
+        trace_file_created(&traced, &f);
+        write_all_vectored(&f, &[b"traced"]).unwrap();
+        drop(f);
+
+        let foreign = root.join("foreign.log");
+        fs::hard_link(&traced, &foreign).unwrap();
+        remove_file(&traced).unwrap();
+
+        let g = OpenOptions::new().write(true).open(&foreign).unwrap();
+        write_all_vectored(&g, &[b"foreign"]).unwrap();
+        set_len(&g, 3).unwrap();
+        sync_file(&g, false).unwrap();
+        drop(g);
+
+        let events = guard.finish();
+        let unlink_at = events
+            .iter()
+            .position(|e| matches!(e, TraceEvent::Unlink { name } if name == "3.log"))
+            .expect("unlink of 3.log recorded");
+        let leaked: Vec<&TraceEvent> = events[unlink_at..]
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    TraceEvent::Write { .. }
+                        | TraceEvent::Truncate { .. }
+                        | TraceEvent::SyncFile { .. }
+                )
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "I/O on an untracked file was recorded against an unlinked trace file: {leaked:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
