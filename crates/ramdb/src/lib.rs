@@ -127,8 +127,9 @@ pub struct Config {
     /// put phase. Applies to every chunk the WAL thread writes before the commit frame, including
     /// the 256 KiB chunks sealed when `wal_write_ahead_bytes` is 0. Durability still comes from
     /// the commit's `fdatasync`. The call can block the WAL thread while the device queue is
-    /// full, which slows producers once write-ahead backpressure applies. No effect on other
-    /// platforms. 0 disables.
+    /// full, which slows producers once write-ahead backpressure applies. Any error from the call
+    /// poisons the WAL like a write error, including `ENOSYS`/`EPERM` from a sandbox that denies
+    /// it: set 0 there. No effect on other platforms. 0 disables.
     pub wal_writeback_bytes: usize,
     /// Collect detailed per-phase timing breakdown in `SyncStats`.
     pub collect_sync_stats: bool,
