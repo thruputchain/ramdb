@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use ramdb::crc32c::crc32c;
 
-const META_MAGIC: [u8; 8] = *b"RSHARD\x01\0";
-const META_SIZE: usize = 64;
+const META_MAGIC: [u8; 8] = *b"RSHARD\x02\0";
+const META_SIZE: usize = 72;
 
 /// Deterministic key-to-shard routing configuration.
 ///
@@ -77,11 +77,21 @@ pub struct ShardMeta {
     pub partition: PartitionConfig,
     /// Highest durably fenced coordinator epoch observed by this shard (`0` before first Hello).
     pub coordinator_epoch: u64,
+    /// Opaque coordinator owner identifier of the last session that mutated shard history
+    /// (`ApplyBlock` or `Truncate`), or `None` before any write/truncate has occurred.
+    ///
+    /// Persisted durably before the first history-changing operation of a session takes effect
+    /// (read-only `Probe`/`Hello` never overwrites it), allowing persistent coordinators such as
+    /// `ramdb-tx` to distinguish harmless read-only probes/connects and retries of their own
+    /// interrupted `Hello` from foreign writes or truncations.
+    pub last_writer_id: Option<u64>,
 }
 
 impl ShardMeta {
     pub const FILENAME: &'static str = "SHARD_META";
+    pub const ENCODED_SIZE: usize = META_SIZE;
     const TMP_FILENAME: &'static str = "__SHARD_META.tmp";
+    const FLAG_HAS_LAST_WRITER: u8 = 1 << 0;
 
     pub fn encode(&self) -> [u8; META_SIZE] {
         let mut buf = [0u8; META_SIZE];
@@ -93,10 +103,19 @@ impl ShardMeta {
         buf[32..40].copy_from_slice(&self.partition.seed_k0.to_le_bytes());
         buf[40..48].copy_from_slice(&self.partition.seed_k1.to_le_bytes());
         buf[48..50].copy_from_slice(&self.partition.prefix_len.to_le_bytes());
-        // bytes 50..52 reserved 0
+        match self.last_writer_id {
+            Some(id) => {
+                buf[50] = Self::FLAG_HAS_LAST_WRITER;
+                buf[60..68].copy_from_slice(&id.to_le_bytes());
+            }
+            None => {
+                buf[50] = 0;
+            }
+        }
+        // byte 51 reserved 0
         buf[52..60].copy_from_slice(&self.coordinator_epoch.to_le_bytes());
-        let crc = crc32c(&buf[0..60]);
-        buf[60..64].copy_from_slice(&crc.to_le_bytes());
+        let crc = crc32c(&buf[0..68]);
+        buf[68..72].copy_from_slice(&crc.to_le_bytes());
         buf
     }
 
@@ -107,14 +126,14 @@ impl ShardMeta {
                 "invalid SHARD_META magic",
             ));
         }
-        if buf[50..52] != [0, 0] {
+        if buf[51] != 0 || (buf[50] & !Self::FLAG_HAS_LAST_WRITER) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "non-zero reserved bytes in SHARD_META",
+                "invalid flags or reserved bytes in SHARD_META",
             ));
         }
-        let want_crc = u32::from_le_bytes(buf[60..64].try_into().unwrap());
-        let got_crc = crc32c(&buf[0..60]);
+        let want_crc = u32::from_le_bytes(buf[68..72].try_into().unwrap());
+        let got_crc = crc32c(&buf[0..68]);
         if want_crc != got_crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -129,6 +148,18 @@ impl ShardMeta {
                 format!("invalid shard_id={shard_id} for num_shards={num_shards}"),
             ));
         }
+        let raw_writer_id = u64::from_le_bytes(buf[60..68].try_into().unwrap());
+        let last_writer_id = if (buf[50] & Self::FLAG_HAS_LAST_WRITER) != 0 {
+            Some(raw_writer_id)
+        } else {
+            if raw_writer_id != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-zero last_writer_id without FLAG_HAS_LAST_WRITER in SHARD_META",
+                ));
+            }
+            None
+        };
         Ok(Self {
             cluster_id: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
             shard_id,
@@ -140,6 +171,7 @@ impl ShardMeta {
                 prefix_len: u16::from_le_bytes(buf[48..50].try_into().unwrap()),
             },
             coordinator_epoch: u64::from_le_bytes(buf[52..60].try_into().unwrap()),
+            last_writer_id,
         })
     }
 
@@ -434,8 +466,8 @@ impl SipHasher24 {
 
     fn finish(mut self) -> u64 {
         let mut last = ((self.total_len as u64) & 0xff) << 56;
-        for i in 0..self.tail_len {
-            last |= (self.tail[i] as u64) << (i * 8);
+        for (i, &b) in self.tail[..self.tail_len].iter().enumerate() {
+            last |= (b as u64) << (i * 8);
         }
         self.compress(last);
         self.v2 ^= 0xff;

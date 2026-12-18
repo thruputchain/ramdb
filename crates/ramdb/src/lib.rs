@@ -77,6 +77,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 pub use error::{Error, Result};
 pub use format::DEFAULT_MAX_ITEM_BYTES;
@@ -94,6 +95,8 @@ const DEFAULT_WAL_FILE_THRESHOLD: u64 = 128 * 1024 * 1024;
 const WAL_CLEANUP_RATIO: u64 = 4;
 const PARALLEL_APPLY_MIN_OPS: usize = 64;
 const MAX_APPLY_WORKERS: usize = 32;
+const GC_OOM_RETRY_INITIAL: Duration = Duration::from_millis(50);
+const GC_OOM_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// Configuration for opening a `Database`.
 #[derive(Clone, Debug)]
@@ -238,6 +241,8 @@ struct BgState {
     cleanup_requested: bool,
     force_cleanup_requested: bool,
     gc_requested: bool,
+    #[cfg(test)]
+    gc_paused: bool,
     stop: bool,
 }
 
@@ -255,6 +260,9 @@ impl RetentionState {
         }
     }
 }
+
+#[cfg(test)]
+type SnapshotGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
 
 pub(crate) struct Inner {
     dir: PathBuf,
@@ -295,6 +303,8 @@ pub(crate) struct Inner {
     /// Serializes obsolete WAL/snapshot cleanup and `oldest_recoverable_lsn` updates between
     /// the snapshot thread and `ramdb-bg`.
     cleanup_mu: Mutex<()>,
+    #[cfg(test)]
+    snapshot_gate: Mutex<Option<SnapshotGate>>,
 }
 
 impl Inner {
@@ -400,7 +410,13 @@ impl Inner {
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
 
-        shard.put(tag, key, val, write_lsn, fast_gc_safe);
+        // Segment headroom is reserved inside `shard.put` after the WAL append. This is safe
+        // only because `Error::NoMemory` leaves the shard table untouched and we immediately
+        // poison the epoch (`epoch_poisoned = true`) so the uncommitted WAL epoch can never commit.
+        if let Err(e) = shard.put(tag, key, val, write_lsn, fast_gc_safe) {
+            self.epoch_poisoned.store(true, Ordering::Release);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -418,7 +434,12 @@ impl Inner {
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
 
-        shard.remove(key, write_lsn, fast_gc_safe);
+        // Same post-WAL reservation invariant as `put_internal`: OOM leaves the shard intact
+        // and poisons the epoch so the uncommitted WAL record can never commit.
+        if let Err(e) = shard.remove(key, write_lsn, fast_gc_safe) {
+            self.epoch_poisoned.store(true, Ordering::Release);
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -978,6 +999,8 @@ impl Database {
                 cleanup_requested: false,
                 force_cleanup_requested: false,
                 gc_requested: false,
+                #[cfg(test)]
+                gc_paused: false,
                 stop: false,
             }),
             Condvar::new(),
@@ -1050,6 +1073,8 @@ impl Database {
             bg_wakeup: Arc::clone(&bg_wakeup),
             gc_sweep_mu: Mutex::new(()),
             cleanup_mu: Mutex::new(()),
+            #[cfg(test)]
+            snapshot_gate: Mutex::new(None),
         });
 
         let bg_inner = Arc::clone(&inner);
@@ -1204,9 +1229,11 @@ impl Database {
     /// If `f` returns `Err` or unwinds after at least one mutation from this call entered the
     /// WAL/map, the [`Database`] is permanently poisoned (`Error::Poisoned`) so partial writes
     /// can never commit under a later LSN: committed [`Reader`] and [`ReadView`] handles never
-    /// observe those partial writes, while `Database::get*` and [`live::LatestReader`] reflect
-    /// in-memory state until the handle is dropped and reopened. If `f` fails or unwinds before
-    /// mutating anything, the database is not poisoned.
+    /// observe those partial writes, while `Database::get*` and any [`live::LatestReader`]
+    /// created from this [`Database`] remain bound to its in-memory map until dropped. Drop the
+    /// poisoned [`Database`] and all reader handles created from it before reopening and creating
+    /// fresh handles. If `f` fails or unwinds before mutating anything, the database is not
+    /// poisoned.
     pub fn apply_parallel<R>(
         &mut self,
         f: impl FnOnce(&live::ParallelWriter<'_>) -> Result<R>,
@@ -1257,17 +1284,32 @@ impl Database {
     /// nondeterministic (though in-memory state and WAL replay always agree).
     ///
     /// All worker threads are joined before this method returns, including on error or panic.
-    /// If an error or panic occurs after at least one mutation from this batch has entered the
-    /// WAL/map, the [`Database`] is permanently poisoned (`Error::Poisoned`) so partial batch
-    /// writes can never commit under a later LSN. If an error occurs before any mutation from
-    /// this batch is applied, the database is not poisoned.
+    /// All operation keys and sizes are validated before any mutation is applied, so invalid
+    /// input (`Error::InvalidArgument`, `Error::TooBig`) returns an error without mutating or
+    /// poisoning the database. If an I/O, out-of-memory, or panic failure occurs after at least
+    /// one mutation from this batch has entered the WAL/map, the [`Database`] is permanently
+    /// poisoned (`Error::Poisoned`) so partial batch writes can never commit under a later LSN.
     pub fn apply_partitions(&mut self, partitions: &[&[live::PartitionOp<'_>]]) -> Result<()> {
+        self.reap_forgotten_epoch();
+        self.inner.check_not_poisoned()?;
+        self.inner.wal.check_poisoned()?;
+
         let mut non_empty_count = 0usize;
         let mut total_ops = 0usize;
         for part in partitions {
             if !part.is_empty() {
                 non_empty_count += 1;
                 total_ops = total_ops.saturating_add(part.len());
+                for op in *part {
+                    match *op {
+                        live::PartitionOp::Put { key, value, .. } => {
+                            self.inner.validate_key_val(key, value)?;
+                        }
+                        live::PartitionOp::Remove { key } => {
+                            self.inner.validate_key(key)?;
+                        }
+                    }
+                }
             }
         }
 
@@ -1460,6 +1502,16 @@ impl Database {
                     slot: Arc::clone(&thread_slot),
                     finished: false,
                 };
+                #[cfg(test)]
+                if let Some(gate) = thread_inner.snapshot_gate.lock().unwrap().clone() {
+                    let (mu, cv) = &*gate;
+                    let mut st = mu.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
                 let res = write_snapshot_from_view(
                     &thread_inner.dir,
                     &thread_inner.map,
@@ -1566,7 +1618,10 @@ impl Database {
     pub fn collect_garbage(&self) -> usize {
         let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
         let (gc_committed, active_views) = self.inner.tracker.gc_watermark();
-        self.inner.map.gc_dirty_shards(gc_committed, &active_views)
+        self.inner
+            .map
+            .gc_dirty_shards(gc_committed, &active_views)
+            .0
     }
 
     /// Set or clear the minimum LSN that background and post-snapshot cleanup must keep
@@ -1623,6 +1678,33 @@ impl Database {
     pub(crate) fn checked_out_segments(&self) -> usize {
         self.inner.map.arena_stats().0
     }
+
+    #[cfg(test)]
+    pub(crate) fn oom_skipped_victims(&self) -> u64 {
+        self.inner.map.oom_skipped_victims()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_segment_alloc(&self, fail: bool) {
+        self.inner.map.segment_pool().set_fail_alloc(fail);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bg_gc_paused(&self, paused: bool) {
+        let (mu, cv) = &*self.inner.bg_wakeup;
+        {
+            let mut st = mu.lock().unwrap();
+            st.gc_paused = paused;
+            if !paused {
+                cv.notify_one();
+            }
+        }
+        if paused {
+            // Wait for any in-flight background GC sweep to finish so the caller observes a
+            // quiesced `ramdb-bg` thread.
+            let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
+        }
+    }
 }
 
 impl Drop for Database {
@@ -1647,31 +1729,73 @@ impl Drop for Database {
     }
 }
 
+#[inline]
+fn gc_paused(st: &BgState) -> bool {
+    #[cfg(test)]
+    {
+        st.gc_paused
+    }
+    #[cfg(not(test))]
+    {
+        let _ = st;
+        false
+    }
+}
+
 fn background_loop(inner: Arc<Inner>) {
     let (mu, cv) = &*inner.bg_wakeup;
+    let mut gc_retry_delay: Option<Duration> = None;
+    let mut gc_retry_at: Option<Instant> = None;
     loop {
         let (should_cleanup, force_cleanup, should_gc);
         {
             let mut st = mu.lock().unwrap();
-            while !st.cleanup_requested
-                && !st.force_cleanup_requested
-                && !st.gc_requested
-                && !st.stop
-            {
-                st = cv.wait(st).unwrap();
+            loop {
+                if st.stop {
+                    return;
+                }
+                let paused = gc_paused(&st);
+                let retry_due = !paused && gc_retry_at.is_some_and(|at| Instant::now() >= at);
+                if st.cleanup_requested
+                    || st.force_cleanup_requested
+                    || (!paused && st.gc_requested)
+                    || retry_due
+                {
+                    should_cleanup = std::mem::replace(&mut st.cleanup_requested, false);
+                    force_cleanup = std::mem::replace(&mut st.force_cleanup_requested, false);
+                    should_gc = !paused && (st.gc_requested || retry_due);
+                    if should_gc {
+                        st.gc_requested = false;
+                    }
+                    break;
+                }
+                if !paused && let Some(at) = gc_retry_at {
+                    let rem = at.saturating_duration_since(Instant::now());
+                    let (next_st, _) = cv.wait_timeout(st, rem).unwrap();
+                    st = next_st;
+                } else {
+                    st = cv.wait(st).unwrap();
+                }
             }
-            if st.stop {
-                return;
-            }
-            should_cleanup = std::mem::replace(&mut st.cleanup_requested, false);
-            force_cleanup = std::mem::replace(&mut st.force_cleanup_requested, false);
-            should_gc = std::mem::replace(&mut st.gc_requested, false);
         }
 
         if should_gc {
-            let _sweep = inner.gc_sweep_mu.lock().unwrap();
-            let (gc_committed, active_views) = inner.tracker.gc_watermark();
-            let _ = inner.map.gc_dirty_shards(gc_committed, &active_views);
+            let hit_oom = {
+                let _sweep = inner.gc_sweep_mu.lock().unwrap();
+                let (gc_committed, active_views) = inner.tracker.gc_watermark();
+                inner.map.gc_dirty_shards(gc_committed, &active_views).1
+            };
+            if hit_oom {
+                let delay = match gc_retry_delay {
+                    None => GC_OOM_RETRY_INITIAL,
+                    Some(prev) => prev.saturating_mul(2).min(GC_OOM_RETRY_MAX),
+                };
+                gc_retry_delay = Some(delay);
+                gc_retry_at = Some(Instant::now() + delay);
+            } else {
+                gc_retry_delay = None;
+                gc_retry_at = None;
+            }
         }
 
         if force_cleanup {
@@ -1682,5 +1806,302 @@ fn background_loop(inner: Arc<Inner>) {
                 inner.cleanup_and_refresh_oldest();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ramdb_unit_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn segment_alloc_failure_returns_no_memory_poisons_db_and_preserves_readers() {
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = temp_dir("seg_alloc_oom");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 16,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        db.put(b"k1", b"committed-v1").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+
+        let reader = db.reader();
+        let view = db.snapshot();
+        let latest = db.latest_reader();
+
+        // Inject segment allocation failure; fill the single shard's active 64 KiB head until
+        // rollover requires a fresh segment.
+        db.set_fail_segment_alloc(true);
+        let chunk = vec![0xABu8; 8 * 1024];
+        let mut hit_oom = false;
+        for i in 0..32u32 {
+            let key = format!("fill-{i}");
+            match db.put(key.as_bytes(), &chunk) {
+                Ok(()) => {}
+                Err(Error::NoMemory) => {
+                    hit_oom = true;
+                    break;
+                }
+                Err(other) => panic!("expected Error::NoMemory, got {other:?}"),
+            }
+        }
+        assert!(
+            hit_oom,
+            "expected put to fail with Error::NoMemory on segment rollover"
+        );
+
+        // Readers on the exact same shard keep working (shard RwLock was NOT poisoned).
+        assert_eq!(
+            reader.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+        assert_eq!(view.get(b"k1").as_deref(), Some(b"committed-v1".as_slice()));
+        assert_eq!(
+            latest.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+        assert_eq!(db.get(b"k1").as_deref(), Some(b"committed-v1".as_slice()));
+
+        // Database is permanently poisoned (fail-stop) even if allocation later recovers.
+        db.set_fail_segment_alloc(false);
+        assert!(matches!(db.put(b"k2", b"v2"), Err(Error::Poisoned)));
+        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+
+        drop(latest);
+        drop(view);
+        drop(reader);
+        drop(db);
+
+        // Reopen cleanly recovers committed LSN 1 without the uncommitted epoch.
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        assert_eq!(
+            reopened.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+        assert_eq!(reopened.get(b"fill-0"), None);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_gc_survives_segment_alloc_failure_and_retries_later() {
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = temp_dir("gc_oom_retry");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 256,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        // Park `ramdb-bg` GC so GC only runs via explicit `collect_garbage()` calls, avoiding
+        // any scheduling race between `sync()` wakeups and OOM arming.
+        db.set_bg_gc_paused(true);
+
+        // Fill ~16 segments (~1 MiB) with 4 KiB values across 240 keys.
+        let val = vec![0x55u8; 4096];
+        for i in 0..240u32 {
+            db.put(format!("k-{i:03}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+
+        // Pin a view while deleting 75% of keys so the 60 surviving keys (~240 KiB, spanning
+        // multiple segments) plus dead tombstones/history force survivor-segment allocations
+        // when GC runs after unpinning.
+        let pin = db.snapshot();
+        for i in 0..240u32 {
+            if i % 4 != 0 {
+                db.remove(format!("k-{i:03}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+
+        db.set_fail_segment_alloc(true);
+        drop(pin);
+        let _ = db.collect_garbage();
+
+        // Under OOM: GC must not panic, must skip at least one fragmented victim, and must leave
+        // readers returning exact committed values.
+        let skipped_under_oom = db.oom_skipped_victims();
+        assert!(
+            skipped_under_oom > 0,
+            "expected cleaner to skip at least one fragmented victim under OOM"
+        );
+        let reader = db.reader();
+        for i in 0..240u32 {
+            let k = format!("k-{i:03}");
+            if i % 4 == 0 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+        let segs_before = db.checked_out_segments();
+
+        // Restore allocation: GC retry must reclaim segments without further OOM skips, and GC
+        // OOM must not have poisoned the database for subsequent writes.
+        db.set_fail_segment_alloc(false);
+        let _ = db.collect_garbage();
+        let segs_after = db.checked_out_segments();
+        assert!(
+            segs_after < segs_before,
+            "expected GC retry to reclaim segments (before={segs_before}, after={segs_after})"
+        );
+        assert_eq!(
+            db.oom_skipped_victims(),
+            skipped_under_oom,
+            "retry after clearing OOM should not skip additional victims"
+        );
+
+        db.put(b"post-oom", b"ok").unwrap();
+        db.sync().unwrap();
+        assert_eq!(reader.get(b"post-oom").as_deref(), Some(b"ok".as_slice()));
+
+        for i in 0..240u32 {
+            let k = format!("k-{i:03}");
+            if i % 4 == 0 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_gc_schedules_retry_after_oom_without_new_activity() {
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = temp_dir("gc_oom_bg_retry");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 256,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        db.set_bg_gc_paused(true);
+
+        let val = vec![0x55u8; 4096];
+        for i in 0..240u32 {
+            db.put(format!("k-{i:03}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+
+        let pin = db.snapshot();
+        for i in 0..240u32 {
+            if i % 4 != 0 {
+                db.remove(format!("k-{i:03}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+
+        // Arm OOM, release the view, and unpause `ramdb-bg` so the background thread runs GC
+        // under OOM and arms its backoff retry timer.
+        db.set_fail_segment_alloc(true);
+        drop(pin);
+        db.set_bg_gc_paused(false);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.oom_skipped_victims() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ramdb-bg to hit OOM"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Hold `gc_sweep_mu` after the first OOM sweep finishes so `segs_before` is captured
+        // and OOM is cleared atomically with respect to the next scheduled retry sweep.
+        let segs_before = {
+            let _sweep = db.inner.gc_sweep_mu.lock().unwrap();
+            let segs = db.checked_out_segments();
+            db.set_fail_segment_alloc(false);
+            segs
+        };
+
+        // Perform NO new writes, view drops, or manual `collect_garbage()` calls: `ramdb-bg`
+        // must automatically wake on its backoff timer and reclaim segments.
+        let retry_deadline = Instant::now() + Duration::from_secs(5);
+        while db.checked_out_segments() >= segs_before {
+            assert!(
+                Instant::now() < retry_deadline,
+                "ramdb-bg failed to retry GC automatically after OOM cleared (segs={})",
+                db.checked_out_segments()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let reader = db.reader();
+        for i in 0..240u32 {
+            let k = format!("k-{i:03}");
+            if i % 4 == 0 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_sync_and_snapshot_returns_busy_deterministically() {
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = temp_dir("snap_busy_gate");
+        let cfg = Config::default();
+        let mut db = Database::open(&dir, cfg).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        *db.inner.snapshot_gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+        let (snap_lsn, handle) = db.sync_and_snapshot().unwrap();
+        assert_eq!(snap_lsn, 1);
+
+        // Wait until the snapshot thread is guaranteed to be running and paused inside the gate.
+        {
+            let (mu, cv) = &*gate;
+            let mut st = mu.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+
+        // Overlapping sync_and_snapshot must still commit its epoch and report Error::Busy.
+        db.put(b"k2", b"v2").unwrap();
+        let (busy_lsn, busy_handle) = db.sync_and_snapshot().unwrap();
+        assert_eq!(busy_lsn, 2);
+        assert!(matches!(busy_handle.wait(), Err(Error::Busy)));
+
+        // Release the first snapshot and verify it completes cleanly at LSN 1.
+        {
+            let (mu, cv) = &*gate;
+            let mut st = mu.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        let stats = handle.wait().unwrap();
+        assert_eq!(stats.end_lsn, 1);
+        assert_eq!(stats.items, 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

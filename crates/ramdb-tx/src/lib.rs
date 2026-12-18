@@ -46,7 +46,9 @@ use crate::overlay::OverlaySnapshot;
 use crate::sharded::ShardedBackend;
 
 pub use crate::error::{Result, TxError};
-pub use crate::sharded::{DEFAULT_MAX_INFLIGHT_EPOCHS, ShardedTxConfig};
+pub use crate::sharded::{
+    DEFAULT_MAX_INFLIGHT_EPOCHS, MAX_READ_POOL_CONNS_PER_SHARD, ShardedTxConfig,
+};
 
 /// Configuration for [`TxEngine`].
 #[derive(Clone, Debug)]
@@ -507,9 +509,16 @@ impl TxEngine {
     /// Open a disaggregated transaction engine backed by a `ramdb-shard` cluster and a local
     /// TC durable redo log in `tc_wal_dir`.
     ///
-    /// Recovery fences all shards, checks TC redo log bounds strictly before any shard is
-    /// truncated, and deterministically replays any epochs logged in `tc_wal_dir` beyond the
-    /// cluster's common LSN before accepting new transactions.
+    /// Recovery checks shard `max_item_bytes`, probed heights, and `SHARD_META.last_writer_id` on
+    /// read-only `Probe` before sending `Hello`, then fences all shards, re-checks exact post-`Hello`
+    /// bounds and `last_writer_id` strictly before any shard is truncated, and deterministically
+    /// replays any epochs logged in `tc_wal_dir` beyond the cluster's common LSN before accepting
+    /// new transactions.
+    ///
+    /// Operator actions that only read (`Probe`, `ShardReadPool`, or a read-only
+    /// `Coordinator::connect_and_recover` that executes neither `Truncate` nor `ApplyBlock`) do not
+    /// modify `last_writer_id` and leave the TC free to reopen. Any foreign `ApplyBlock` or
+    /// `Truncate` modifies `last_writer_id` and causes this TC's reopen to fail closed.
     ///
     /// By default (`ShardedTxConfig::max_inflight_epochs == 0`), commits wait synchronously for
     /// shard confirmation and reads are shard-fenced. Setting `max_inflight_epochs > 0` enables
@@ -580,7 +589,8 @@ impl TxEngine {
     }
 
     /// Execute `f` inside a strictly serializable transaction, automatically retrying on
-    /// [`TxError::Conflict`] or [`TxError::SnapshotExpired`] up to [`TxConfig::max_retries`].
+    /// [`TxError::Conflict`], [`TxError::SnapshotExpired`], or [`TxError::Overloaded`] up to
+    /// [`TxConfig::max_retries`].
     ///
     /// Because `f` may execute more than once, it must not perform irreversible external side
     /// effects before `transact` returns `Ok`.

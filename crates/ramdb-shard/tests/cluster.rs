@@ -10,12 +10,12 @@ use std::time::Duration;
 use ramdb::{Config, SnapshotWriter};
 use ramdb_shard::meta::ShardRootLock;
 use ramdb_shard::proto::{
-    ErrorCode, Request, Response, ShardStatus, read_request, read_response, write_request,
-    write_response,
+    ErrorCode, MAX_FRAME_BYTES, MAX_GET_AT_KEYS, Request, Response, ShardStatus, read_request,
+    read_response, write_request, write_response,
 };
 use ramdb_shard::{
-    ClusterConfig, Coordinator, PartitionConfig, ShardMeta, ShardServer, WriteOp, init_shard,
-    reshard_offline,
+    ClusterConfig, Coordinator, PartitionConfig, ReadAtError, ShardMeta, ShardReadPool,
+    ShardServer, WriteOp, init_shard, reshard_offline,
 };
 
 struct TempDir(PathBuf);
@@ -73,6 +73,7 @@ fn init_cluster(root: &Path, n: u32, topo_gen: u64, part: PartitionConfig) -> Ve
                 topology_gen: topo_gen,
                 partition: part,
                 coordinator_epoch: 0,
+                last_writer_id: None,
             },
             db_cfg(),
         )
@@ -137,6 +138,7 @@ fn coordinator_fencing_persists_across_restart_and_rejects_zombie_and_equal_epoc
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 1,
+            coordinator_id: 0,
         },
     );
     assert!(matches!(
@@ -180,6 +182,7 @@ fn coordinator_fencing_persists_across_restart_and_rejects_zombie_and_equal_epoc
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 2,
+            coordinator_id: 0,
         },
     );
     assert!(matches!(
@@ -225,6 +228,7 @@ fn invalid_apply_block_does_not_contaminate_subsequent_commits() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 1,
+            coordinator_id: 0,
         },
     )
     .unwrap();
@@ -340,6 +344,7 @@ fn partial_commit_with_snapshot_rolls_back_and_skew_gt_1_refuses() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 2,
+            coordinator_id: 0,
         },
     )
     .unwrap();
@@ -386,6 +391,7 @@ fn partial_commit_with_snapshot_rolls_back_and_skew_gt_1_refuses() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 4,
+            coordinator_id: 0,
         },
     )
     .unwrap();
@@ -579,6 +585,7 @@ fn poisoned_connection_fails_fast_after_read_timeout() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
+            last_writer_id: None,
         };
         let mut epoch = 0u64;
         while let Ok(Some(req)) = read_request(&mut r) {
@@ -591,6 +598,7 @@ fn poisoned_connection_fails_fast_after_read_timeout() {
                     current_lsn: 1,
                     oldest_recoverable_lsn: 0,
                     max_snapshot_end_lsn: 0,
+                    max_item_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES as u32,
                 }),
                 Request::Hello {
                     coordinator_epoch, ..
@@ -604,6 +612,7 @@ fn poisoned_connection_fails_fast_after_read_timeout() {
                         current_lsn: 1,
                         oldest_recoverable_lsn: 0,
                         max_snapshot_end_lsn: 0,
+                        max_item_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES as u32,
                     })
                 }
                 Request::GetAt { .. } => {
@@ -696,6 +705,7 @@ fn concurrent_get_at_drains_cleanly_during_truncate() {
                 topology_gen: 0,
                 partition: PART,
                 coordinator_epoch: 2,
+                coordinator_id: 0,
             },
         )
         .unwrap();
@@ -854,6 +864,7 @@ fn refuses_interrupted_reshard_and_enforces_shard_root_lock_and_path_checks() {
                 topology_gen: 0,
                 partition: PART,
                 coordinator_epoch: 0,
+                last_writer_id: None,
             },
             db_cfg(),
         )
@@ -869,6 +880,7 @@ fn refuses_interrupted_reshard_and_enforces_shard_root_lock_and_path_checks() {
                 topology_gen: 0,
                 partition: PART,
                 coordinator_epoch: 0,
+                last_writer_id: None,
             },
             db_cfg(),
         )
@@ -1032,6 +1044,7 @@ fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
         topology_gen: 0,
         partition: PART,
         coordinator_epoch: 0,
+        last_writer_id: None,
     };
     init_shard(&s0, meta, db_cfg()).unwrap();
 
@@ -1060,6 +1073,7 @@ fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
                     topology_gen: 0,
                     partition: PART,
                     coordinator_epoch: bad_epoch,
+                    coordinator_id: 0,
                 },
             )
             .unwrap();
@@ -1253,6 +1267,7 @@ fn wiped_shard_db_fails_loudly_and_interrupted_truncate_to_zero_recovers() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
+            last_writer_id: None,
         },
         db_cfg(),
     )
@@ -1368,6 +1383,7 @@ fn active_writer_mid_frame_timeout_closes_instead_of_desyncing() {
         topology_gen: 0,
         partition: PART,
         coordinator_epoch: epoch,
+        coordinator_id: 0,
     };
 
     // 1. Quiet active writer across > idle timeout (0 bytes sent) MUST remain alive.
@@ -1626,6 +1642,7 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
+            last_writer_id: None,
         },
         cfg.clone(),
     )
@@ -1670,13 +1687,41 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
         2
     );
 
-    // 22 * 3 MiB = 66 MiB > MAX_FRAME_BYTES (64 MiB): server must reject with ErrorCode::Invalid,
-    // clear/trim its response buffer, and decrement in_flight_reads.
+    // 22 * 3 MiB = 66 MiB > MAX_FRAME_BYTES (64 MiB):
+    // 1) A raw GetAt request must receive ErrorCode::ResponseTooLarge (cleaning up resp_buf and
+    //    decrementing in_flight_reads).
     let too_many_big: Vec<Vec<u8>> = vec![b"big".to_vec(); 22];
-    let err = coord.get_multi_at(2, &too_many_big).unwrap_err();
+    {
+        let raw_stream = TcpStream::connect(addr).unwrap();
+        raw_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut r = BufReader::new(raw_stream.try_clone().unwrap());
+        let mut w = BufWriter::new(raw_stream);
+        write_request(
+            &mut w,
+            &Request::GetAt {
+                lsn: 2,
+                keys: too_many_big.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_response(&mut r).unwrap(),
+            Response::Err {
+                code: ErrorCode::ResponseTooLarge,
+                ..
+            }
+        ));
+    }
+
+    // 2) Coordinator::get_multi_at automatically bisects on ResponseTooLarge and returns all 22.
+    let bisected = coord.get_multi_at(2, &too_many_big).unwrap();
+    assert_eq!(bisected.len(), 22);
     assert!(
-        err.to_string().contains("Invalid"),
-        "expected Invalid for oversized GetAt response, got: {err}"
+        bisected
+            .iter()
+            .all(|v| v.as_deref() == Some(big_val.as_slice()))
     );
 
     // The same TCP connection must cleanly serve a subsequent GetAt without buffer corruption.
@@ -1707,6 +1752,7 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 2,
+            coordinator_id: 0,
         },
     )
     .unwrap();
@@ -1719,4 +1765,225 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
         read_response(&mut r).unwrap(),
         Response::TruncateOk { current_lsn: 1, .. }
     ));
+}
+
+#[test]
+fn read_pool_confirmed_lsn_bound_rejects_future_lsn_locally() {
+    let root = TempDir::new("read-pool-bound");
+    let dirs = init_cluster(root.path(), 2, 0, PART);
+    let servers: Vec<ShardServer> = dirs
+        .iter()
+        .map(|d| ShardServer::start(d, "127.0.0.1:0".parse().unwrap(), db_cfg(), 16).unwrap())
+        .collect();
+    let cfg = cluster_cfg(&servers, 0, PART);
+    let mut coord = Coordinator::connect_and_recover(cfg.clone()).unwrap();
+    let pool = ShardReadPool::new(cfg, 4)
+        .unwrap()
+        .with_confirmed_lsn(coord.confirmed_lsn_handle());
+
+    // At confirmed_lsn == 0, requesting lsn 1 fails locally with FutureLsn.
+    assert!(matches!(
+        pool.get_at(1, b"k1"),
+        Err(ReadAtError::FutureLsn(_))
+    ));
+    assert!(matches!(
+        pool.get_multi_at(1, &[b"k1", b"k2"]),
+        Err(ReadAtError::FutureLsn(_))
+    ));
+
+    // Once commit_block advances confirmed_lsn to 1, reads at lsn 1 succeed while lsn 2 fails.
+    assert_eq!(
+        coord
+            .commit_block(
+                &[
+                    WriteOp::Put {
+                        key: b"k1".to_vec(),
+                        value: b"v1".to_vec(),
+                    },
+                    WriteOp::Put {
+                        key: b"k2".to_vec(),
+                        value: b"v2".to_vec(),
+                    },
+                ],
+                false
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(pool.get_at(1, b"k1").unwrap(), Some(b"v1".to_vec()));
+    assert_eq!(
+        pool.get_multi_at(1, &[b"k1", b"k2"]).unwrap(),
+        vec![Some(b"v1".to_vec()), Some(b"v2".to_vec())]
+    );
+    assert!(matches!(
+        pool.get_at(2, b"k1"),
+        Err(ReadAtError::FutureLsn(_))
+    ));
+}
+
+#[test]
+fn coordinator_chunks_large_get_multi_at_and_encode_invalid_input_does_not_poison() {
+    let root = TempDir::new("coord-chunk-encode");
+    let dirs = init_cluster(root.path(), 1, 0, PART);
+    let servers =
+        vec![ShardServer::start(&dirs[0], "127.0.0.1:0".parse().unwrap(), db_cfg(), 16).unwrap()];
+    let cfg = cluster_cfg(&servers, 0, PART);
+    let mut coord = Coordinator::connect_and_recover(cfg).unwrap();
+
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"hit".to_vec(),
+                    value: b"found".to_vec(),
+                }],
+                false,
+            )
+            .unwrap(),
+        1
+    );
+
+    // 1. Coordinator::get_multi_at with > MAX_GET_AT_KEYS (256,001 keys) on a single shard
+    //    chunks cleanly instead of killing the writer session.
+    let mut many_keys = vec![b"m".to_vec(); MAX_GET_AT_KEYS + 1];
+    many_keys[0] = b"hit".to_vec();
+    many_keys[MAX_GET_AT_KEYS] = b"hit".to_vec();
+    let vals = coord.get_multi_at(1, &many_keys).unwrap();
+    assert_eq!(vals.len(), MAX_GET_AT_KEYS + 1);
+    assert_eq!(vals[0].as_deref(), Some(b"found".as_slice()));
+    assert_eq!(vals[1], None);
+    assert_eq!(vals[MAX_GET_AT_KEYS].as_deref(), Some(b"found".as_slice()));
+
+    // 2. Oversized ApplyBlock fails encode-side validation with InvalidInput without tainting
+    //    or poisoning the Coordinator writer session.
+    let oversized_val = vec![0xAAu8; MAX_FRAME_BYTES];
+    let err = coord
+        .commit_block(
+            &[WriteOp::Put {
+                key: b"too-big".to_vec(),
+                value: oversized_val,
+            }],
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Subsequent valid commit_block on the exact same Coordinator must still succeed.
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"after".to_vec(),
+                    value: b"healthy".to_vec(),
+                }],
+                false,
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        coord.get_multi_at(2, &[b"after".to_vec()]).unwrap(),
+        vec![Some(b"healthy".to_vec())]
+    );
+}
+
+#[test]
+fn short_idle_read_timeout_does_not_cut_off_slow_response_reader() {
+    use std::io::Read as _;
+
+    let root = TempDir::new("slow-response-reader");
+    let mut cfg = db_cfg();
+    cfg.max_item_bytes = 4 * 1024 * 1024;
+    let shard_dir = root.path().join("shard-0");
+    init_shard(
+        &shard_dir,
+        ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 1,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+            last_writer_id: None,
+        },
+        cfg.clone(),
+    )
+    .unwrap();
+
+    // Start with a short 250ms idle_read_timeout; write_timeout must stay independent (60s)
+    // so draining a 9 MiB response slowly does not get cut off by SO_SNDTIMEO.
+    let srv = ShardServer::start_with_limits(
+        &shard_dir,
+        "127.0.0.1:0".parse().unwrap(),
+        cfg,
+        16,
+        32,
+        Duration::from_millis(250),
+    )
+    .unwrap();
+    let addr = srv.local_addr();
+    let servers = vec![srv];
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&servers, 0, PART)).unwrap();
+
+    let big_val = vec![0x5Au8; 3 * 1024 * 1024];
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"big".to_vec(),
+                    value: big_val.clone(),
+                }],
+                false,
+            )
+            .unwrap(),
+        1
+    );
+    drop(coord);
+
+    // Request 3 copies (9 MiB response) and drain slowly (256 KiB every 60 ms -> ~2.1s total,
+    // >8x the 250ms idle_read_timeout).
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write_request(
+        &mut stream,
+        &Request::GetAt {
+            lsn: 1,
+            keys: vec![b"big".to_vec(); 3],
+        },
+    )
+    .unwrap();
+
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).unwrap();
+    let body_len = u32::from_le_bytes(hdr) as usize;
+    assert!(body_len > 9 * 1024 * 1024);
+
+    let mut body = vec![0u8; body_len];
+    let mut offset = 0usize;
+    while offset < body_len {
+        let step = (256 * 1024).min(body_len - offset);
+        stream.read_exact(&mut body[offset..offset + step]).unwrap();
+        offset += step;
+        if offset < body_len {
+            thread::sleep(Duration::from_millis(60));
+        }
+    }
+
+    let mut full_frame = Vec::with_capacity(4 + body_len);
+    full_frame.extend_from_slice(&hdr);
+    full_frame.extend_from_slice(&body);
+    let resp = read_response(&mut full_frame.as_slice()).unwrap();
+    match resp {
+        Response::GetAtOk { values } => {
+            assert_eq!(values.len(), 3);
+            assert!(
+                values
+                    .iter()
+                    .all(|v| v.as_deref() == Some(big_val.as_slice()))
+            );
+        }
+        other => panic!("expected GetAtOk, got {other:?}"),
+    }
 }

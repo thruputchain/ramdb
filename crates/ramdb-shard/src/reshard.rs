@@ -277,6 +277,7 @@ pub fn reshard_offline(
             topology_gen: new_gen,
             partition: out_partition,
             coordinator_epoch: 0,
+            last_writer_id: None,
         });
         create_dir_exclusive_durable(dst_root)?;
         if target_lsn == 0 {

@@ -15,6 +15,7 @@ pub enum TxError {
     /// Do not retry the same payload.
     LimitExceeded(String),
     /// Commit queue capacity was reached (transient backpressure; no state was mutated).
+    /// Safe to retry with backoff.
     Overloaded(String),
     /// Caller attempted to use or commit a transaction after a prior operation returned an error.
     TxPoisoned,
@@ -34,7 +35,10 @@ impl TxError {
     /// is safe.
     #[inline]
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Conflict | Self::SnapshotExpired)
+        matches!(
+            self,
+            Self::Conflict | Self::SnapshotExpired | Self::Overloaded(_)
+        )
     }
 }
 

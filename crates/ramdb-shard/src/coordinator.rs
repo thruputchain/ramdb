@@ -14,15 +14,18 @@
 use std::fmt;
 use std::io::{self, BufReader, BufWriter};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::meta::{PartitionConfig, ShardMeta};
 use crate::proto::{
-    ErrorCode, GET_AT_FENCED_HEADER_BYTES, GET_AT_HEADER_BYTES, MAX_FRAME_BYTES, MAX_GET_AT_KEYS,
-    Request, Response, ShardStatus, WriteOp, read_response_into, trim_rx_buf, trim_tx_buf,
-    write_apply_block_refs, write_get_at_fenced_refs, write_get_at_refs, write_request_into,
+    APPLY_BLOCK_HEADER_BYTES, ErrorCode, GET_AT_FENCED_HEADER_BYTES, GET_AT_HEADER_BYTES,
+    MAX_APPLY_OPS, MAX_FRAME_BYTES, MAX_GET_AT_KEYS, MsgType, Request, Response, ShardStatus,
+    WriteOp, apply_op_encoded_bytes, encode_apply_block_refs, encode_frame,
+    encode_get_at_fenced_refs, encode_get_at_refs, encode_request_into, read_response_into,
+    trim_rx_buf, trim_tx_buf,
 };
 
 /// Cluster topology and endpoint configuration for a [`Coordinator`].
@@ -68,9 +71,9 @@ impl ShardConn {
         })
     }
 
-    fn send_and_recv<F>(&mut self, send: F) -> io::Result<Response>
+    fn send_and_recv<F>(&mut self, encode: F) -> io::Result<Response>
     where
-        F: FnOnce(&mut BufWriter<TcpStream>, &mut Vec<u8>) -> io::Result<()>,
+        F: FnOnce(&mut Vec<u8>) -> io::Result<MsgType>,
     {
         if self.poisoned {
             return Err(io::Error::new(
@@ -81,7 +84,16 @@ impl ShardConn {
                 ),
             ));
         }
-        let write_res = send(&mut self.writer, &mut self.tx_buf);
+        // Encode and validate frame bounds BEFORE touching the socket so encode-side
+        // `InvalidInput` errors leave the connection unpoisoned.
+        let ty = match encode(&mut self.tx_buf) {
+            Ok(ty) => ty,
+            Err(e) => {
+                trim_tx_buf(&mut self.tx_buf);
+                return Err(e);
+            }
+        };
+        let write_res = encode_frame(&mut self.writer, ty, &self.tx_buf);
         trim_tx_buf(&mut self.tx_buf);
         if let Err(e) = write_res {
             self.poisoned = true;
@@ -99,7 +111,7 @@ impl ShardConn {
     }
 
     fn rpc(&mut self, req: &Request) -> io::Result<Response> {
-        self.send_and_recv(|w, buf| write_request_into(w, buf, req))
+        self.send_and_recv(|buf| encode_request_into(buf, req))
     }
 
     fn rpc_apply_block(
@@ -108,13 +120,11 @@ impl ShardConn {
         force_snapshot: bool,
         ops: &[&WriteOp],
     ) -> io::Result<Response> {
-        self.send_and_recv(|w, buf| {
-            write_apply_block_refs(w, buf, expected_lsn, force_snapshot, ops)
-        })
+        self.send_and_recv(|buf| encode_apply_block_refs(buf, expected_lsn, force_snapshot, ops))
     }
 
     fn rpc_get_at(&mut self, lsn: u64, keys: &[&[u8]]) -> io::Result<Response> {
-        self.send_and_recv(|w, buf| write_get_at_refs(w, buf, lsn, keys))
+        self.send_and_recv(|buf| encode_get_at_refs(buf, lsn, keys))
     }
 
     fn rpc_get_at_fenced(
@@ -123,7 +133,7 @@ impl ShardConn {
         lsn: u64,
         keys: &[&[u8]],
     ) -> io::Result<Response> {
-        self.send_and_recv(|w, buf| write_get_at_fenced_refs(w, buf, coordinator_epoch, lsn, keys))
+        self.send_and_recv(|buf| encode_get_at_fenced_refs(buf, coordinator_epoch, lsn, keys))
     }
 
     fn send_get_at_only(
@@ -141,15 +151,20 @@ impl ShardConn {
                 ),
             ));
         }
-        // Mark poisoned until the matching response is fully consumed so an early error or panic
-        // never returns a socket with an unread in-flight response back to the idle pool.
-        self.poisoned = true;
-        let write_res = match fenced_epoch {
-            Some(epoch) => {
-                write_get_at_fenced_refs(&mut self.writer, &mut self.tx_buf, epoch, lsn, keys)
+        let ty = match match fenced_epoch {
+            Some(epoch) => encode_get_at_fenced_refs(&mut self.tx_buf, epoch, lsn, keys),
+            None => encode_get_at_refs(&mut self.tx_buf, lsn, keys),
+        } {
+            Ok(ty) => ty,
+            Err(e) => {
+                trim_tx_buf(&mut self.tx_buf);
+                return Err(e);
             }
-            None => write_get_at_refs(&mut self.writer, &mut self.tx_buf, lsn, keys),
         };
+        // Mark poisoned only once bytes reach the socket until the matching response is fully
+        // consumed, so an early transport error never returns a socket with an unread response.
+        self.poisoned = true;
+        let write_res = encode_frame(&mut self.writer, ty, &self.tx_buf);
         trim_tx_buf(&mut self.tx_buf);
         write_res
     }
@@ -212,7 +227,7 @@ pub struct Coordinator {
     cfg: ClusterConfig,
     conns: Vec<ShardConn>,
     coordinator_epoch: u64,
-    confirmed_lsn: u64,
+    confirmed_lsn: Arc<AtomicU64>,
     tainted: bool,
 }
 
@@ -231,13 +246,34 @@ impl Coordinator {
     /// shards have been fenced with `Hello` and checked for height skew and rollback floor,
     /// and strictly BEFORE any ahead shard is truncated.
     ///
-    /// Returning `Err` from `pre_truncate` aborts recovery without modifying any shard.
+    /// Returning `Err` from `pre_truncate` aborts recovery before any `Truncate` RPC is sent
+    /// (`Hello` has already persisted the new coordinator epoch on each shard).
     pub fn connect_and_recover_with_check<F>(
         cfg: ClusterConfig,
         pre_truncate: F,
     ) -> io::Result<Self>
     where
         F: FnOnce(&[ShardStatus]) -> io::Result<()>,
+    {
+        Self::connect_and_recover_with_hooks(cfg, 0, |_, _| Ok(()), pre_truncate)
+    }
+
+    /// Like [`Coordinator::connect_and_recover_with_check`], additionally identifying this
+    /// coordinator with `coordinator_id` in `Hello` (persisted as `SHARD_META.last_writer_id` on
+    /// the session's first `ApplyBlock` or `Truncate`) and invoking `pre_hello` with
+    /// `(probed_statuses, new_epoch)` after read-only `Probe` verification across all `N` shards
+    /// and strictly BEFORE sending `Hello(new_epoch)`.
+    ///
+    /// Returning `Err` from `pre_hello` aborts recovery without modifying any shard.
+    pub fn connect_and_recover_with_hooks<F1, F2>(
+        cfg: ClusterConfig,
+        coordinator_id: u64,
+        pre_hello: F1,
+        pre_truncate: F2,
+    ) -> io::Result<Self>
+    where
+        F1: FnOnce(&[ShardStatus], u64) -> io::Result<()>,
+        F2: FnOnce(&[ShardStatus]) -> io::Result<()>,
     {
         let num_shards = u32::try_from(cfg.endpoints.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many shards"))?;
@@ -276,6 +312,7 @@ impl Coordinator {
             },
         );
 
+        let mut probed_statuses = Vec::with_capacity(conns.len());
         let mut max_epoch = 0u64;
         for (idx, res) in probed.into_iter().enumerate() {
             let st = res?;
@@ -286,6 +323,7 @@ impl Coordinator {
                 topology_gen: cfg.topology_gen,
                 partition: cfg.partition,
                 coordinator_epoch: 0,
+                last_writer_id: None,
             };
             if !st.meta.matches_topology(&expected) {
                 return Err(io::Error::new(
@@ -297,6 +335,7 @@ impl Coordinator {
                 ));
             }
             max_epoch = max_epoch.max(st.meta.coordinator_epoch);
+            probed_statuses.push(st);
         }
 
         // Phase 2: Fence ALL N shards with `new_epoch = max_epoch + 1` in parallel.
@@ -305,6 +344,7 @@ impl Coordinator {
         let new_epoch = max_epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("coordinator_epoch overflow"))?;
+        pre_hello(&probed_statuses, new_epoch)?;
         let fenced = fanout_conns(&mut conns, vec![(); cfg.endpoints.len()], |conn, ()| {
             let req = Request::Hello {
                 cluster_id: cfg.cluster_id,
@@ -313,6 +353,7 @@ impl Coordinator {
                 topology_gen: cfg.topology_gen,
                 partition: cfg.partition,
                 coordinator_epoch: new_epoch,
+                coordinator_id,
             };
             match conn.rpc(&req) {
                 Ok(Response::HelloOk(st)) => Ok(st),
@@ -395,14 +436,20 @@ impl Coordinator {
             cfg,
             conns,
             coordinator_epoch: new_epoch,
-            confirmed_lsn: common_lsn,
+            confirmed_lsn: Arc::new(AtomicU64::new(common_lsn)),
             tainted: false,
         })
     }
 
     /// Cluster-wide confirmed exclusive LSN (safe upper bound for `get_multi_at`).
     pub fn confirmed_lsn(&self) -> u64 {
-        self.confirmed_lsn
+        self.confirmed_lsn.load(Ordering::Acquire)
+    }
+
+    /// Shared atomic handle mirroring [`Coordinator::confirmed_lsn`], suitable for bounding a
+    /// [`ShardReadPool`] via [`ShardReadPool::with_confirmed_lsn`].
+    pub fn confirmed_lsn_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.confirmed_lsn)
     }
 
     /// Active fencing epoch held by this coordinator.
@@ -426,18 +473,39 @@ impl Coordinator {
             ));
         }
         let num_shards = self.conns.len() as u32;
-        let expected_lsn = self.confirmed_lsn;
+        let expected_lsn = self.confirmed_lsn.load(Ordering::Relaxed);
         let target_lsn = expected_lsn
             .checked_add(1)
             .ok_or_else(|| io::Error::other("LSN overflow"))?;
 
         let mut per_shard: Vec<Vec<&WriteOp>> = vec![Vec::new(); self.conns.len()];
+        let mut per_shard_bytes: Vec<usize> = vec![APPLY_BLOCK_HEADER_BYTES; self.conns.len()];
         for op in ops {
-            let k = match op {
-                WriteOp::Put { key, .. } | WriteOp::Remove { key } => key.as_slice(),
+            let (k, val_len) = match op {
+                WriteOp::Put { key, value } => (key.as_slice(), Some(value.len())),
+                WriteOp::Remove { key } => (key.as_slice(), None),
             };
             let sid = self.cfg.partition.shard_for(k, num_shards) as usize;
             per_shard[sid].push(op);
+            if per_shard[sid].len() > MAX_APPLY_OPS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "shard {sid} ApplyBlock op count exceeds MAX_APPLY_OPS ({MAX_APPLY_OPS})"
+                    ),
+                ));
+            }
+            let op_bytes = apply_op_encoded_bytes(k.len(), val_len);
+            let next_bytes = per_shard_bytes[sid].saturating_add(op_bytes);
+            if next_bytes > MAX_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "shard {sid} ApplyBlock frame exceeds MAX_FRAME_BYTES ({next_bytes} > {MAX_FRAME_BYTES})"
+                    ),
+                ));
+            }
+            per_shard_bytes[sid] = next_bytes;
         }
 
         // Mark tainted before dispatching ApplyBlock; clear only once all N shards confirm
@@ -469,7 +537,7 @@ impl Coordinator {
             }
         }
 
-        self.confirmed_lsn = target_lsn;
+        self.confirmed_lsn.store(target_lsn, Ordering::Release);
         self.tainted = false;
         Ok(target_lsn)
     }
@@ -477,15 +545,15 @@ impl Coordinator {
     /// Perform a globally consistent cross-shard read of `keys` at exact exclusive `lsn`.
     ///
     /// Rejects `lsn > self.confirmed_lsn()` so readers can never observe an unconfirmed
-    /// ahead-shard write that might later be rolled back.
+    /// ahead-shard write that might later be rolled back. Large per-shard key batches are
+    /// automatically chunked within `MAX_GET_AT_KEYS` and `MAX_FRAME_BYTES`, and bisected
+    /// if a response exceeds `MAX_FRAME_BYTES`.
     pub fn get_multi_at(&mut self, lsn: u64, keys: &[Vec<u8>]) -> io::Result<Vec<Option<Vec<u8>>>> {
-        if lsn > self.confirmed_lsn {
+        let confirmed = self.confirmed_lsn.load(Ordering::Acquire);
+        if lsn > confirmed {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "requested read lsn {lsn} exceeds confirmed_lsn {}",
-                    self.confirmed_lsn
-                ),
+                format!("requested read lsn {lsn} exceeds confirmed_lsn {confirmed}"),
             ));
         }
         if keys.is_empty() {
@@ -496,17 +564,44 @@ impl Coordinator {
         let mut orig_indices_by_shard: Vec<Vec<usize>> = vec![Vec::new(); self.conns.len()];
         let mut keys_by_shard: Vec<Vec<&[u8]>> = vec![Vec::new(); self.conns.len()];
         for (orig_idx, key) in keys.iter().enumerate() {
+            let Some(key_wire) = key.len().checked_add(4) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "key length overflow",
+                ));
+            };
+            if GET_AT_HEADER_BYTES.saturating_add(key_wire) > MAX_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("single GetAt key exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"),
+                ));
+            }
             let sid = self.cfg.partition.shard_for(key, num_shards) as usize;
             orig_indices_by_shard[sid].push(orig_idx);
             keys_by_shard[sid].push(key.as_slice());
         }
 
-        let results = fanout_conns(&mut self.conns, keys_by_shard, |conn, shard_keys| {
-            if shard_keys.is_empty() {
-                return Ok(Vec::new());
-            }
-            match conn.rpc_get_at(lsn, &shard_keys) {
-                Ok(Response::GetAtOk { values }) => Ok(values),
+        fn query_conn_chunk(
+            conn: &mut ShardConn,
+            lsn: u64,
+            chunk: &[&[u8]],
+        ) -> io::Result<Vec<Option<Vec<u8>>>> {
+            match conn.rpc_get_at(lsn, chunk) {
+                Ok(Response::GetAtOk { values }) => {
+                    if values.len() != chunk.len() {
+                        conn.poisoned = true;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "shard {} GetAt value count mismatch (got {}, expected {})",
+                                conn.shard_id,
+                                values.len(),
+                                chunk.len()
+                            ),
+                        ));
+                    }
+                    Ok(values)
+                }
                 Ok(Response::Err {
                     code: ErrorCode::ViewExpired,
                     message,
@@ -514,17 +609,58 @@ impl Coordinator {
                     io::ErrorKind::NotFound,
                     format!("shard {} view expired: {message}", conn.shard_id),
                 )),
+                Ok(Response::Err {
+                    code: ErrorCode::ResponseTooLarge,
+                    ..
+                }) if chunk.len() > 1 => {
+                    let mid = chunk.len() / 2;
+                    let mut left = query_conn_chunk(conn, lsn, &chunk[..mid])?;
+                    let right = query_conn_chunk(conn, lsn, &chunk[mid..])?;
+                    left.extend(right);
+                    Ok(left)
+                }
                 Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
                     "shard {} GetAt error ({code:?}): {message}",
                     conn.shard_id
                 ))),
-                Ok(other) => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected GetAt response: {other:?}"),
-                )),
+                Ok(other) => {
+                    conn.poisoned = true;
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected GetAt response: {other:?}"),
+                    ))
+                }
                 Err(e) => Err(e),
             }
-        });
+        }
+
+        let results = fanout_conns(
+            &mut self.conns,
+            keys_by_shard,
+            |conn, shard_keys| -> io::Result<Vec<Option<Vec<u8>>>> {
+                if shard_keys.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut shard_out = Vec::with_capacity(shard_keys.len());
+                let mut start = 0usize;
+                while start < shard_keys.len() {
+                    let mut end = start;
+                    let mut frame_bytes = GET_AT_HEADER_BYTES;
+                    while end < shard_keys.len() && (end - start) < MAX_GET_AT_KEYS {
+                        let key_wire = shard_keys[end].len() + 4;
+                        if frame_bytes.saturating_add(key_wire) > MAX_FRAME_BYTES {
+                            break;
+                        }
+                        frame_bytes += key_wire;
+                        end += 1;
+                    }
+                    let vals = query_conn_chunk(conn, lsn, &shard_keys[start..end])?;
+                    shard_out.extend(vals);
+                    start = end;
+                }
+                Ok(shard_out)
+            },
+        );
 
         let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
         for (orig_indices, res) in orig_indices_by_shard.into_iter().zip(results) {
@@ -796,9 +932,9 @@ impl ShardPool {
                     )));
                 }
                 Ok(Response::Err {
-                    code: ErrorCode::Invalid,
-                    message,
-                }) if keys.len() > 1 && message.contains("MAX_FRAME_BYTES") => {
+                    code: ErrorCode::ResponseTooLarge,
+                    ..
+                }) if keys.len() > 1 => {
                     // Response exceeded MAX_FRAME_BYTES: bisect at the exact same pinned LSN.
                     drop(pooled);
                     let mid = keys.len() / 2;
@@ -886,9 +1022,16 @@ impl ShardPool {
 ///
 /// Single-shard reads execute inline on the caller thread with zero thread spawns; multi-shard
 /// reads run the first shard inline and fan out remaining shards on scoped helper threads.
+///
+/// Call [`ShardReadPool::with_confirmed_lsn`] with [`Coordinator::confirmed_lsn_handle`] (or an
+/// equivalent shared bound) to reject `lsn > confirmed_lsn` locally with
+/// [`ReadAtError::FutureLsn`] before hitting the network; without a bound, callers must only
+/// request LSNs confirmed across all shards so they never observe an unconfirmed ahead-shard
+/// write that might later be rolled back.
 pub struct ShardReadPool {
     cfg: ClusterConfig,
     pools: Vec<ShardPool>,
+    confirmed_lsn: Option<Arc<AtomicU64>>,
 }
 
 const _: fn() = || {
@@ -912,6 +1055,27 @@ impl ShardReadPool {
         coordinator_epoch: u64,
     ) -> io::Result<Self> {
         Self::new_internal(cfg, max_conns_per_shard, Some(coordinator_epoch))
+    }
+
+    /// Attach a shared `confirmed_lsn` upper bound (typically from
+    /// [`Coordinator::confirmed_lsn_handle`]) so any read with `lsn > bound` is rejected locally
+    /// with [`ReadAtError::FutureLsn`] before contacting any shard.
+    pub fn with_confirmed_lsn(mut self, bound: Arc<AtomicU64>) -> Self {
+        self.confirmed_lsn = Some(bound);
+        self
+    }
+
+    #[inline]
+    fn check_confirmed_lsn(&self, lsn: u64) -> Result<(), ReadAtError> {
+        if let Some(ref bound) = self.confirmed_lsn {
+            let confirmed = bound.load(Ordering::Acquire);
+            if lsn > confirmed {
+                return Err(ReadAtError::FutureLsn(format!(
+                    "requested read lsn {lsn} exceeds confirmed_lsn {confirmed}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn new_internal(
@@ -945,6 +1109,7 @@ impl ShardReadPool {
                     topology_gen: cfg.topology_gen,
                     partition: cfg.partition,
                     coordinator_epoch: 0,
+                    last_writer_id: None,
                 },
                 fenced_epoch,
                 addr,
@@ -958,11 +1123,16 @@ impl ShardReadPool {
                 cv: Condvar::new(),
             })
             .collect();
-        Ok(Self { cfg, pools })
+        Ok(Self {
+            cfg,
+            pools,
+            confirmed_lsn: None,
+        })
     }
 
     /// Read a single `key` at exact exclusive `lsn` inline on the caller thread (zero thread spawns).
     pub fn get_at(&self, lsn: u64, key: &[u8]) -> Result<Option<Vec<u8>>, ReadAtError> {
+        self.check_confirmed_lsn(lsn)?;
         let sid = self.cfg.partition.shard_for(key, self.pools.len() as u32) as usize;
         let mut vals = self.pools[sid].query_keys(lsn, &[key])?;
         Ok(vals.pop().flatten())
@@ -977,6 +1147,7 @@ impl ShardReadPool {
         lsn: u64,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<Vec<u8>>>, ReadAtError> {
+        self.check_confirmed_lsn(lsn)?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -1163,9 +1334,9 @@ impl ShardReadPool {
                     return Err(ReadAtError::Fenced(format!("shard {sid}: {message}")));
                 }
                 Ok(Response::Err {
-                    code: ErrorCode::Invalid,
-                    message,
-                }) if keys_by_shard[sid].len() > 1 && message.contains("MAX_FRAME_BYTES") => {
+                    code: ErrorCode::ResponseTooLarge,
+                    ..
+                }) if keys_by_shard[sid].len() > 1 => {
                     conns[i] = None;
                     fallback_shards.push((sid, false));
                 }

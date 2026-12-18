@@ -55,9 +55,13 @@ pub enum PartitionOp<'a> {
 /// - **Non-reentrant callbacks:** Callback methods (`get_with`, `get_tagged_with`, `for_each`,
 ///   `for_each_tagged`, `scan_partition_tagged`) execute while holding a shard read lock and
 ///   must not re-enter the database.
-/// - **Detached lifecycle:** Holds only a reference to the in-memory map (never `WalWriter` or
-///   `LOCK`), so a surviving `LatestReader` never delays WAL shutdown or `LOCK` release when
-///   [`crate::Database`] is dropped.
+/// - **Detached, instance-bound lifecycle:** Holds only an `Arc` to the parent
+///   [`crate::Database`]'s in-memory map (never `WalWriter` or `LOCK`), so a surviving
+///   `LatestReader` never delays WAL shutdown or `LOCK` release when [`crate::Database`] is
+///   dropped. Because it stays bound to that original map, dropping and reopening the database
+///   creates a separate map; callers must drop old `LatestReader` handles (releasing the old
+///   map's memory and avoiding stale/rolled-back reads) and obtain fresh handles from the
+///   reopened [`crate::Database`].
 #[derive(Clone)]
 pub struct LatestReader {
     map: Arc<ShardedMap>,

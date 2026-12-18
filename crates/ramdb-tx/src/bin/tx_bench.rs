@@ -275,6 +275,7 @@ fn main() {
                     topology_gen: 1,
                     partition,
                     coordinator_epoch: 0,
+                    last_writer_id: None,
                 };
                 init_shard(&sdir, meta, db_cfg.clone()).unwrap();
                 let ring_capacity = args.async_epochs.saturating_add(64).max(256);

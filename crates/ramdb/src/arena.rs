@@ -13,6 +13,8 @@
 
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,18 +26,13 @@ pub const SEGMENT_BYTES: usize = 64 * 1024;
 /// Larger records (up to `format::MAX_CHUNK_BYTES`, 4 MiB) use a fallback allocation.
 pub const MAX_SEGMENT_RECORD_BYTES: usize = 32 * 1024;
 
-#[cfg(not(miri))]
 const SEGS_PER_CHUNK: usize = 64;
-#[cfg(not(miri))]
 const CHUNK_BYTES: usize = SEGS_PER_CHUNK * SEGMENT_BYTES;
 /// Warm segment cache kept faulted across the whole database (128 * 64 KiB = 8 MiB max).
-#[cfg(not(miri))]
 const MAX_WARM_SEGMENTS: usize = 128;
 /// Keep at least this many total 4 MiB chunks mapped before unmapping a fully cold chunk.
-#[cfg(not(miri))]
 const MIN_RETAINED_CHUNKS: usize = 1;
 
-#[cfg(not(miri))]
 #[derive(Clone, Copy, Debug)]
 struct SegRef {
     chunk_id: u32,
@@ -45,7 +42,6 @@ struct SegRef {
 /// Every slot `0..64` is in exactly one state: checked out, warm (`warm_mask`), or cold
 /// (`cold_mask`), with `(warm_mask & cold_mask) == 0` and
 /// `checked_out + warm_mask.count_ones() + cold_mask.count_ones() == 64`.
-#[cfg(not(miri))]
 struct Chunk {
     base: NonNull<u8>,
     checked_out: u8,
@@ -56,10 +52,8 @@ struct Chunk {
 
 // SAFETY: `Chunk::base` points to an anonymous `mmap` region owned exclusively by `SegmentPool`
 // and accessed only under `PoolState` synchronization or via exclusively-owned `Segment` handles.
-#[cfg(not(miri))]
 unsafe impl Send for Chunk {}
 
-#[cfg(not(miri))]
 struct PoolState {
     chunks: Vec<Option<Chunk>>,
     free_chunk_ids: Vec<u32>,
@@ -72,18 +66,18 @@ struct PoolState {
 
 /// Shared pool of fungible 64 KiB [`Segment`]s shared by all shards in a `ShardedMap`.
 pub struct SegmentPool {
-    #[cfg(not(miri))]
     state: Mutex<PoolState>,
     checked_out: AtomicUsize,
     mapped_chunks: AtomicUsize,
     madvise_count: AtomicU64,
+    #[cfg(test)]
+    fail_alloc: AtomicBool,
 }
 
 impl SegmentPool {
     /// Create an empty segment pool (allocates zero memory until the first shard writes).
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(not(miri))]
             state: Mutex::new(PoolState {
                 chunks: Vec::new(),
                 free_chunk_ids: Vec::new(),
@@ -94,7 +88,14 @@ impl SegmentPool {
             checked_out: AtomicUsize::new(0),
             mapped_chunks: AtomicUsize::new(0),
             madvise_count: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_alloc: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_alloc(&self, fail: bool) {
+        self.fail_alloc.store(fail, Ordering::Release);
     }
 
     /// Number of 64 KiB segments currently checked out to shards.
@@ -119,18 +120,11 @@ impl SegmentPool {
     }
 
     /// Lease one 64 KiB [`Segment`].
-    #[cfg(miri)]
     pub fn alloc(self: &Arc<Self>) -> Result<Segment> {
-        self.checked_out.fetch_add(1, Ordering::Relaxed);
-        Ok(Segment {
-            pool: Arc::clone(self),
-            buf: vec![0u8; SEGMENT_BYTES].into_boxed_slice(),
-        })
-    }
-
-    /// Lease one 64 KiB [`Segment`].
-    #[cfg(not(miri))]
-    pub fn alloc(self: &Arc<Self>) -> Result<Segment> {
+        #[cfg(test)]
+        if self.fail_alloc.load(Ordering::Acquire) {
+            return Err(Error::NoMemory);
+        }
         // Fast path: pop a warm or cold segment from existing mapped chunks.
         {
             let mut st = self.state.lock().unwrap();
@@ -229,7 +223,6 @@ impl SegmentPool {
         })
     }
 
-    #[cfg(not(miri))]
     fn release(&self, ptr: NonNull<u8>, chunk_id: u32, slot: u8) {
         let bit = 1u64 << slot;
         // Try fast warm-cache return without any syscall.
@@ -295,7 +288,6 @@ impl SegmentPool {
     }
 }
 
-#[cfg(not(miri))]
 impl Drop for SegmentPool {
     fn drop(&mut self) {
         let poisoned = self.state.is_poisoned();
@@ -312,21 +304,14 @@ impl Drop for SegmentPool {
 /// Automatically returns its memory to the pool on drop.
 pub struct Segment {
     pool: Arc<SegmentPool>,
-    #[cfg(miri)]
-    buf: Box<[u8]>,
-    #[cfg(not(miri))]
     ptr: NonNull<u8>,
-    #[cfg(not(miri))]
     chunk_id: u32,
-    #[cfg(not(miri))]
     slot: u8,
 }
 
 // SAFETY: A `Segment` holds exclusive ownership of its disjoint 64 KiB slice until `Drop`.
-#[cfg(not(miri))]
 unsafe impl Send for Segment {}
 // SAFETY: Shared references `&Segment` only yield `&[u8]` (no interior mutability).
-#[cfg(not(miri))]
 unsafe impl Sync for Segment {}
 
 impl Deref for Segment {
@@ -334,46 +319,45 @@ impl Deref for Segment {
 
     #[inline(always)]
     fn deref(&self) -> &[u8] {
-        #[cfg(miri)]
-        {
-            &self.buf
-        }
-        #[cfg(not(miri))]
-        {
-            // SAFETY: `self.ptr` points to an exclusively-owned, OS-initialized (anonymous `mmap` /
-            // `madvise`) `SEGMENT_BYTES` mapping kept alive by `self.pool` and `checked_out > 0`.
-            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), SEGMENT_BYTES) }
-        }
+        // SAFETY: `self.ptr` points to an exclusively-owned, OS-initialized (anonymous `mmap` /
+        // `madvise`) `SEGMENT_BYTES` mapping kept alive by `self.pool` and `checked_out > 0`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), SEGMENT_BYTES) }
     }
 }
 
 impl DerefMut for Segment {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [u8] {
-        #[cfg(miri)]
-        {
-            &mut self.buf
-        }
-        #[cfg(not(miri))]
-        {
-            // SAFETY: `&mut self` guarantees exclusive access to this OS-initialized `SEGMENT_BYTES` mapping.
-            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), SEGMENT_BYTES) }
-        }
+        // SAFETY: `&mut self` guarantees exclusive access to this OS-initialized `SEGMENT_BYTES` mapping.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), SEGMENT_BYTES) }
     }
 }
 
 impl Drop for Segment {
     fn drop(&mut self) {
-        #[cfg(miri)]
-        {
-            self.pool.checked_out.fetch_sub(1, Ordering::Relaxed);
-        }
-        #[cfg(not(miri))]
-        {
-            self.pool.release(self.ptr, self.chunk_id, self.slot);
-        }
+        self.pool.release(self.ptr, self.chunk_id, self.slot);
     }
 }
+
+#[cfg(miri)]
+fn mmap_anon(len: usize) -> Result<NonNull<u8>> {
+    let layout =
+        std::alloc::Layout::from_size_align(len, SEGMENT_BYTES).map_err(|_| Error::NoMemory)?;
+    // SAFETY: `layout` has non-zero size (`CHUNK_BYTES`) and power-of-two alignment.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    NonNull::new(ptr).ok_or(Error::NoMemory)
+}
+
+#[cfg(miri)]
+fn munmap_anon(base: NonNull<u8>, len: usize) {
+    let layout =
+        std::alloc::Layout::from_size_align(len, SEGMENT_BYTES).expect("valid chunk layout");
+    // SAFETY: `base` was allocated by `mmap_anon` with the identical `layout`.
+    unsafe { std::alloc::dealloc(base.as_ptr(), layout) };
+}
+
+#[cfg(miri)]
+fn madvise_release(_ptr: NonNull<u8>, _len: usize) {}
 
 #[cfg(not(miri))]
 fn mmap_anon(len: usize) -> Result<NonNull<u8>> {
@@ -445,7 +429,6 @@ mod tests {
             segs.push(seg);
         }
         assert_eq!(pool.checked_out_segments(), 192);
-        #[cfg(not(miri))]
         assert_eq!(pool.mapped_chunks(), 3);
 
         for (i, seg) in segs.iter().enumerate() {
@@ -456,7 +439,6 @@ mod tests {
         // Dropping all 192 keeps MAX_WARM_SEGMENTS (128) warm and releases the rest via madvise.
         drop(segs);
         assert_eq!(pool.checked_out_segments(), 0);
-        #[cfg(not(miri))]
         assert!(pool.madvise_count() >= 64);
 
         // Allocate 256 segments (4 chunks), then drop to exercise O(1) cold_chunks unmapping.
@@ -467,7 +449,6 @@ mod tests {
         assert_eq!(pool.checked_out_segments(), 256);
         drop(segs2);
         assert_eq!(pool.checked_out_segments(), 0);
-        #[cfg(not(miri))]
         assert!(pool.mapped_chunks() <= 3);
     }
 
@@ -503,7 +484,6 @@ mod tests {
             }
         });
         assert_eq!(pool.checked_out_segments(), 0);
-        #[cfg(not(miri))]
         assert!(pool.madvise_count() > 0);
     }
 }

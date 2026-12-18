@@ -37,9 +37,11 @@ pub enum Error {
     /// a [`crate::Database::apply_parallel`] or [`crate::Database::apply_partitions`] call failed
     /// or panicked after applying mutations.
     /// Committed [`crate::Reader`] and [`crate::ReadView`] handles never observe the poisoned
-    /// epoch's writes, while read-your-own-writes `Database::get*`/`for_each` and
-    /// [`crate::live::LatestReader`] still reflect in-memory state until the handle is dropped.
-    /// Drop and reopen the database to recover to the last durably committed LSN.
+    /// epoch's writes, while read-your-own-writes `Database::get*`/`for_each` and any
+    /// [`crate::live::LatestReader`] created from the poisoned [`crate::Database`] keep reading
+    /// that instance's in-memory map until those handles themselves are dropped.
+    /// Drop the poisoned [`crate::Database`] and all reader handles derived from it, reopen the
+    /// database to recover to the last durably committed LSN, and create fresh reader handles.
     Poisoned,
 }
 

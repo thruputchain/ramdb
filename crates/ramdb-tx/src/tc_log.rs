@@ -3,7 +3,7 @@
 //! 100% safe Rust (`#![forbid(unsafe_code)]`) sequential CRC32C-framed epoch log:
 //! - Exclusive directory lock (`TC_LOCK`) via `File::try_lock()`.
 //! - Atomic, checksummed `TC_META` binding `(cluster_id, num_shards, topology_gen, partition,
-//!   gc_base_lsn)`.
+//!   gc_base_lsn, tc_id)`.
 //! - Contiguous segment files `{begin_lsn}.tlog`, each starting with a 24-byte checksummed header
 //!   followed by checksummed epoch frames (`TCEP`).
 //! - Read-only scan in [`TcLog::open`]; disk mutations (torn-tail truncation, torn rollover
@@ -14,9 +14,12 @@
 //! - Crash-safe GC: atomically persists advanced `gc_base_lsn` in `TC_META` BEFORE unlinking
 //!   superseded `.tlog` segments in ascending order with per-unlink `sync_dir`.
 
+use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ramdb::TornTailReason;
 use ramdb::crc32c::crc32c;
@@ -29,8 +32,8 @@ const TC_META_NAME: &str = "TC_META";
 const TC_META_TMP_NAME: &str = "TC_META.tmp";
 
 const TC_META_MAGIC: [u8; 8] = *b"RMDBTCM1";
-const TC_META_VERSION: u32 = 1;
-const TC_META_SIZE: usize = 64;
+const TC_META_VERSION: u32 = 2;
+const TC_META_SIZE: usize = 72;
 
 const TLOG_MAGIC: [u8; 8] = *b"RMDBTLG1";
 const TLOG_VERSION: u32 = 1;
@@ -99,6 +102,16 @@ fn corruption(msg: impl Into<String>) -> TxError {
     TxError::Storage(ramdb::Error::corruption(msg))
 }
 
+fn generate_tc_id() -> u64 {
+    let mut h = RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        h.write_u128(d.as_nanos());
+    }
+    let id = h.finish();
+    if id == 0 { 1 } else { id }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TcMeta {
     pub(crate) cluster_id: u64,
@@ -106,18 +119,25 @@ pub(crate) struct TcMeta {
     pub(crate) topology_gen: u64,
     pub(crate) partition: PartitionConfig,
     pub(crate) gc_base_lsn: u64,
+    /// Permanent non-zero random owner ID for this `TcLog` instance, sent in `Hello` and
+    /// persisted into each shard's `SHARD_META.last_writer_id` on the session's first write or
+    /// truncate so restarts distinguish harmless probes/connects and retries of our own
+    /// interrupted `Hello` from foreign history mutations.
+    pub(crate) tc_id: u64,
 }
 
 impl TcMeta {
-    fn from_cluster(cfg: &ClusterConfig, gc_base_lsn: u64) -> Self {
+    fn from_cluster(cfg: &ClusterConfig, gc_base_lsn: u64, tc_id: u64) -> Self {
         let num_shards = u32::try_from(cfg.endpoints.len()).expect("validated shard count");
         assert!(num_shards > 0, "cluster must have at least 1 shard");
+        assert!(tc_id != 0, "tc_id must be non-zero");
         Self {
             cluster_id: cfg.cluster_id,
             num_shards,
             topology_gen: cfg.topology_gen,
             partition: cfg.partition,
             gc_base_lsn,
+            tc_id,
         }
     }
 
@@ -140,8 +160,9 @@ impl TcMeta {
         buf[48..50].copy_from_slice(&self.partition.prefix_len.to_le_bytes());
         buf[50..52].copy_from_slice(&0u16.to_le_bytes());
         buf[52..60].copy_from_slice(&self.gc_base_lsn.to_le_bytes());
-        let crc = crc32c(&buf[0..60]);
-        buf[60..64].copy_from_slice(&crc.to_le_bytes());
+        buf[60..68].copy_from_slice(&self.tc_id.to_le_bytes());
+        let crc = crc32c(&buf[0..68]);
+        buf[68..72].copy_from_slice(&crc.to_le_bytes());
         buf
     }
 
@@ -155,8 +176,8 @@ impl TcMeta {
         if buf[0..8] != TC_META_MAGIC {
             return Err(corruption("invalid TC_META magic"));
         }
-        let stored_crc = u32::from_le_bytes(buf[60..64].try_into().unwrap());
-        let calc_crc = crc32c(&buf[0..60]);
+        let stored_crc = u32::from_le_bytes(buf[68..72].try_into().unwrap());
+        let calc_crc = crc32c(&buf[0..68]);
         if stored_crc != calc_crc {
             return Err(corruption("TC_META CRC32C mismatch"));
         }
@@ -172,6 +193,10 @@ impl TcMeta {
         if reserved != 0 {
             return Err(corruption("TC_META non-zero reserved field"));
         }
+        let tc_id = u64::from_le_bytes(buf[60..68].try_into().unwrap());
+        if tc_id == 0 {
+            return Err(corruption("TC_META has tc_id == 0"));
+        }
         Ok(Self {
             num_shards,
             cluster_id: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
@@ -182,6 +207,7 @@ impl TcMeta {
                 prefix_len: u16::from_le_bytes(buf[48..50].try_into().unwrap()),
             },
             gc_base_lsn: u64::from_le_bytes(buf[52..60].try_into().unwrap()),
+            tc_id,
         })
     }
 
@@ -678,18 +704,20 @@ pub(crate) struct TcLog {
 }
 
 impl TcLog {
-    /// Open and validate a TC redo log directory without mutating any `.tlog` segments on disk.
+    /// Open and validate a TC redo log directory without mutating `TC_META` or `.tlog` segments.
     ///
-    /// Disk mutations (genesis initialization, torn rollover removal, torn-tail truncation, and
-    /// pre-replay fsync) are deferred to [`TcLog::finalize_after_fence`], called only after
-    /// shards are fenced and validated against `(gc_base_lsn, current_lsn)`.
+    /// Creates `dir` if absent, acquires `TC_LOCK`, and removes any leftover `TC_META.tmp` file.
+    /// All state-changing log mutations (genesis `TC_META` creation, epoch update, torn rollover
+    /// removal, torn-tail truncation, and pre-replay fsync) are deferred to
+    /// [`TcLog::finalize_after_fence`], called only after shards are fenced and validated against
+    /// `(gc_base_lsn, current_lsn)`.
     pub(crate) fn open(
         dir: &Path,
         cluster_cfg: &ClusterConfig,
         segment_threshold_bytes: u64,
         full_fsync: bool,
     ) -> Result<Self> {
-        let expected_meta = TcMeta::from_cluster(cluster_cfg, 0);
+        let expected_meta = TcMeta::from_cluster(cluster_cfg, 0, generate_tc_id());
         assert!(
             segment_threshold_bytes >= 4096,
             "tc_log_segment_bytes must be validated >= 4096"
@@ -906,7 +934,15 @@ impl TcLog {
         self.meta.gc_base_lsn
     }
 
-    /// Apply any deferred recovery disk actions AFTER shard fencing has validated recovery bounds,
+    pub(crate) fn tc_id(&self) -> u64 {
+        self.meta.tc_id
+    }
+
+    pub(crate) fn meta_persisted(&self) -> bool {
+        self.meta_persisted
+    }
+
+    /// Apply any deferred recovery disk actions AFTER shard fencing has validated recovery bounds
     /// and durably fsync the active segment + directory BEFORE any epoch is replayed to shards.
     pub(crate) fn finalize_after_fence(&mut self) -> Result<()> {
         if !self.meta_persisted {

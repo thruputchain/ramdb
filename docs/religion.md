@@ -74,6 +74,6 @@ Being honest about doctrine means naming where the current implementation still 
    - Shards still maintain full MVCC version chains and a pinned `ReadView` ring for `GetAtFenced` fallback; stripping version chains down to single-version redo-only shards (where all active-snapshot versioning lives in the TC) would further cut shard memory overhead.
    - Pipelined async mode currently uses a local TC redo log (`TcLog`) and requires external single-TC exclusivity; replicating the TC log (e.g. via Raft/Paxos) would give high-availability async shipping without an external lease.
 3. **Hard memory ceiling, `O_DIRECT`, and cold-file CRC scrubbing:**
-   - Wire `Config::heap_bytes` to real per-shard live + retained arena accounting and propagate `Error::NoMemory` cleanly before mutating WAL or shard state (today `ShardArena::ensure_head` panics on `SegmentPool::alloc` OOM), making stuck `ReadView` retention directly observable.
+   - Wire `Config::heap_bytes` to real per-shard live + retained arena accounting so soft/hard memory ceilings propagate `Error::NoMemory` cleanly before exhausting OS memory (`SegmentPool::alloc` failures already propagate `Error::NoMemory` without panicking or poisoning shard locks), making stuck `ReadView` retention directly observable.
    - Optional Linux `O_DIRECT` for WAL and snapshots to avoid double-buffering RAM and eliminate Linux page-cache `errseq_t` ambiguity after a failed `fdatasync`.
    - Background read-only CRC scrubbing of cold WAL/snapshot files to catch silent bitrot before a restart or rollback depends on them.

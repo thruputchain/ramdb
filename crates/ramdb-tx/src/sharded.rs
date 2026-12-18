@@ -28,6 +28,11 @@ use crate::tc_log::TcLog;
 /// Default maximum in-flight epochs buffered between TC redo-log persistence and shard
 /// confirmation in pipelined async shipping mode.
 pub const DEFAULT_MAX_INFLIGHT_EPOCHS: usize = 64;
+/// Upper bound enforced by [`ShardedTxConfig::validate`] on
+/// [`ShardedTxConfig::read_pool_conns_per_shard`] (`DEFAULT_MAX_CONNECTIONS / 2` = `128`),
+/// leaving connection headroom on each shard for the active writer session, a takeover TC's
+/// `Probe`/`Hello`, and operator tools.
+pub const MAX_READ_POOL_CONNS_PER_SHARD: usize = ramdb_shard::server::DEFAULT_MAX_CONNECTIONS / 2;
 
 /// Configuration for opening a disaggregated [`crate::TxEngine`] backed by a `ramdb-shard`
 /// cluster and a local TC durable redo log.
@@ -39,7 +44,14 @@ pub struct ShardedTxConfig {
     /// Must be in `25..=ramdb::format::MAX_CHUNK_BYTES` and should not exceed the
     /// `ramdb::Config::max_item_bytes` configured on the shard servers.
     pub max_item_bytes: usize,
-    /// Maximum concurrent TCP read connections pooled per shard (default `32`).
+    /// Maximum concurrent TCP read connections pooled per shard (default `32`; must be in
+    /// `1..=MAX_READ_POOL_CONNS_PER_SHARD`, i.e., `1..=128`, leaving headroom under
+    /// `ramdb_shard::server::DEFAULT_MAX_CONNECTIONS` for the active writer session and a
+    /// takeover TC's `Probe`/`Hello`).
+    ///
+    /// Note: [`ShardedTxConfig::validate`] checks against `DEFAULT_MAX_CONNECTIONS`, not each
+    /// shard server's runtime-configured `max_connections`. If shard servers are started with a
+    /// smaller `max_connections` via `ShardServer::start_with_limits`, lower this setting to match.
     pub read_pool_conns_per_shard: usize,
     /// Roll over the TC redo log to a new `.tlog` segment after this many bytes (default `64 MiB`).
     pub tc_log_segment_bytes: u64,
@@ -91,10 +103,12 @@ impl ShardedTxConfig {
         if u32::try_from(self.cluster.endpoints.len()).is_err() {
             return Err(TxError::InvalidArgument("too many shard endpoints".into()));
         }
-        if self.read_pool_conns_per_shard == 0 {
-            return Err(TxError::InvalidArgument(
-                "read_pool_conns_per_shard must be >= 1".into(),
-            ));
+        if self.read_pool_conns_per_shard == 0
+            || self.read_pool_conns_per_shard > MAX_READ_POOL_CONNS_PER_SHARD
+        {
+            return Err(TxError::InvalidArgument(format!(
+                "read_pool_conns_per_shard must be in 1..={MAX_READ_POOL_CONNS_PER_SHARD}"
+            )));
         }
         if self.tc_log_segment_bytes < 4096 {
             return Err(TxError::InvalidArgument(
@@ -206,13 +220,75 @@ impl ShardedBackend {
         )?;
         let tc_wal_lsn = tc_log.current_lsn();
         let tc_gc_base = tc_log.gc_base_lsn();
+        let tc_id = tc_log.tc_id();
+        let tc_meta_persisted = tc_log.meta_persisted();
         let torn_tail_bytes_truncated = tc_log.torn_tail_bytes_truncated;
         let torn_tail_reason = tc_log.torn_tail_reason;
 
-        // Fence all N shards and verify TC-log recovery bounds strictly BEFORE any ahead shard
-        // is truncated and BEFORE any deferred TC log truncation is applied to disk.
-        let mut coordinator =
-            Coordinator::connect_and_recover_with_check(sharded_cfg.cluster.clone(), |statuses| {
+        // Check shard max_item_bytes, probed LSN bounds, and last-writer continuity BEFORE Hello
+        // (read-only Probe) so a misconfigured or stale TC fails without fencing anyone. Then
+        // fence all N shards with `tc_id` and re-check exact post-Hello LSN bounds and
+        // `last_writer_id` strictly BEFORE any ahead shard is truncated and BEFORE any deferred
+        // TC log mutation hits disk.
+        let check_last_writer = |statuses: &[ramdb_shard::ShardStatus]| -> io::Result<()> {
+            if tc_meta_persisted
+                && let Some(s) = statuses
+                    .iter()
+                    .find(|s| matches!(s.meta.last_writer_id, Some(w) if w != tc_id))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "shard {} history was modified by a different coordinator (shard last_writer_id={:?}, TC_META tc_id={:#018x}, shard lsn={}); refusing to reopen stale TC log",
+                        s.meta.shard_id, s.meta.last_writer_id, tc_id, s.current_lsn
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        let tc_max_item_bytes = sharded_cfg.max_item_bytes;
+        let mut invalid_arg: Option<String> = None;
+        let coord_res = Coordinator::connect_and_recover_with_hooks(
+            sharded_cfg.cluster.clone(),
+            tc_id,
+            |probed, _new_epoch| {
+                let min_shard_max = probed
+                    .iter()
+                    .map(|s| s.max_item_bytes as usize)
+                    .min()
+                    .unwrap_or(0);
+                if tc_max_item_bytes > min_shard_max {
+                    let msg = format!(
+                        "ShardedTxConfig::max_item_bytes ({tc_max_item_bytes}) exceeds minimum shard max_item_bytes ({min_shard_max})"
+                    );
+                    invalid_arg = Some(msg.clone());
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+                }
+                let probe_max_lsn = probed.iter().map(|s| s.current_lsn).max().unwrap_or(0);
+                if probe_max_lsn > tc_wal_lsn {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "cluster shard height ({probe_max_lsn}) exceeds TC redo log LSN ({tc_wal_lsn}); refusing to fence cluster"
+                        ),
+                    ));
+                }
+                let probe_common_lsn = probed.iter().map(|s| s.current_lsn).min().unwrap_or(0);
+                // At most one block can be in flight, so if even `probe_common_lsn + 1 < tc_gc_base`
+                // the cluster cannot possibly reach `tc_gc_base` by the time Hello runs.
+                if probe_common_lsn.saturating_add(1) < tc_gc_base {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "cluster common_lsn ({probe_common_lsn}) is below TC redo log gc_base_lsn ({tc_gc_base}); refusing to fence cluster"
+                        ),
+                    ));
+                }
+                check_last_writer(probed)?;
+                Ok(())
+            },
+            |statuses| {
+                check_last_writer(statuses)?;
                 let common_lsn = statuses.iter().map(|s| s.current_lsn).min().unwrap_or(0);
                 let max_lsn = statuses.iter().map(|s| s.current_lsn).max().unwrap_or(0);
                 if max_lsn > tc_wal_lsn {
@@ -232,10 +308,20 @@ impl ShardedBackend {
                     ));
                 }
                 Ok(())
-            })
-            .map_err(|e| TxError::Storage(ramdb::Error::Io(e)))?;
+            },
+        );
+        let mut coordinator = match coord_res {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(msg) = invalid_arg {
+                    return Err(TxError::InvalidArgument(msg));
+                }
+                return Err(TxError::Storage(ramdb::Error::Io(e)));
+            }
+        };
 
-        // Apply any deferred TC log mutations and fsync recovered segments BEFORE shard replay.
+        // Apply any deferred TC log mutations (including genesis TC_META creation) and fsync
+        // recovered segments BEFORE shard replay.
         tc_log.finalize_after_fence()?;
 
         let common_lsn = coordinator.confirmed_lsn();
@@ -269,7 +355,8 @@ impl ShardedBackend {
             sharded_cfg.read_pool_conns_per_shard,
             coordinator.coordinator_epoch(),
         )
-        .map_err(|e| TxError::Storage(ramdb::Error::Io(e)))?;
+        .map_err(|e| TxError::Storage(ramdb::Error::Io(e)))?
+        .with_confirmed_lsn(coordinator.confirmed_lsn_handle());
 
         Ok(Self {
             num_shards,
