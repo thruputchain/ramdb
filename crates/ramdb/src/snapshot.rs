@@ -367,7 +367,13 @@ pub fn write_snapshot_from_view(
         SnapshotWriter::create_in_existing_dir(dir, end_lsn, max_item_bytes, full_fsync)?;
     let mut shard_staging: Vec<u8> = Vec::with_capacity(64 * 1024);
 
+    #[cfg(test)]
+    let mid_shard = map.shard_count() / 2;
     for shard_idx in 0..map.shard_count() {
+        #[cfg(test)]
+        if shard_idx == mid_shard {
+            crate::sync_point::hit(crate::sync_point::SyncPoint::SnapshotMidScan);
+        }
         shard_staging.clear();
         // Copy this shard's visible records under the shard read lock, then release
         // the lock before any CRC or disk I/O.

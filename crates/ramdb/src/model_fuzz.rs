@@ -33,7 +33,7 @@ const MAX_SHRINK_STEPS: usize = 256;
 const MAX_PINNED_VIEWS: usize = 8;
 const MAX_DETACHED_HANDLES: usize = 4;
 const INLINE_HISTORY_EDGE: usize = 32;
-const ABSENT_PROBE_KEY: &[u8] = b"__never_written_probe__";
+pub(crate) const ABSENT_PROBE_KEY: &[u8] = b"__never_written_probe__";
 
 /// Controls oracle behavior so a negative-control test can prove the harness catches
 /// and minimizes a deliberately wrong model update.
@@ -45,24 +45,24 @@ enum ModelMode {
 }
 
 #[derive(Clone, Debug)]
-struct SwarmConfig {
-    cfg: Config,
-    key_space: usize,
-    snapshot_cadence: usize,
-    large_value_bias: bool,
-    op_count: usize,
+pub(crate) struct SwarmConfig {
+    pub(crate) cfg: Config,
+    pub(crate) key_space: usize,
+    pub(crate) snapshot_cadence: usize,
+    pub(crate) large_value_bias: bool,
+    pub(crate) op_count: usize,
 }
 
 /// Compact deterministic value descriptor so shrunk repros print concisely even for >32 KiB values.
 #[derive(Clone, Copy, Debug)]
-struct ValSpec {
-    len: usize,
-    seed_byte: u8,
-    seq: u32,
+pub(crate) struct ValSpec {
+    pub(crate) len: usize,
+    pub(crate) seed_byte: u8,
+    pub(crate) seq: u32,
 }
 
 impl ValSpec {
-    fn materialize(self) -> Vec<u8> {
+    pub(crate) fn materialize(self) -> Vec<u8> {
         if self.len == 0 {
             return Vec::new();
         }
@@ -88,14 +88,14 @@ impl ValSpec {
 }
 
 #[derive(Clone, Debug)]
-enum WriteOp {
+pub(crate) enum WriteOp {
     Put { key: Vec<u8>, val: ValSpec },
     PutTagged { key: Vec<u8>, tag: u8, val: ValSpec },
     Remove { key: Vec<u8> },
 }
 
 impl WriteOp {
-    fn key(&self) -> &[u8] {
+    pub(crate) fn key(&self) -> &[u8] {
         match self {
             Self::Put { key, .. } | Self::PutTagged { key, .. } | Self::Remove { key } => key,
         }
@@ -158,13 +158,13 @@ struct Program {
 /// Structured check error pairing a stable assertion signature (used by the shrinker so
 /// minimized candidates preserve the same failing assertion) with a human-readable diagnostic.
 #[derive(Clone, Debug)]
-struct CheckErr {
-    sig: String,
-    msg: String,
+pub(crate) struct CheckErr {
+    pub(crate) sig: String,
+    pub(crate) msg: String,
 }
 
 impl CheckErr {
-    fn new(sig: impl Into<String>, msg: impl Into<String>) -> Self {
+    pub(crate) fn new(sig: impl Into<String>, msg: impl Into<String>) -> Self {
         Self {
             sig: sig.into(),
             msg: msg.into(),
@@ -182,7 +182,7 @@ struct Failure {
     message: String,
 }
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(pub(crate) PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -190,7 +190,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn gen_swarm_config(seed: u64, rng: &mut Rng) -> SwarmConfig {
+pub(crate) fn gen_swarm_config(seed: u64, rng: &mut Rng) -> SwarmConfig {
     const HEAP_CHOICES: &[usize] = &[1 << 20, 16 << 20, 256 << 20];
     const INITIAL_BUCKETS_CHOICES: &[usize] = &[0, 1, 8, 16, 64, 256];
     // Weight toward 1 and 2 shards so 64 KiB segments fill, roll over, and clean aggressively.
@@ -251,7 +251,7 @@ fn gen_swarm_config(seed: u64, rng: &mut Rng) -> SwarmConfig {
     }
 }
 
-fn gen_key(rng: &mut Rng, key_space: usize) -> Vec<u8> {
+pub(crate) fn gen_key(rng: &mut Rng, key_space: usize) -> Vec<u8> {
     let idx = rng.gen_range(key_space);
     match rng.gen_range(4) {
         0 => format!("k{idx}").into_bytes(),
@@ -260,7 +260,7 @@ fn gen_key(rng: &mut Rng, key_space: usize) -> Vec<u8> {
     }
 }
 
-fn gen_val_len(rng: &mut Rng, key_len: usize, swarm: &SwarmConfig) -> usize {
+pub(crate) fn gen_val_len(rng: &mut Rng, key_len: usize, swarm: &SwarmConfig) -> usize {
     let max_fit = swarm.cfg.max_item_bytes.saturating_sub(24 + key_len);
 
     // Occasionally generate an oversized value to verify `Error::TooBig` leaves state untouched.
@@ -309,7 +309,7 @@ fn gen_val_len(rng: &mut Rng, key_len: usize, swarm: &SwarmConfig) -> usize {
     if max_fit == 0 { 0 } else { raw.min(max_fit) }
 }
 
-fn gen_write_op(rng: &mut Rng, swarm: &SwarmConfig, seq: &mut u32) -> WriteOp {
+pub(crate) fn gen_write_op(rng: &mut Rng, swarm: &SwarmConfig, seq: &mut u32) -> WriteOp {
     *seq = seq.wrapping_add(1);
     let key = gen_key(rng, swarm.key_space);
     match rng.gen_range(10) {
@@ -472,7 +472,7 @@ fn generate_program(seed: u64) -> Program {
 
 /// Independent check of the documented item-size budget (`!key.is_empty()`, `key_len <= u16::MAX`,
 /// `24 + key_len + val_len <= max_item_bytes`) so the model does not delegate the boundary to `format::item_fits`.
-fn expected_fits(op: &WriteOp, max_item_bytes: usize) -> bool {
+pub(crate) fn expected_fits(op: &WriteOp, max_item_bytes: usize) -> bool {
     let (key_len, val_len) = match op {
         WriteOp::Put { key, val } | WriteOp::PutTagged { key, val, .. } => (key.len(), val.len),
         WriteOp::Remove { key } => (key.len(), 0),
@@ -499,7 +499,7 @@ fn apply_oracle_write(oracle: &mut VersionedOracle, op: &WriteOp, mode: ModelMod
     }
 }
 
-fn collect_tagged(
+pub(crate) fn collect_tagged(
     label: &str,
     visit: impl FnOnce(&mut dyn FnMut(&[u8], u8, &[u8])),
 ) -> TaggedState {
@@ -512,7 +512,7 @@ fn collect_tagged(
     out
 }
 
-fn check_point_read(
+pub(crate) fn check_point_read(
     sig_prefix: &'static str,
     label: &str,
     key: &[u8],
@@ -546,7 +546,7 @@ fn check_point_read(
     Ok(())
 }
 
-fn check_read_only_db(
+pub(crate) fn check_read_only_db(
     dir: &Path,
     lsn: u64,
     cfg: &Config,
@@ -559,6 +559,7 @@ fn check_read_only_db(
             format!("open_at_lsn({lsn}) failed: {e:?}"),
         )
     })?;
+    ro.debug_assert_invariants();
     if ro.loaded_lsn() != lsn {
         return Err(CheckErr::new(
             "open_at_lsn.loaded_lsn",
@@ -863,6 +864,7 @@ impl Harness {
 
     fn check_all(&self) -> Result<(), CheckErr> {
         let live = self.live();
+        live.db.debug_assert_invariants();
         let st = live.db.stats();
         if st.current_lsn != self.oracle.committed_lsn() {
             return Err(CheckErr::new(
@@ -1711,7 +1713,7 @@ fn run_program_inner(
 
 /// Normalize a caught panic message and source location so the shrinker preserves the exact
 /// panic site while allowing dynamic counts/indices to change as ops are dropped.
-fn panic_signature(location: Option<&str>, msg: &str) -> String {
+pub(crate) fn panic_signature(location: Option<&str>, msg: &str) -> String {
     let first_line = msg.lines().next().unwrap_or(msg);
     let mut norm = String::with_capacity(first_line.len().min(96) + 64);
     norm.push_str("panic:");
@@ -1763,11 +1765,9 @@ fn ensure_panic_loc_hook() {
     });
 }
 
-fn run_program(program: &Program, mode: ModelMode) -> Result<(), Failure> {
-    let _hash_seed = TestHashSeedGuard::install(program.seed);
-    let last_op = AtomicUsize::new(0);
-    let last_lsn = AtomicU64::new(0);
-
+pub(crate) fn catch_with_panic_loc<T>(
+    f: impl FnOnce() -> T,
+) -> Result<T, (Option<String>, String)> {
     ensure_panic_loc_hook();
     struct CapturePanicLocGuard;
     impl Drop for CapturePanicLocGuard {
@@ -1782,22 +1782,27 @@ fn run_program(program: &Program, mode: ModelMode) -> Result<(), Failure> {
     });
     let _capture_guard = CapturePanicLocGuard;
 
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        run_program_inner(program, mode, &last_op, &last_lsn)
-    }));
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic".to_string()
+        };
+        let loc = CAPTURED_PANIC_LOC.with(|cell| cell.borrow_mut().as_mut().and_then(Option::take));
+        (loc, msg)
+    })
+}
 
-    match res {
+fn run_program(program: &Program, mode: ModelMode) -> Result<(), Failure> {
+    let _hash_seed = TestHashSeedGuard::install(program.seed);
+    let last_op = AtomicUsize::new(0);
+    let last_lsn = AtomicU64::new(0);
+
+    match catch_with_panic_loc(|| run_program_inner(program, mode, &last_op, &last_lsn)) {
         Ok(res) => res,
-        Err(payload) => {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "non-string panic".to_string()
-            };
-            let loc =
-                CAPTURED_PANIC_LOC.with(|cell| cell.borrow_mut().as_mut().and_then(Option::take));
+        Err((loc, msg)) => {
             let op_index = last_op.load(Ordering::Relaxed);
             let op_desc = program
                 .ops
@@ -1951,7 +1956,7 @@ fn shrink_program(initial: &Program, initial_fail: Failure, mode: ModelMode) -> 
     (best, best_fail)
 }
 
-fn parse_hex_seed(raw: &str) -> u64 {
+pub(crate) fn parse_hex_seed(raw: &str) -> u64 {
     let trimmed = raw.trim();
     let hex = trimmed
         .strip_prefix("0x")

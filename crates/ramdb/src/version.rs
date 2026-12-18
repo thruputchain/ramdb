@@ -18,6 +18,18 @@ impl ViewsState {
             None => self.committed_lsn,
         }
     }
+
+    #[inline]
+    fn debug_assert_invariants(&self) {
+        debug_assert_eq!(self.active.is_empty(), self.total_views == 0);
+        debug_assert!(self.active.len() <= self.total_views);
+        #[cfg(test)]
+        {
+            debug_assert_eq!(self.total_views, self.active.values().sum::<usize>());
+            debug_assert!(self.active.values().all(|&cnt| cnt > 0));
+            debug_assert!(self.active.keys().all(|&lsn| lsn <= self.committed_lsn));
+        }
+    }
 }
 
 pub struct VersionTracker {
@@ -62,6 +74,8 @@ impl VersionTracker {
 
     /// Atomically publish a newly durable commit LSN and update the GC safe bound.
     pub fn advance_committed(&self, new_lsn: u64) {
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::PublishBeforeCommitted);
         {
             let mut st = self.mu.lock().unwrap();
             debug_assert!(new_lsn >= st.committed_lsn);
@@ -69,8 +83,12 @@ impl VersionTracker {
             // `committed_lsn` MUST be published before `fast_gc_safe_lsn` so no writer can
             // prune `entry.prev` before a reader acquiring the shard read lock sees `new_lsn`.
             self.committed_lsn.store(new_lsn, Ordering::Release);
-            self.fast_gc_safe_lsn
-                .store(st.fast_gc_safe(), Ordering::Release);
+            #[cfg(test)]
+            crate::sync_point::hit(crate::sync_point::SyncPoint::PublishAfterCommittedBeforeFastGc);
+            let next_safe = st.fast_gc_safe();
+            debug_assert!(next_safe >= self.fast_gc_safe_lsn.load(Ordering::Relaxed));
+            st.debug_assert_invariants();
+            self.fast_gc_safe_lsn.store(next_safe, Ordering::Release);
         }
         if let Some(ref cb) = self.gc_notify {
             cb();
@@ -83,6 +101,7 @@ impl VersionTracker {
         let lsn = st.committed_lsn;
         *st.active.entry(lsn).or_insert(0) += 1;
         st.total_views += 1;
+        st.debug_assert_invariants();
         // `lsn == st.committed_lsn`, so `fast_gc_safe` does not decrease.
         lsn
     }
@@ -96,6 +115,7 @@ impl VersionTracker {
             .expect("clone_pin called for unpinned LSN");
         *entry += 1;
         st.total_views += 1;
+        st.debug_assert_invariants();
     }
 
     /// Release one pin on `lsn`. Notifies GC whenever the last reference to ANY pinned LSN
@@ -113,13 +133,19 @@ impl VersionTracker {
                 st.total_views -= 1;
             }
             if removed {
-                self.fast_gc_safe_lsn
-                    .store(st.fast_gc_safe(), Ordering::Release);
+                let next_safe = st.fast_gc_safe();
+                debug_assert!(next_safe >= self.fast_gc_safe_lsn.load(Ordering::Relaxed));
+                self.fast_gc_safe_lsn.store(next_safe, Ordering::Release);
             }
+            st.debug_assert_invariants();
             removed
         };
-        if lsn_removed && let Some(ref cb) = self.gc_notify {
-            cb();
+        if lsn_removed {
+            #[cfg(test)]
+            crate::sync_point::hit(crate::sync_point::SyncPoint::UnpinAfterFastGcBeforeNotify);
+            if let Some(ref cb) = self.gc_notify {
+                cb();
+            }
         }
     }
 
