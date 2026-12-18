@@ -30,6 +30,8 @@ pub fn break_even_bytes(flush_s: f64, bandwidth_bps: f64) -> f64 {
 /// Early writeback starts moving `writeback_bytes` during the put phase, so at best the put
 /// time hides that much transfer. The tail, written after the last writeback call, always moves
 /// inside the sync. Without writeback (`writeback_bytes` = 0) this is flush + transfer.
+/// `writeback_bytes` counts frame headers and `wal_bytes` does not; the ~0.4% skew is below the
+/// model's noise, and the tail clamps at 0.
 pub fn predict_sync_s(
     flush_s: f64,
     wal_bytes: f64,
@@ -99,6 +101,9 @@ mod tests {
         // Puts (100 ms) longer than the transfer: only the tail remains.
         let s = predict_sync_s(flush, wal, wb, 100.0e-3, bw);
         assert!((s - (0.1e-3 + 2.0e-3)).abs() < 1.0e-6);
+        // Written-back count above the payload count: the tail clamps at 0.
+        let s = predict_sync_s(flush, wal, wal * 1.01, 100.0e-3, bw);
+        assert!((s - flush).abs() < 1.0e-9);
     }
 
     #[test]

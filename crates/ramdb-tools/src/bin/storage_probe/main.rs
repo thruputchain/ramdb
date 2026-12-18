@@ -1,6 +1,7 @@
 //! Storage probe: measures the flush cost and write bandwidth of the device
 //! that holds NEW_DIR, runs a RamDB epoch sweep there, and compares each
-//! measured sync with the model `flush cost + WAL bytes ÷ bandwidth`.
+//! measured sync with the estimate from `model::predict_sync_s`: the flush cost
+//! plus the WAL transfer that early writeback did not overlap with the puts.
 //!
 //! Usage: storage_probe NEW_DIR [--full-fsync] [--quick]
 //!
@@ -177,7 +178,7 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
     put("concurrent_flush_p50_us", us(m.conc_p50));
     put("concurrent_flush_p99_us", us(m.conc_p99));
 
-    put("wal_writeback_bytes", writeback_bytes().to_string());
+    put("wal_writeback_bytes", writeback_threshold().to_string());
 
     let bw = model_bandwidth(m, model_applies);
     let break_even = bw.map(|b| break_even_bytes(m.flush_p50, b));
@@ -211,19 +212,28 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
     out
 }
 
+/// Median of the per-epoch predictions. Each epoch's put time and writeback bytes go together,
+/// so medians taken per input would mix different epochs.
 fn predict_row(flush_s: f64, row: &SweepRow, bandwidth_bps: f64) -> f64 {
-    predict_sync_s(
-        flush_s,
-        row.wal_bytes,
-        row.writeback_bytes,
-        row.put_s,
-        bandwidth_bps,
-    )
+    let mut preds: Vec<f64> = row
+        .epochs
+        .iter()
+        .map(|e| {
+            predict_sync_s(
+                flush_s,
+                e.wal_bytes,
+                e.writeback_bytes,
+                e.put_s,
+                bandwidth_bps,
+            )
+        })
+        .collect();
+    percentile(&mut preds, 50.0)
 }
 
 /// Early-writeback threshold the sweep runs with: the default `Config`, which only applies it on
 /// Linux.
-fn writeback_bytes() -> usize {
+fn writeback_threshold() -> usize {
     if cfg!(target_os = "linux") {
         ramdb::Config::default().wal_writeback_bytes
     } else {
@@ -358,7 +368,7 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
         let pred = bw.map(|b| predict_row(flush_p50, row, b));
         eprintln!(
             "sweep {name:>3} ({} B target, {} ops): put {} ms, \
-             sync measured {} ms vs predicted {} ({} of {} WAL bytes early, {} written back)",
+             sync measured {} ms vs predicted {} ({} of {} WAL bytes early, {} submitted for writeback)",
             row.target_bytes,
             row.ops,
             ms(row.put_s),
@@ -436,6 +446,11 @@ mod tests {
                     wal_bytes: size as f64,
                     early_bytes: 0.0,
                     writeback_bytes: 0.0,
+                    epochs: vec![sweep::EpochSample {
+                        put_s: 1e-3,
+                        wal_bytes: size as f64,
+                        writeback_bytes: 0.0,
+                    }],
                 })
                 .collect(),
         }
@@ -452,6 +467,26 @@ mod tests {
         assert_eq!(out.len(), 39);
         assert_eq!(keys.len(), 39);
         assert!(out.iter().all(|(_, v)| v != "NA"));
+    }
+
+    #[test]
+    fn report_prediction_uses_measured_writeback() {
+        let pred = |m: &Measured| -> Vec<String> {
+            report(m, true)
+                .into_iter()
+                .filter(|(k, _)| k.ends_with("_pred_sync_ms"))
+                .map(|(_, v)| v)
+                .collect()
+        };
+        let mut m = measured(Some(1e9));
+        let without = pred(&m);
+        for e in m.rows.iter_mut().flat_map(|r| &mut r.epochs) {
+            e.put_s = 1.0;
+            e.writeback_bytes = e.wal_bytes;
+        }
+        // Everything written back during a long put phase: only the flush remains.
+        assert!(pred(&m).iter().all(|v| v == &ms(m.flush_p50)));
+        assert_ne!(pred(&m), without);
     }
 
     #[test]
