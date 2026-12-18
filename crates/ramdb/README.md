@@ -1,8 +1,14 @@
 # RamDB (`ramdb`)
 
-Embedded, persistent, RAM-resident hash key-value store in Rust with batched durable WAL writes, consistent committed-version reads, and online full snapshots.
+**RamDB is a toolkit for building database applications in Rust.** Your application groups related changes into a batch. Worker threads apply them in parallel to an embedded, in-memory key-value store. One call to `sync()` commits the entire batch to disk and makes it visible to readers.
 
-**Think of RamDB as a sharded `HashMap` committed in durable epochs, with MVCC snapshots and crash recovery.** It is embedded like SQLite or `redb`, RAM-resident like Redis, `libc`-only (zero transitive dependencies, 100% safe map/MVCC/WAL/recovery backend), and built for millions of batched durable writes per second without LSM compaction stalls.
+RamDB grew out of [Stellar Project Thruput](https://www.thruput.network/), a blockchain execution engine designed to scale payments to billions of people. In [Stellar’s benchmark](https://stellar.org/blog/foundation-news/introducing-stellar-project-thruput), one validator running on eight machines executed **7 million payments per second** between just 100 hot accounts.
+
+[Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) and [Ryan Stutsman](https://rstutsman.github.io/) wrote the [original C++ store](https://github.com/thruputchain/hogd/tree/main/hogd/ramdb) that Thruput uses for account balances and smart contract state. Ryan and the Thruput team are building the standalone Rust version.
+
+Thruput batches transactions by block. An inventory service could batch stock updates by shipment, or a game server could batch world updates by tick.
+
+[Examples and companion crates](https://github.com/thruputchain/ramdb#what-its-for) · [Benchmarks](https://github.com/thruputchain/ramdb/blob/main/docs/benchmarks.md) · [Crash testing](https://github.com/thruputchain/ramdb/blob/main/docs/testing.md)
 
 ## Quick Start
 
@@ -44,8 +50,6 @@ fn main() -> ramdb::Result<()> {
     Ok(())
 }
 ```
-
-> **Note on `Epoch` drop semantics & memory:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). KV records and `> 32 B` MVCC history up to 32 KiB live in a built-in `mmap`-backed 64 KiB segment pool with bimodal cleaning, so no external allocator is required.
 
 ## Companion Crates & Documentation
 

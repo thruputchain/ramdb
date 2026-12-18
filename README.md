@@ -1,39 +1,30 @@
 # RamDB
 
-Embedded, persistent, RAM-resident hash key-value store in Rust with batched durable WAL writes, consistent committed-version reads, and online full snapshots.
+**RamDB is a toolkit for building database applications in Rust.** Your application groups related changes into a batch. Worker threads apply them in parallel to an embedded, in-memory key-value store. One call to `sync()` commits the entire batch to disk and makes it visible to readers.
 
-**Think of RamDB as a sharded `HashMap` committed in durable epochs, with MVCC snapshots and crash recovery.** It is embedded like SQLite or `redb`, RAM-resident like Redis, `libc`-only (zero transitive dependencies, 100% safe map/MVCC/WAL/recovery backend), and built for millions of batched durable writes per second without LSM compaction stalls.
+RamDB grew out of [Stellar Project Thruput](https://www.thruput.network/), a blockchain execution engine designed to scale payments to billions of people. In [Stellar’s benchmark](https://stellar.org/blog/foundation-news/introducing-stellar-project-thruput), one validator running on eight machines executed **7 million payments per second** between just 100 hot accounts.
+
+[Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) and [Ryan Stutsman](https://rstutsman.github.io/) wrote the [original C++ store](https://github.com/thruputchain/hogd/tree/main/hogd/ramdb) that Thruput uses for account balances and smart contract state. Ryan and the Thruput team are building the standalone Rust version.
+
+Thruput batches transactions by block. An inventory service could batch stock updates by shipment, or a game server could batch world updates by tick.
+
+[Quick start](#quick-start) · [Benchmarks](docs/benchmarks.md) · [Crash testing](docs/testing.md) · [Architecture](docs/architecture.md)
 
 ## What It's For
 
-RamDB is built around a four-part workload contract:
+Use RamDB when your live data fits in RAM, you look up records by key, and you can group writes into batches called *epochs*. One coordinator controls each epoch. A `ReadView` pins a committed snapshot while later batches run.
 
-- **Live state fits in RAM:** on one host, or partitioned across hosts with [`ramdb-shard`](crates/ramdb-shard/README.md).
-- **Key-value hash access:** point lookups, overwrites, deletes, and full scans (no ordered range scans).
-- **Single-coordinator batched epochs:** one coordinator opens an `Epoch`, worker threads apply mutations in parallel, and `sync()` commits the batch with one `fdatasync`.
-- **Concurrent committed reads:** `Reader` and pinned multi-key `ReadView`s read consistent committed state without blocking commits.
+Start with the embedded [`ramdb`](crates/ramdb/) crate. It handles the write-ahead log, crash recovery, and online snapshots. Its only external dependency is `libc`.
 
-Typical workloads:
-
-- **Deterministic state machines and consensus / blockchain execution:** apply a block of mutations in parallel, commit with one `fdatasync`, serve concurrent committed reads to RPC/indexers, and roll back cleanly on reorgs or partial shard crashes via `open_truncate`.
-- **Ledgers, clearing, and accounting engines:** millions of batched durable balance updates per second, with `ReadView` providing atomic multi-key reads while new batches commit ([`ledger.rs`](crates/ramdb/examples/ledger.rs)).
-- **Order books, matching engines, and risk / position state:** sub-microsecond in-memory lookups with batched WAL durability and fast snapshot recovery on restart.
-- **Custom stateful servers, sharded daemons, and serializable KV transactions:** use core `ramdb` with a custom group-commit loop ([`group_commit.rs`](crates/ramdb/examples/group_commit.rs)), scale horizontally with [`ramdb-shard`](crates/ramdb-shard/README.md), or use [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable OCC transactions (fused in-process or disaggregated across shards with zero 2PC).
-
-| Compared to… | How RamDB differs |
+| What you want to build | Where to start |
 | --- | --- |
-| **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and online snapshots that drop shard locks before disk I/O. If you only need a volatile in-memory map without durability or consistent snapshots, use a plain map directly. |
-| **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing — single-node, with no built-in replication. |
-| **RocksDB (LSM)** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no compaction stalls or LSM write amplification, and zero C++ toolchain (`libc`-only). |
-| **`redb` / LMDB / SQLite (B-tree)** | Trades disk-backed datasets and range/SQL queries for parallel multi-threaded writes inside an epoch and append-only WAL commits instead of copy-on-write B-tree page amplification. |
+| A server that batches individual client writes and acknowledges them after commit | [Group commit example](crates/ramdb/examples/group_commit.rs) |
+| A ledger that can audit balances while transfers continue | [Ledger example](crates/ramdb/examples/ledger.rs) |
+| A service that partitions data across several databases in one process | [Sharding example](crates/ramdb/examples/sharded.rs) |
+| A store that splits state across hosts and replays batches from your own log | [`ramdb-shard`](crates/ramdb-shard/README.md) |
+| An application that needs strictly serializable transactions, locally or across shards | [`ramdb-tx`](crates/ramdb-tx/README.md) |
 
-**Tradeoffs & non-goals:**
-
-- **Dataset fits in RAM, hash-indexed only:** no ordered range/prefix scans, secondary indexes, or empty keys.
-- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](crates/ramdb-shard/README.md) for zero-2PC sharding, or [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable key-value transactions.
-- **Recovery and full snapshots scale with live state size:** startup streams the latest snapshot plus WALs into RAM, and long-lived `ReadView`s retain overwritten versions until dropped.
-
-Pick RocksDB, SQLite, `redb`, or Postgres if your working set exceeds RAM or you need ordered range queries or multi-statement SQL transactions.
+RamDB supports point lookups, overwrites, deletes, and full scans. Choose another store if you need ordered range scans, secondary indexes, or SQL. See [tradeoffs and alternatives](#tradeoffs-and-alternatives).
 
 ## Quick Start
 
@@ -76,11 +67,24 @@ fn main() -> ramdb::Result<()> {
 }
 ```
 
-> **Note on `Epoch` drop semantics & memory:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). KV records and `> 32 B` MVCC history up to 32 KiB live in a built-in `mmap`-backed 64 KiB segment pool with bimodal cleaning, so no external allocator is required. See [docs/religion.md](docs/religion.md) for the design principles and [docs/architecture.md](docs/architecture.md) for the full durability, failure, and memory architecture (including `ramdb::live` parallel-batch APIs).
+## Tradeoffs and Alternatives
+
+| Compared to… | How RamDB differs |
+| --- | --- |
+| **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and online snapshots that drop shard locks before disk I/O. If you only need a volatile in-memory map without durability or consistent snapshots, use a plain map directly. |
+| **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing — single-node, with no built-in replication. |
+| **RocksDB (LSM)** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no compaction stalls or LSM write amplification, and zero C++ toolchain (`libc`-only). |
+| **`redb` / LMDB / SQLite (B-tree)** | Trades disk-backed datasets and range/SQL queries for parallel multi-threaded writes inside an epoch and append-only WAL commits instead of copy-on-write B-tree page amplification. |
+
+**Tradeoffs & non-goals:**
+
+- **Dataset fits in RAM, hash-indexed only:** no ordered range/prefix scans, secondary indexes, or empty keys.
+- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](crates/ramdb-shard/README.md) for zero-2PC sharding, or [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable key-value transactions.
+- **Recovery and full snapshots scale with live state size:** startup streams the latest snapshot plus WALs into RAM, and long-lived `ReadView`s retain overwritten versions until dropped.
 
 ## Origin & Lineage
 
-RamDB builds on the RAM-resident persistent storage engine originally created in C++ by the [Thruput (`hogd`)](https://github.com/thruputchain/hogd) team — initially co-authored by [Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah), with major contributions from Stutsman, [Geoffrey Ramseyer](https://www.scs.stanford.edu/~geoff/), and the broader Thruput engineering team.
+[Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah) wrote the [original C++ implementation](https://github.com/thruputchain/hogd/commit/b8f80820a83ec34a7ff2f7fe87abc6a4b09f9f72) for Thruput’s [`hogd`](https://github.com/thruputchain/hogd) in 2025. Stutsman, [Geoffrey Ramseyer](https://www.scs.stanford.edu/~geoff/), and the wider Thruput engineering team made major contributions to the engine.
 
 Its design draws on a decade of systems and database research:
 
