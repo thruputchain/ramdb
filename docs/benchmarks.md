@@ -10,7 +10,7 @@ All write numbers below measure **batched durable throughput** (one `fdatasync` 
 - **`hotread`**: continuous concurrent `Reader` lookups across 262,144 keys (spread keys vs. single hot key).
 - **`shard_bench`**: multi-process `ramdb-shard` cluster over TCP loopback with per-block parallel `ApplyBlock` and cross-shard `GetAt`.
 - **`tx_bench`**: `ramdb-tx` strictly serializable OCC transactions (`rw-disjoint` 2-account transfers across 10k accounts, `rw-hot-64` contended transfers across 64 accounts, `mixed-80-20`, and `ro-4key` zero-fsync reads) in fused local mode and 4-shard disaggregated mode (sync `async_epochs=0` vs pipelined `async_epochs=64`).
-- **`storage_probe`**: flush cost, write bandwidth and a RamDB epoch sweep on one directory. It prints the inputs of the [performance model](#storage-and-the-performance-model). `scripts/bench-storage.sh` runs it and the storage-sensitive benchmarks on several mounts.
+- **`storage_probe`**: flush cost, write bandwidth and a RamDB epoch sweep on one directory. It prints the inputs of the [performance model](#storage-and-the-performance-model).
 
 ## Storage and the performance model
 
@@ -76,7 +76,7 @@ At 8 MiB and 32 MiB the prediction is within 25% of the measured sync on both bl
 
 ### Workloads across the three mounts
 
-`scripts/bench-storage.sh -r 3` on the three mounts, with runs interleaved across mounts. Cells show the median of 3 runs (min–max). No run had more than 1.1 co-tenant cores.
+Each benchmark ran 3 times on each mount, with runs interleaved across mounts. Cells show the median of 3 runs (min–max). No run had more than 1.1 co-tenant cores.
 
 `qualify` (64 workers, `WA=16384`: 16 KiB write-ahead, `Config::wal_write_ahead_bytes`; 9.4 MB WAL per epoch):
 
@@ -121,10 +121,10 @@ The spread was under 20% of the median for every row except local `rw-disjoint` 
 
 ### Noise
 
-Host noise can look like a storage effect. The numbers above follow these rules:
+Host noise can look like a storage effect. The numbers above follow these rules. Follow them when you repeat the measurements:
 
 - Each benchmark runs 3 times per mount, interleaved across mounts to spread host drift. Tables show the median and the range.
-- Each run records co-tenant CPU: the host busy CPU (user + nice + system + steal) minus the benchmark's own CPU, over the run. Interrupt time is left out, because sharded `tx_bench` causes loopback softirq work that would read as co-tenant load. Runs with more than 2 co-tenant cores on average are not used.
+- Record co-tenant CPU for each run: the host busy CPU (user + nice + system + steal) from `/proc/stat` minus the benchmark's own CPU, over the run. Interrupt time is left out, because sharded `tx_bench` causes loopback softirq work that would read as co-tenant load. Runs with more than 2 co-tenant cores on average are not used.
 - Co-tenant CPU does not catch device-level variation. The PLP NVMe `qualify` sync moved between 12 and 43 ms per epoch from run to run with no other CPU or I/O load. Look at the range, not only the median.
 
 ## Linux — AMD EPYC 9554 (64c / 128t, Linux 6.18, `/dev/md0` ext4 `fdatasync`)
@@ -238,12 +238,9 @@ cargo run --release -p ramdb-tx --bin tx_bench -- --mode local --threads 32 --se
 cargo run --release -p ramdb-tx --bin tx_bench -- --mode sharded --shards 4 --async-epochs 64 --threads 32 --secs 5
 ```
 
-To place a disk on the [performance model](#storage-and-the-performance-model), run `storage_probe` on it. To compare mounts, run `scripts/bench-storage.sh` (Linux only). It builds the release binaries, runs `storage_probe` once per directory, then runs `qualify` (64 workers, `WA=16384`), `churn` (200 rounds) and `tx_bench` (local, 4-shard sync and async) REPS times, interleaved across the directories. Each directory must be empty or new. It writes raw outputs, co-tenant CPU per run and `summary.md` to `OUT_DIR` (default `./bench-storage-<timestamp>`). With 3 directories and `-r 3` it takes about 15 minutes.
+To place a disk on the [performance model](#storage-and-the-performance-model), run `storage_probe` on it. To compare mounts, run `qualify` (64 workers, `WA=16384`), `churn` (200 rounds) and `tx_bench` (local, 4-shard sync and async, `--dir` on the mount) on each mount, and follow the [noise](#noise) rules.
 
 ```bash
 # storage_probe: NEW_DIR [--full-fsync] [--quick]
 cargo run --release -p ramdb-tools --bin storage_probe -- /mnt/disk/ramdb-probe
-
-# bench-storage.sh: [-r REPS] [-o OUT_DIR] DIR...  (set BIN_DIR to skip the build)
-scripts/bench-storage.sh -r 3 /mnt/disk-a/ramdb-bench /mnt/disk-b/ramdb-bench
 ```
