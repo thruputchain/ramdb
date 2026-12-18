@@ -1,5 +1,36 @@
 //! Keyed SipHash-2-4 implementation (zero dependencies).
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SEED_RNG: std::cell::RefCell<Option<crate::crash_sim::Rng>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestHashSeedGuard {
+    prev: Option<crate::crash_sim::Rng>,
+}
+
+#[cfg(test)]
+impl TestHashSeedGuard {
+    pub(crate) fn install(seed: u64) -> Self {
+        let prev = TEST_SEED_RNG.with(|cell| {
+            cell.borrow_mut()
+                .replace(crate::crash_sim::Rng::new(seed ^ 0x5194_A540_5EED_0001))
+        });
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHashSeedGuard {
+    fn drop(&mut self) {
+        TEST_SEED_RNG.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SipHasher24 {
     k0: u64,
@@ -14,6 +45,14 @@ impl SipHasher24 {
     }
 
     pub fn new_random() -> crate::error::Result<Self> {
+        #[cfg(test)]
+        if let Some((k0, k1)) = TEST_SEED_RNG.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .map(|rng| (rng.next_u64(), rng.next_u64()))
+        }) {
+            return Ok(Self { k0, k1 });
+        }
         let (k0, k1) = crate::os::random_u64_pair()?;
         Ok(Self { k0, k1 })
     }

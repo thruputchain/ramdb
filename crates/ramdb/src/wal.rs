@@ -99,6 +99,10 @@ struct QueueState {
     synced_lsn: u64,
     writer_stats: SyncStats,
     last_sync_stats: Option<SyncStats>,
+    #[cfg(test)]
+    worker_busy: bool,
+    #[cfg(test)]
+    worker_exited: bool,
 }
 
 struct Shared {
@@ -170,6 +174,10 @@ impl Shared {
         let mut st = self.queue_mu.lock().unwrap();
         if st.io_error.is_none() {
             st.io_error = Some(StoredIoError::from_io(err));
+        }
+        #[cfg(test)]
+        {
+            st.worker_busy = false;
         }
         // Set `poisoned` while still holding `queue_mu` after storing `io_error` so any thread
         // observing `poisoned == true` is guaranteed to see `Some(io_error)` once it locks `queue_mu`.
@@ -272,6 +280,10 @@ impl WalWriter {
                 synced_lsn: start_lsn,
                 writer_stats: SyncStats::default(),
                 last_sync_stats: None,
+                #[cfg(test)]
+                worker_busy: false,
+                #[cfg(test)]
+                worker_exited: false,
             }),
             worker_cv: Condvar::new(),
             commit_cv: Condvar::new(),
@@ -351,6 +363,19 @@ impl WalWriter {
         let idx = (hash as usize) & (self.heads.len() - 1);
         let guard = self.heads[idx].0.lock().unwrap();
         WalHeadGuard { wal: self, guard }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_idle(&self) {
+        let mut st = self.shared.queue_mu.lock().unwrap();
+        while (!st.queue.is_empty() || st.worker_busy) && st.io_error.is_none() && !st.worker_exited
+        {
+            st = self.shared.commit_cv.wait(st).unwrap();
+        }
+        assert!(
+            !st.worker_exited || st.io_error.is_some(),
+            "ramdb-wal thread exited unexpectedly"
+        );
     }
 
     /// Returns `Err(Error::Io)` with the original OS error if the background WAL writer is poisoned.
@@ -501,6 +526,20 @@ fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File>
 }
 
 fn write_worker(shared: Arc<Shared>, mut file: File) {
+    #[cfg(test)]
+    struct WorkerExitGuard<'a>(&'a Shared);
+    #[cfg(test)]
+    impl Drop for WorkerExitGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.0.queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.worker_busy = false;
+            st.worker_exited = true;
+            self.0.commit_cv.notify_all();
+        }
+    }
+    #[cfg(test)]
+    let _exit_guard = WorkerExitGuard(&shared);
+
     let mut file_bytes: u64 = FILE_HEADER_SIZE as u64;
     let mut last_synced_file_bytes: u64 = FILE_HEADER_SIZE as u64;
     let mut batch_chunk_crcs: Vec<u32> = Vec::with_capacity(64);
@@ -512,8 +551,17 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
     loop {
         {
             let mut st = shared.queue_mu.lock().unwrap();
+            #[cfg(test)]
+            if st.worker_busy {
+                st.worker_busy = false;
+                shared.commit_cv.notify_all();
+            }
             while st.queue.is_empty() {
                 st = shared.worker_cv.wait(st).unwrap();
+            }
+            #[cfg(test)]
+            {
+                st.worker_busy = true;
             }
             std::mem::swap(&mut st.queue, &mut local_q);
         }
