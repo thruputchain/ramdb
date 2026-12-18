@@ -32,7 +32,7 @@ What each benchmark stresses:
 
 | Benchmark | WAL bytes per commit | Stresses |
 | --- | --- | --- |
-| `tx_bench` | ~1 KB (a batch of ~16 transactions) | Flush cost. In 4-shard mode, 5 WALs (1 transaction-coordinator (TC) WAL + 4 shard WALs) flush on one device at the same time. |
+| `tx_bench` | ~1 KB, assumed (a batch of ~16 transactions; the probe's typical commit size) | Flush cost. In 4-shard mode, 5 WALs (1 transaction-coordinator (TC) WAL + 4 shard WALs) flush on one device at the same time. |
 | `qualify` | 9.4 MB per epoch | Flush cost and bandwidth. The online snapshot (151 MB) is bandwidth. |
 | `churn` | 25.3 MB per epoch | Bandwidth. |
 | Reopen, verify, `hotread`, read-only `tx_bench` | none | CPU and memory. The same on every disk. |
@@ -108,19 +108,19 @@ Put is CPU work and costs the same on all three mounts. Sync makes the differenc
 | 4-shard async (`64`) | `rw-disjoint` | 1,857 (16.8 ms) | 54,461 (572 µs) | 74,425 (421 µs) |
 | 4-shard async (`64`) | `rw-hot-64` | 1,175 (21.2 ms) | 32,940 (683 µs) | 55,148 (384 µs) |
 
-The spread was under 20% of the median for every row except local `rw-disjoint` on tmpfs (126,750–187,193 tx/s) and 4-shard async `rw-hot-64` on `md0` (1,005–1,275 tx/s). Each commit is about 1 KB, far below break-even on both block devices, so flush cost sets the rate. The PLP NVMe runs local `rw-disjoint` 27× faster than `md0`. In 4-shard mode, 5 WALs share one device: on `md0` the 5-file flush p50 is 9.8 ms, against 5.6 ms for one file. Pipelined shipping (`async_epochs=64`) overlaps TC and shard flushes. It adds 58% to `rw-disjoint` on `md0`, 36% on the PLP NVMe and 14% on tmpfs.
+The spread was under 20% of the median for every row except local `rw-disjoint` on tmpfs (126,750–187,193 tx/s) and 4-shard async `rw-hot-64` on `md0` (1,005–1,275 tx/s). A commit of about 1 KB (assumed typical size) is far below break-even on both block devices, so flush cost sets the rate. The PLP NVMe runs local `rw-disjoint` 27× faster than `md0`. In 4-shard mode, 5 WALs share one device: on `md0` the 5-file flush p50 is 9.8 ms, against 5.6 ms for one file. Pipelined shipping (`tx_bench --async-epochs 64`, which sets `ShardedTxConfig::max_inflight_epochs`) overlaps TC and shard flushes. It adds 58% to `rw-disjoint` on `md0`, 36% on the PLP NVMe and 14% on tmpfs.
 
 ### Tuning for your disk
 
 - Run `storage_probe` on the WAL volume. Compare your WAL bytes per commit with the break-even size.
 - **Flush-bound** (small commits, most often on drives without PLP): a sync costs about one flush, whatever the size. Put more work in each commit. Batch client writes and acknowledge them after one sync (see [group_commit.rs](../crates/ramdb/examples/group_commit.rs)), or use larger epochs. On `md0`, a 64 KiB commit syncs in 5.9 ms and an 8 MiB commit in 8.2 ms.
 - **Bandwidth-bound** (large commits on a drive with modest bandwidth): sync time grows with the bytes, and larger epochs do not help per byte. Watch the WAL bytes per operation (value size and record overhead) and the snapshot size, because snapshots also write at the device bandwidth. Write-ahead does not shorten the device transfer. Shards on separate devices each get their own bandwidth.
-- **Several WALs on one device** share its flushes. Sharded `ramdb-tx` on one host pays this cost. Use `async_epochs` to overlap the flushes. It helps most when the flush cost is high.
+- **Several WALs on one device** share its flushes. Sharded `ramdb-tx` on one host pays this cost. Pipelined async mode (`ShardedTxConfig::max_inflight_epochs > 0`) overlaps the TC and shard flushes. It helps most when the flush cost is high. It is opt-in and has operational requirements, such as single-TC exclusivity and shard ring sizing: see [the `ramdb-tx` contract](../crates/ramdb-tx/README.md#concurrency--durability-contract) before you turn it on.
 - **tmpfs** shows the CPU ceiling. It is not durable. Use it to separate CPU cost from storage cost, not to hold production data.
 
 ### Noise
 
-Host noise can look like a storage effect. An earlier pass with a busy co-tenant gave read-path and sharded numbers off by up to 10×. The numbers above follow these rules:
+Host noise can look like a storage effect. The numbers above follow these rules:
 
 - Each benchmark runs 3 times per mount, interleaved across mounts to spread host drift. Tables show the median and the range.
 - Each run records co-tenant CPU: the host busy CPU (user + nice + system + steal) minus the benchmark's own CPU, over the run. Interrupt time is left out, because sharded `tx_bench` causes loopback softirq work that would read as co-tenant load. Runs with more than 2 co-tenant cores on average are not used.
