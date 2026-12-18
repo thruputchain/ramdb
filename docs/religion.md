@@ -1,6 +1,6 @@
 # The ramdb Religion
 
-Every storage engine is a bundle of opinions about which costs are real and which ones only show up in benchmarks. This document states ours — the systems beliefs behind `ramdb`, the engineering rules enforced in the codebase today, and the open directions where the current implementation still compromises.
+Every storage engine is a bundle of opinions about which costs are real and which ones only show up in benchmarks. This document states ours. The systems beliefs behind `ramdb`, the engineering rules enforced in the codebase today, and the open directions where the current implementation still compromises.
 
 If [docs/architecture.md](architecture.md) explains *how* `ramdb` works, this file explains *why* it is built that way — and what not to trade away when changing it.
 
