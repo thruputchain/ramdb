@@ -65,6 +65,7 @@ fn main() -> ramdb_tx::Result<()> {
 - **Operational requirements for pipelined async mode (`max_inflight_epochs > 0`):**
   - Enforce single-TC exclusivity above `TcLog` (single-host `TC_LOCK`, an external lease, or a replicated TC log). Because async commits acknowledge on local `TcLog` sync and hot keys hit `TcOverlay` without contacting shards, a second TC using a *different* `tc_wal_dir` will not fence the old TC until the background shipper observes `ErrorCode::Fenced`.
   - Configure shard servers with `ring_capacity > max_inflight_epochs` so readers pinned at `dc_base` do not hit `TxError::SnapshotExpired` while the shipper drains.
+  - **Lowering `max_item_bytes`:** Drain or sync-ship all in-flight async epochs (`dc_confirmed_lsn == current_lsn`) before lowering any shard's `ramdb::Config::max_item_bytes`. Lowering a shard limit while larger async epochs remain unshipped in `TcLog` blocks recovery until the shard limit is restored.
   - Inspect `TxStats::current_lsn` and `TxStats::dc_confirmed_lsn` (sampled atomically) to monitor shipper lag.
 
 ## Tests & Benchmarks

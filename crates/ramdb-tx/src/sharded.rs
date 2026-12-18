@@ -28,6 +28,11 @@ use crate::tc_log::TcLog;
 /// Default maximum in-flight epochs buffered between TC redo-log persistence and shard
 /// confirmation in pipelined async shipping mode.
 pub const DEFAULT_MAX_INFLIGHT_EPOCHS: usize = 64;
+/// Upper bound enforced by [`ShardedTxConfig::validate`] on
+/// [`ShardedTxConfig::read_pool_conns_per_shard`] (`DEFAULT_MAX_CONNECTIONS / 2` = `128`),
+/// leaving connection headroom on each shard for the active writer session, a takeover TC's
+/// `Probe`/`Hello`, and operator tools.
+pub const MAX_READ_POOL_CONNS_PER_SHARD: usize = ramdb_shard::server::DEFAULT_MAX_CONNECTIONS / 2;
 
 /// Configuration for opening a disaggregated [`crate::TxEngine`] backed by a `ramdb-shard`
 /// cluster and a local TC durable redo log.
@@ -40,8 +45,13 @@ pub struct ShardedTxConfig {
     /// `ramdb::Config::max_item_bytes` configured on the shard servers.
     pub max_item_bytes: usize,
     /// Maximum concurrent TCP read connections pooled per shard (default `32`; must be in
-    /// `1..ramdb_shard::server::DEFAULT_MAX_CONNECTIONS` so the pool plus active writer session
-    /// stay under the default shard server connection cap).
+    /// `1..=MAX_READ_POOL_CONNS_PER_SHARD`, i.e., `1..=128`, leaving headroom under
+    /// `ramdb_shard::server::DEFAULT_MAX_CONNECTIONS` for the active writer session and a
+    /// takeover TC's `Probe`/`Hello`).
+    ///
+    /// Note: [`ShardedTxConfig::validate`] checks against `DEFAULT_MAX_CONNECTIONS`, not each
+    /// shard server's runtime-configured `max_connections`. If shard servers are started with a
+    /// smaller `max_connections` via `ShardServer::start_with_limits`, lower this setting to match.
     pub read_pool_conns_per_shard: usize,
     /// Roll over the TC redo log to a new `.tlog` segment after this many bytes (default `64 MiB`).
     pub tc_log_segment_bytes: u64,
@@ -94,11 +104,10 @@ impl ShardedTxConfig {
             return Err(TxError::InvalidArgument("too many shard endpoints".into()));
         }
         if self.read_pool_conns_per_shard == 0
-            || self.read_pool_conns_per_shard >= ramdb_shard::server::DEFAULT_MAX_CONNECTIONS
+            || self.read_pool_conns_per_shard > MAX_READ_POOL_CONNS_PER_SHARD
         {
             return Err(TxError::InvalidArgument(format!(
-                "read_pool_conns_per_shard must be in 1..{}",
-                ramdb_shard::server::DEFAULT_MAX_CONNECTIONS
+                "read_pool_conns_per_shard must be in 1..={MAX_READ_POOL_CONNS_PER_SHARD}"
             )));
         }
         if self.tc_log_segment_bytes < 4096 {

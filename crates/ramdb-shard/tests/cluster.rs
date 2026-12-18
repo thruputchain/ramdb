@@ -1886,3 +1886,104 @@ fn coordinator_chunks_large_get_multi_at_and_encode_invalid_input_does_not_poiso
         vec![Some(b"healthy".to_vec())]
     );
 }
+
+#[test]
+fn short_idle_read_timeout_does_not_cut_off_slow_response_reader() {
+    use std::io::Read as _;
+
+    let root = TempDir::new("slow-response-reader");
+    let mut cfg = db_cfg();
+    cfg.max_item_bytes = 4 * 1024 * 1024;
+    let shard_dir = root.path().join("shard-0");
+    init_shard(
+        &shard_dir,
+        ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 1,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+            last_writer_id: None,
+        },
+        cfg.clone(),
+    )
+    .unwrap();
+
+    // Start with a short 250ms idle_read_timeout; write_timeout must stay independent (60s)
+    // so draining a 9 MiB response slowly does not get cut off by SO_SNDTIMEO.
+    let srv = ShardServer::start_with_limits(
+        &shard_dir,
+        "127.0.0.1:0".parse().unwrap(),
+        cfg,
+        16,
+        32,
+        Duration::from_millis(250),
+    )
+    .unwrap();
+    let addr = srv.local_addr();
+    let servers = vec![srv];
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&servers, 0, PART)).unwrap();
+
+    let big_val = vec![0x5Au8; 3 * 1024 * 1024];
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"big".to_vec(),
+                    value: big_val.clone(),
+                }],
+                false,
+            )
+            .unwrap(),
+        1
+    );
+    drop(coord);
+
+    // Request 3 copies (9 MiB response) and drain slowly (256 KiB every 60 ms -> ~2.1s total,
+    // >8x the 250ms idle_read_timeout).
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write_request(
+        &mut stream,
+        &Request::GetAt {
+            lsn: 1,
+            keys: vec![b"big".to_vec(); 3],
+        },
+    )
+    .unwrap();
+
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).unwrap();
+    let body_len = u32::from_le_bytes(hdr) as usize;
+    assert!(body_len > 9 * 1024 * 1024);
+
+    let mut body = vec![0u8; body_len];
+    let mut offset = 0usize;
+    while offset < body_len {
+        let step = (256 * 1024).min(body_len - offset);
+        stream.read_exact(&mut body[offset..offset + step]).unwrap();
+        offset += step;
+        if offset < body_len {
+            thread::sleep(Duration::from_millis(60));
+        }
+    }
+
+    let mut full_frame = Vec::with_capacity(4 + body_len);
+    full_frame.extend_from_slice(&hdr);
+    full_frame.extend_from_slice(&body);
+    let resp = read_response(&mut full_frame.as_slice()).unwrap();
+    match resp {
+        Response::GetAtOk { values } => {
+            assert_eq!(values.len(), 3);
+            assert!(
+                values
+                    .iter()
+                    .all(|v| v.as_deref() == Some(big_val.as_slice()))
+            );
+        }
+        other => panic!("expected GetAtOk, got {other:?}"),
+    }
+}

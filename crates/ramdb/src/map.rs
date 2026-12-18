@@ -278,6 +278,11 @@ impl ShardArena {
     /// Check segment table capacity and, if the current head segment cannot fit `needed_bytes`,
     /// pre-allocate one fresh 64 KiB segment from `SegmentPool` before any shard mutation.
     ///
+    /// Note: `Inner::{put_internal, remove_internal}` call into `ShardTable` after appending to
+    /// the uncommitted WAL head. Reserving here after the WAL append is safe only because an
+    /// `Error::NoMemory` return leaves the shard table untouched and poisons the epoch so the
+    /// uncommitted WAL epoch can never commit.
+    ///
     /// Precondition: `needed_bytes <= SEGMENT_BYTES`. Because a rollover opens a fresh 64 KiB
     /// segment, at most one segment is needed for up to two records whose combined aligned
     /// stride fits in `SEGMENT_BYTES` (each segment record is `<= MAX_SEGMENT_RECORD_BYTES` =

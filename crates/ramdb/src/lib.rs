@@ -405,6 +405,9 @@ impl Inner {
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
 
+        // Segment headroom is reserved inside `shard.put` after the WAL append. This is safe
+        // only because `Error::NoMemory` leaves the shard table untouched and we immediately
+        // poison the epoch (`epoch_poisoned = true`) so the uncommitted WAL epoch can never commit.
         if let Err(e) = shard.put(tag, key, val, write_lsn, fast_gc_safe) {
             self.epoch_poisoned.store(true, Ordering::Release);
             return Err(e);
@@ -426,6 +429,8 @@ impl Inner {
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
 
+        // Same post-WAL reservation invariant as `put_internal`: OOM leaves the shard intact
+        // and poisons the epoch so the uncommitted WAL record can never commit.
         if let Err(e) = shard.remove(key, write_lsn, fast_gc_safe) {
             self.epoch_poisoned.store(true, Ordering::Release);
             return Err(e);
@@ -1749,6 +1754,7 @@ mod tests {
 
     #[test]
     fn segment_alloc_failure_returns_no_memory_poisons_db_and_preserves_readers() {
+        let _io_lock = crate::os::fault::io_test_lock();
         let dir = temp_dir("seg_alloc_oom");
         let cfg = Config {
             lock_shards: 1,
@@ -1820,6 +1826,7 @@ mod tests {
 
     #[test]
     fn background_gc_survives_segment_alloc_failure_and_retries_later() {
+        let _io_lock = crate::os::fault::io_test_lock();
         let dir = temp_dir("gc_oom_retry");
         let cfg = Config {
             lock_shards: 1,
@@ -1844,10 +1851,10 @@ mod tests {
                 db.remove(format!("k-{i:03}").as_bytes()).unwrap();
             }
         }
-        db.sync().unwrap();
-
-        // Fail allocations while unpinning the view (triggers ramdb-bg) and running synchronous GC.
+        // Arm allocation failure BEFORE `db.sync()` (which wakes `ramdb-bg`) and `drop(pin)`
+        // so background GC cannot race ahead and compact before OOM is active.
         db.set_fail_segment_alloc(true);
+        db.sync().unwrap();
         drop(pin);
         let _ = db.collect_garbage();
 
@@ -1893,6 +1900,7 @@ mod tests {
 
     #[test]
     fn overlapping_sync_and_snapshot_returns_busy_deterministically() {
+        let _io_lock = crate::os::fault::io_test_lock();
         let dir = temp_dir("snap_busy_gate");
         let cfg = Config::default();
         let mut db = Database::open(&dir, cfg).unwrap();

@@ -46,7 +46,9 @@ use crate::overlay::OverlaySnapshot;
 use crate::sharded::ShardedBackend;
 
 pub use crate::error::{Result, TxError};
-pub use crate::sharded::{DEFAULT_MAX_INFLIGHT_EPOCHS, ShardedTxConfig};
+pub use crate::sharded::{
+    DEFAULT_MAX_INFLIGHT_EPOCHS, MAX_READ_POOL_CONNS_PER_SHARD, ShardedTxConfig,
+};
 
 /// Configuration for [`TxEngine`].
 #[derive(Clone, Debug)]

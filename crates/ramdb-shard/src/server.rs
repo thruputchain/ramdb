@@ -44,6 +44,10 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Default per-connection socket read timeout. Reaps idle non-writer connections and any
 /// connection that stalls mid-frame; quiet active writer connections stay open across frame boundaries.
 pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default per-connection socket write timeout (`SO_SNDTIMEO`). Kept separate from
+/// [`DEFAULT_IDLE_READ_TIMEOUT`] so aggressive idle-peer reaping does not cut off slow readers
+/// draining large multi-MiB responses.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum `ApplyBlock` frame size buffered on a connection that does not hold the active writer session.
 const MAX_UNAUTH_APPLY_FRAME_BYTES: usize = 64 * 1024;
 
@@ -146,6 +150,7 @@ struct ServerInner {
     active_conns: Mutex<Vec<(u64, Arc<TcpStream>)>>,
     max_connections: usize,
     idle_read_timeout: Duration,
+    write_timeout: Duration,
     // Lock-free mirror of `WriterState::active_session` (`0` = none) for pre-alloc/timeout checks.
     active_session_id: AtomicU64,
     // Lock-free mirror of `WriterState::meta.coordinator_epoch` for fenced `GetAtFenced` reads.
@@ -171,6 +176,7 @@ impl ServerInner {
         ring_capacity: usize,
         max_connections: usize,
         idle_read_timeout: Duration,
+        write_timeout: Duration,
     ) -> io::Result<Self> {
         let canon_root = fs::canonicalize(shard_root)?;
         if !canon_root.join(ShardMeta::FILENAME).is_file() {
@@ -242,6 +248,7 @@ impl ServerInner {
             active_conns: Mutex::new(Vec::new()),
             max_connections: max_connections.max(1),
             idle_read_timeout,
+            write_timeout,
             active_session_id: AtomicU64::new(0),
             active_epoch: AtomicU64::new(initial_epoch),
             next_session_id: AtomicU64::new(1),
@@ -869,7 +876,8 @@ impl ShardServer {
     }
 
     /// Open an initialized shard at `shard_root` with explicit connection cap and socket read
-    /// timeout (reaping idle non-writer peers and mid-frame stalls).
+    /// timeout (reaping idle non-writer peers and mid-frame stalls). Uses
+    /// [`DEFAULT_WRITE_TIMEOUT`] for socket response writes.
     pub fn start_with_limits(
         shard_root: impl AsRef<Path>,
         bind_addr: SocketAddr,
@@ -878,12 +886,35 @@ impl ShardServer {
         max_connections: usize,
         idle_read_timeout: Duration,
     ) -> io::Result<Self> {
+        Self::start_with_timeouts(
+            shard_root,
+            bind_addr,
+            db_cfg,
+            ring_capacity,
+            max_connections,
+            idle_read_timeout,
+            DEFAULT_WRITE_TIMEOUT,
+        )
+    }
+
+    /// Open an initialized shard at `shard_root` with explicit connection cap, socket read
+    /// timeout, and socket write timeout.
+    pub fn start_with_timeouts(
+        shard_root: impl AsRef<Path>,
+        bind_addr: SocketAddr,
+        db_cfg: Config,
+        ring_capacity: usize,
+        max_connections: usize,
+        idle_read_timeout: Duration,
+        write_timeout: Duration,
+    ) -> io::Result<Self> {
         let inner = Arc::new(ServerInner::open(
             shard_root.as_ref(),
             db_cfg,
             ring_capacity,
             max_connections,
             idle_read_timeout,
+            write_timeout,
         )?);
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
@@ -990,7 +1021,7 @@ fn accept_loop(listener: TcpListener, inner: Arc<ServerInner>) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(inner.idle_read_timeout));
-        let _ = stream.set_write_timeout(Some(inner.idle_read_timeout));
+        let _ = stream.set_write_timeout(Some(inner.write_timeout));
         enable_keepalive(&stream);
 
         let stream = Arc::new(stream);
