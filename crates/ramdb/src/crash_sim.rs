@@ -1011,3 +1011,193 @@ fn power_loss_simulator_catches_unsynced_rename_and_reordered_unlinks() {
         "simulator must generate reordered unlinks when SyncDir is missing"
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum ReopenPowerLossScenario {
+    /// Process killed after the final commit's `writev` but before its `sync_file`;
+    /// writable `Database::open` accepts the commit at clean EOF and must sync it before
+    /// starting a new WAL file.
+    CleanEofUnsyncedCommit,
+    /// Same pre-kill unsynced commit, reopened via `Database::open_truncate(ops_before)` so
+    /// `discard_from` Phase 4 keeps the WAL without truncating (`needs_truncate == false`)
+    /// and must still sync it before starting a new WAL file.
+    OpenTruncateUnsyncedCommit,
+    /// A torn garbage tail was flushed to disk before the crash; writable `Database::open`
+    /// truncates it (`truncate_and_sync_tail`) and must sync the truncation before starting
+    /// a new WAL file (otherwise power loss revives the garbage tail in a non-final WAL).
+    DurableTornTailTruncatedOnOpen,
+}
+
+fn run_kill_reopen_power_loss(
+    seed: u64,
+    cfg: Config,
+    ops_before: u64,
+    scenario: ReopenPowerLossScenario,
+) {
+    let work_dir = fresh_sim_dir("killreopen");
+    let mut oracle = VersionedOracle::new();
+    let guard = TraceGuard::start(&work_dir);
+    {
+        let mut db = Database::open(&work_dir, cfg.clone()).unwrap();
+        for lsn in 0..ops_before {
+            let key = format!("k{lsn}").into_bytes();
+            let val = vec![((lsn as u8) ^ (seed as u8)) | 1; 40];
+            let ep = db.begin_epoch();
+            ep.put(&key, &val).unwrap();
+            oracle.put(key, val);
+            assert_eq!(ep.sync().unwrap(), lsn + 1);
+            assert_eq!(oracle.commit(), lsn + 1);
+        }
+    }
+    if matches!(
+        scenario,
+        ReopenPowerLossScenario::DurableTornTailTruncatedOnOpen
+    ) {
+        // Torn garbage tail that writeback already flushed before the crash.
+        let wal = work_dir.join("0.log");
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wal)
+            .unwrap();
+        crate::os::trace_file_opened(&wal, &f);
+        use std::io::Seek;
+        let mut fr = &f;
+        fr.seek(std::io::SeekFrom::End(0)).unwrap();
+        crate::os::write_all_vectored(&f, &[&[0xEE; 37]]).unwrap();
+        crate::os::sync_file(&f, false).unwrap();
+    }
+    guard.record_bounds(0, 0, None, None, "kill_point");
+    let acked = {
+        let mut db = match scenario {
+            ReopenPowerLossScenario::OpenTruncateUnsyncedCommit => {
+                Database::open_truncate(&work_dir, ops_before, cfg.clone()).unwrap()
+            }
+            ReopenPowerLossScenario::CleanEofUnsyncedCommit
+            | ReopenPowerLossScenario::DurableTornTailTruncatedOnOpen => {
+                Database::open(&work_dir, cfg.clone()).unwrap()
+            }
+        };
+        assert_eq!(db.stats().current_lsn, ops_before);
+        let ep = db.begin_epoch();
+        ep.put(b"after_reopen", b"acked").unwrap();
+        oracle.put(b"after_reopen".to_vec(), b"acked".to_vec());
+        let lsn = ep.sync().unwrap();
+        assert_eq!(oracle.commit(), lsn);
+        lsn
+    };
+    let events = guard.finish();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    // Drop the last `SyncFile` before the kill point for the unsynced-commit scenarios: the
+    // final pre-kill commit reached the kernel page cache but never its `fdatasync` (SIGKILL
+    // in between).
+    let kill_idx = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                TraceEvent::Bounds {
+                    label: "kill_point",
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let drop_idx = match scenario {
+        ReopenPowerLossScenario::DurableTornTailTruncatedOnOpen => usize::MAX,
+        ReopenPowerLossScenario::CleanEofUnsyncedCommit
+        | ReopenPowerLossScenario::OpenTruncateUnsyncedCommit => events[..kill_idx]
+            .iter()
+            .rposition(|e| matches!(e, TraceEvent::SyncFile { .. }))
+            .unwrap(),
+    };
+
+    let mut sim = SimFs::default();
+    for (i, ev) in events.iter().enumerate() {
+        if i != drop_idx {
+            sim.apply(ev);
+        }
+    }
+
+    let mut states: BTreeMap<u64, UntaggedState> = BTreeMap::new();
+    for lsn in 0..=acked {
+        if let Some(st) = oracle.state_at(lsn) {
+            states.insert(
+                lsn,
+                st.iter()
+                    .map(|(k, (_, v))| (k.clone(), v.clone()))
+                    .collect(),
+            );
+        }
+    }
+
+    let _io_lock = crate::os::fault::io_test_lock();
+    let crash_dir = fresh_sim_dir("killreopen-img");
+    let mut rng = Rng::new(seed ^ 0x51A9_2026);
+    for (vname, dmode, fmode) in [
+        (
+            "durable_only",
+            DirCrashMode::DropPending,
+            FileCrashMode::DropPending,
+        ),
+        (
+            "torn_prefix",
+            DirCrashMode::FlushAll,
+            FileCrashMode::TornPrefix,
+        ),
+        (
+            "ooo_sectors",
+            DirCrashMode::ReorderedSubset,
+            FileCrashMode::OutOfOrderSectors,
+        ),
+    ] {
+        let files = sim.materialize(dmode, fmode, &mut rng);
+        let ctx = format!("scenario={scenario:?} seed={seed:#x} variant={vname}");
+        check_crash_image(&crash_dir, &files, &cfg, acked..=acked, &states, true, &ctx);
+    }
+    let _ = fs::remove_dir_all(&crash_dir);
+}
+
+#[test]
+fn kill_before_fsync_reopen_ack_then_power_loss_keeps_acked_commits() {
+    for seed in [1u64, 2, 3] {
+        let cfg = Config {
+            wal_write_ahead_bytes: 0,
+            wal_file_threshold: 1 << 20,
+            ..sim_cfg(0, 1 << 20, None)
+        };
+        run_kill_reopen_power_loss(
+            seed,
+            cfg,
+            3,
+            ReopenPowerLossScenario::CleanEofUnsyncedCommit,
+        );
+    }
+}
+
+#[test]
+fn kill_before_fsync_open_truncate_ack_then_power_loss_keeps_acked_commits() {
+    for seed in [1u64, 2, 3] {
+        let cfg = sim_cfg(0, 1 << 20, None);
+        run_kill_reopen_power_loss(
+            seed,
+            cfg,
+            3,
+            ReopenPowerLossScenario::OpenTruncateUnsyncedCommit,
+        );
+    }
+}
+
+#[test]
+fn durable_torn_tail_truncated_on_open_then_ack_then_power_loss_stays_recoverable() {
+    for seed in [1u64, 2, 3] {
+        let cfg = sim_cfg(0, 1 << 20, None);
+        run_kill_reopen_power_loss(
+            seed,
+            cfg,
+            3,
+            ReopenPowerLossScenario::DurableTornTailTruncatedOnOpen,
+        );
+    }
+}
