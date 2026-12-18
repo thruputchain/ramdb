@@ -16,7 +16,7 @@
 //!
 //! # fn main() -> ramdb::Result<()> {
 //! # let dir = std::env::temp_dir().join(format!("ramdb-doctest-{}", std::process::id()));
-//! # let _ = std::fs::remove_dir_all(&dir);
+//! # std::fs::create_dir(&dir)?;
 //! let mut db = Database::open(&dir, Config::default())?;
 //! let reader = db.reader();
 //!
@@ -2199,3 +2199,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// Run the published quick start as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

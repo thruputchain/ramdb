@@ -7,13 +7,14 @@
 //!
 //! Run with: `cargo run --example group_commit`
 
-use std::fs;
-use std::path::PathBuf;
+mod support;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
+use support::TempDir;
 
 use ramdb::{Config, Database, Error, Reader};
 
@@ -220,23 +221,8 @@ impl Drop for GroupCommitServer {
     }
 }
 
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("ramdb-ex-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn main() -> ramdb::Result<()> {
-    let dir = TempDir::new("group-commit");
+    let dir = TempDir::new("group-commit")?;
     let cfg = Config {
         initial_buckets: 1024,
         lock_shards: 64,

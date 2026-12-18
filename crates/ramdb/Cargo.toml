@@ -14,3 +14,7 @@ categories = ["database-implementations", "data-structures"]
 
 [dependencies]
 libc = "0.2"
+
+[[example]]
+name = "sharded"
+test = true

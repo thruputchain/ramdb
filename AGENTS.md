@@ -15,14 +15,17 @@ See the [quick start](README.md#quick-start) and the public API in [crates/ramdb
 
 | If you need to… | Start here |
 | --- | --- |
+| Publish a shipment and read consistent stock counts | [inventory.rs](crates/ramdb/examples/inventory.rs) |
+| Reserve stock under contention | [transactions.rs](crates/ramdb-tx/examples/transactions.rs) |
+| Apply disjoint updates in one tick | [game_server.rs](crates/ramdb/examples/game_server.rs) |
 | Apply transfers and audit balances while writes continue | [ledger.rs](crates/ramdb/examples/ledger.rs) |
 | Batch independent client writes and acknowledge them after commit | [group_commit.rs](crates/ramdb/examples/group_commit.rs) |
 | Coordinate several embedded databases in one process | [sharded.rs](crates/ramdb/examples/sharded.rs) |
 | Partition state across processes or hosts | [ramdb-shard](crates/ramdb-shard/README.md) |
 | Run strictly serializable key-value transactions (local or sharded) | [ramdb-tx](crates/ramdb-tx/README.md) |
 
-Run an example from the repository root with `cargo run -p ramdb --example ledger`.
-Use `group_commit` or `sharded` for the other examples.
+Run `cargo run -p ramdb --example inventory` from the repository root.
+See [the examples guide](examples/README.md) for all six commands.
 
 ### Read consistent state and commit a batch
 

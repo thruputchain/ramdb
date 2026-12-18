@@ -43,6 +43,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc -p ramdb -p ramdb-shard -p ramdb-tx --no-deps
 
 # Runnable examples
+cargo run -p ramdb --example inventory
+cargo run -p ramdb-tx --example transactions
+cargo run -p ramdb --example game_server
 cargo run -p ramdb --example ledger
 cargo run -p ramdb --example sharded
 cargo run -p ramdb --example group_commit

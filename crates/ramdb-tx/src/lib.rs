@@ -5,7 +5,7 @@
 //! - **Strict serializability** via optimistic concurrency control (OCC) against a monotonic
 //!   direct-mapped conflict timestamp table and serial group-commit validation.
 //! - **Read-only fast path:** read-only transactions read from a pinned consistent snapshot
-//!   and commit with zero validation, zero locking, and zero `fdatasync`.
+//!   and commit without conflict validation or a disk sync.
 //! - **Flat-combining group commit:** concurrent read-write committers batch into a single
 //!   durable epoch with single-batch baton-passing leadership, coalescing validated writes in
 //!   serial order so blind writes stay strictly serializable under parallel apply.
@@ -889,8 +889,8 @@ impl Tx {
 
     /// Validate and durably commit this transaction, returning the committed batch's exclusive LSN.
     ///
-    /// Read-only transactions (empty write set) linearize at [`Tx::read_lsn`] with zero
-    /// validation, zero locking, and zero `fdatasync`.
+    /// Read-only transactions (empty write set) linearize at [`Tx::read_lsn`] and skip
+    /// conflict validation and disk sync.
     ///
     /// Multiple non-conflicting read-write transactions committed in the same group-commit batch
     /// share the returned batch LSN (the durable commit boundary, not a unique per-transaction
@@ -1141,3 +1141,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// Run the published quick start as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

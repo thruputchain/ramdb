@@ -10,12 +10,19 @@
 //! - Coordinated block-height reads via per-shard `ReadView`s (blocked if tainted)
 //! - Parallel crash recovery aligning ahead shards to `min(shard_lsns)` via `open_truncate`
 //!
+//! Each block here is a pure function of its height. A real application must durably
+//! log each block before committing it. After alignment, replay all blocks after the
+//! last common commit before serving reads.
+//!
 //! Run with: `cargo run --example sharded`
+
+mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
+use support::TempDir;
 
 use ramdb::recovery::list_db_files;
 use ramdb::{Config, Database, Error, ReadView};
@@ -55,7 +62,7 @@ struct ShardedStore {
 impl ShardedStore {
     /// Explicitly initialize a fresh `NUM_SHARDS` cluster at LSN 0.
     ///
-    /// Keeping initialization separate from [`ShardedStore::open`] prevents a wiped or missing
+    /// Keeping initialization separate from [`ShardedStore::open_and_replay`] prevents a wiped or missing
     /// shard directory from auto-bootstrapping at LSN 0 and rolling back healthy shards at LSN 1.
     /// Refuses to run if any shard directory already exists.
     fn init(root: &Path) -> ramdb::Result<()> {
@@ -82,7 +89,8 @@ impl ShardedStore {
 
     /// Open and recover an initialized cluster in parallel, aligning any shard left 1 block ahead
     /// after a partial crash to `common_lsn = min(shard_lsns)` via parallel `open_truncate`.
-    fn open(root: &Path) -> ramdb::Result<Self> {
+    /// Replay the application log through `logged_through` before returning the store.
+    fn open_and_replay(root: &Path, logged_through: u64) -> ramdb::Result<Self> {
         let mut results: Vec<Option<ramdb::Result<Database>>> =
             (0..NUM_SHARDS).map(|_| None).collect();
 
@@ -120,6 +128,10 @@ impl ShardedStore {
             .map(|db| db.stats().current_lsn)
             .max()
             .unwrap_or(0);
+
+        if max_lsn > logged_through {
+            return Err(Error::corruption("shard is ahead of the application log"));
+        }
 
         // With one in-flight block at a time, a partial crash can skew shard heights by at
         // most 1 block. Reject larger gaps rather than truncating healthy shards.
@@ -187,16 +199,25 @@ impl ShardedStore {
             db.set_min_retained_lsn(Some(common_lsn));
         }
 
-        Ok(Self {
+        let mut store = Self {
             shards: aligned,
             tainted: false,
-        })
+        };
+
+        // A damaged final commit can look like an incomplete block. The application
+        // log, not the minimum shard height, tells us which blocks must be present.
+        for block in common_lsn..logged_through {
+            let height = block + 1;
+            println!("Replaying block {height} from the application log");
+            store.commit_block(&block_writes(height))?;
+        }
+        Ok(store)
     }
 
     /// Commit one logical block across all shards in parallel (zero 2PC).
     ///
     /// Pre-validates all items before opening any `Epoch`, taints the coordinator if any shard
-    /// fails (requiring drop + [`ShardedStore::open`] height alignment before reuse), and
+    /// fails (requiring drop + [`ShardedStore::open_and_replay`] height alignment before reuse), and
     /// advances `min_retained_lsn` only after every shard confirms `lsn`.
     fn commit_block(&mut self, writes_by_shard: &[Vec<(u64, Vec<u8>)>]) -> ramdb::Result<u64> {
         if self.tainted {
@@ -246,7 +267,7 @@ impl ShardedStore {
         });
 
         if let Some(err) = errs.into_iter().flatten().next() {
-            // Keep `self.tainted = true`: caller must drop and recover via `ShardedStore::open`.
+            // Keep `self.tainted = true`: caller must drop and recover via `ShardedStore::open_and_replay`.
             return Err(err);
         }
 
@@ -269,21 +290,6 @@ impl ShardedStore {
     }
 }
 
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("ramdb-ex-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn value_for(key: u64, block: u64) -> Vec<u8> {
     let mut v = vec![0u8; 64];
     v[0..8].copy_from_slice(&key.to_le_bytes());
@@ -291,18 +297,23 @@ fn value_for(key: u64, block: u64) -> Vec<u8> {
     v
 }
 
+// Stand-in for reading one immutable block from the application log.
+fn block_writes(block: u64) -> Vec<Vec<(u64, Vec<u8>)>> {
+    let mut by_shard = vec![Vec::new(); NUM_SHARDS];
+    for key in 0..TOTAL_KEYS {
+        by_shard[shard_for(key)].push((key, value_for(key, block)));
+    }
+    by_shard
+}
+
 fn main() -> ramdb::Result<()> {
-    let dir = TempDir::new("sharded");
+    let dir = TempDir::new("sharded")?;
     ShardedStore::init(&dir.0)?;
-    let mut store = ShardedStore::open(&dir.0)?;
+    let mut store = ShardedStore::open_and_replay(&dir.0, 0)?;
 
     let t0 = Instant::now();
     for block in 1..=BLOCKS {
-        let mut by_shard: Vec<Vec<(u64, Vec<u8>)>> = vec![Vec::new(); NUM_SHARDS];
-        for key in 0..TOTAL_KEYS {
-            by_shard[shard_for(key)].push((key, value_for(key, block)));
-        }
-        let lsn = store.commit_block(&by_shard)?;
+        let lsn = store.commit_block(&block_writes(block))?;
         assert_eq!(lsn, block);
     }
     let write_elapsed = t0.elapsed();
@@ -320,23 +331,26 @@ fn main() -> ramdb::Result<()> {
     // full snapshot while shards 1..NUM_SHARDS crashed before committing. Because
     // `min_retained_lsn` was still pinned at BLOCKS, shard 0 retains history for BLOCKS and
     // rolls back cleanly on recovery via `open_truncate`.
+    let logged_through = BLOCKS + 1;
     {
         let epoch = store.shards[0].begin_epoch();
-        epoch.put(&0u64.to_le_bytes(), &value_for(0, BLOCKS + 1))?;
+        for (key, value) in &block_writes(logged_through)[0] {
+            epoch.put(&key.to_le_bytes(), value)?;
+        }
         let (lsn, snap) = epoch.sync_and_snapshot()?;
         assert_eq!(lsn, BLOCKS + 1);
         snap.wait()?;
     }
     drop(store);
 
-    // Parallel recovery aligns shard 0 (LSN 11 + snapshot) back to common LSN 10.
+    // Roll shard 0 back to LSN 10, then replay block 11 on all shards.
     let r0 = Instant::now();
-    let reopened = ShardedStore::open(&dir.0)?;
+    let reopened = ShardedStore::open_and_replay(&dir.0, logged_through)?;
     let recover_elapsed = r0.elapsed();
 
     let mut total_items = 0usize;
     for db in &reopened.shards {
-        assert_eq!(db.stats().current_lsn, BLOCKS);
+        assert_eq!(db.stats().current_lsn, logged_through);
         total_items += db.stats().items;
     }
     assert_eq!(total_items, TOTAL_KEYS as usize);
@@ -345,13 +359,45 @@ fn main() -> ramdb::Result<()> {
         let got = reopened.shards[shard_for(key)]
             .get(&key.to_le_bytes())
             .unwrap();
-        assert_eq!(got, value_for(key, BLOCKS));
+        assert_eq!(got, value_for(key, logged_through));
     }
 
     println!(
-        "{NUM_SHARDS} shards x {BLOCKS} blocks ({TOTAL_KEYS} keys/block) committed in {:.1} ms; parallel crash-aligned recovery in {:.1} ms",
+        "{NUM_SHARDS} shards x {BLOCKS} blocks ({TOTAL_KEYS} keys/block) committed in {:.1} ms; recovered and replayed through block {logged_through} in {:.1} ms",
         write_elapsed.as_secs_f64() * 1e3,
         recover_elapsed.as_secs_f64() * 1e3,
     );
+    Ok(())
+}
+
+#[test]
+fn replay_restores_an_acknowledged_block_after_tail_damage() -> ramdb::Result<()> {
+    let dir = TempDir::new("sharded-tail")?;
+    ShardedStore::init(&dir.0)?;
+    let mut store = ShardedStore::open_and_replay(&dir.0, 0)?;
+    for block in 1..=2 {
+        assert_eq!(store.commit_block(&block_writes(block))?, block);
+    }
+    drop(store);
+
+    // Damage the final commit on just one shard. The other seven still have block 2.
+    let path = shard_dir_path(&dir.0, 0).join("0.log");
+    let mut wal = fs::read(&path)?;
+    *wal.last_mut().unwrap() ^= 0xff;
+    fs::write(path, wal)?;
+    assert_eq!(
+        Database::verify_recoverable(shard_dir_path(&dir.0, 0), &shard_cfg(None))?.loaded_lsn,
+        1
+    );
+
+    let store = ShardedStore::open_and_replay(&dir.0, 2)?;
+    let views = store.snapshot()?;
+    assert!(views.iter().all(|v| v.lsn() == 2));
+    for key in 0..TOTAL_KEYS {
+        assert_eq!(
+            views[shard_for(key)].get(&key.to_le_bytes()),
+            Some(value_for(key, 2))
+        );
+    }
     Ok(())
 }

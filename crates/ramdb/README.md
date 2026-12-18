@@ -8,7 +8,7 @@ Adam Belay and [Ryan Stutsman](https://rstutsman.github.io/) wrote the [original
 
 Thruput uses RamDB to batch state updates by block. An inventory service could batch stock updates by shipment, or a game server could batch world updates by tick.
 
-[Examples and companion crates](https://github.com/thruputchain/ramdb#what-its-for) · [Benchmarks](https://github.com/thruputchain/ramdb/blob/main/docs/benchmarks.md) · [Crash testing](https://github.com/thruputchain/ramdb/blob/main/docs/testing.md)
+[Examples](https://github.com/thruputchain/ramdb/blob/main/examples/README.md) · [Benchmarks](https://github.com/thruputchain/ramdb/blob/main/docs/benchmarks.md) · [Crash testing](https://github.com/thruputchain/ramdb/blob/main/docs/testing.md)
 
 ## Quick Start
 
@@ -17,7 +17,9 @@ use std::thread;
 use ramdb::{Config, Database};
 
 fn main() -> ramdb::Result<()> {
-    let mut db = Database::open("/tmp/my-ramdb", Config::default())?;
+    let dir = std::env::temp_dir().join(format!("ramdb-quick-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let mut db = Database::open(&dir, Config::default())?;
     let reader = db.reader();
 
     // Write in parallel across worker threads inside one scoped epoch.
@@ -40,13 +42,15 @@ fn main() -> ramdb::Result<()> {
     let (lsn, snap) = epoch.sync_and_snapshot()?;
     assert_eq!(lsn, 1);
 
-    // Pin a consistent multi-key view while later epochs proceed.
+    // Pin a view of the committed batch.
     let view = reader.snapshot();
     assert_eq!(view.lsn(), 1);
     assert_eq!(view.get(&0u64.to_le_bytes()).as_deref(), Some(b"value".as_slice()));
 
     let stats = snap.wait()?;
     println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
+    drop(db);
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 ```
