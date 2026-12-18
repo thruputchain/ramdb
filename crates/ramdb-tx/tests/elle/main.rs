@@ -564,6 +564,7 @@ fn read_key_with_mode(
         }
         _ => {
             let vals = tx.get_many(&[key])?;
+            assert_eq!(vals.len(), 1, "single-key get_many returned wrong length");
             counts.single_get_many.fetch_add(1, Ordering::Relaxed);
             Ok(decode_list(vals[0].as_deref()))
         }
@@ -668,6 +669,11 @@ fn execute_started_tx(
         let key_refs: Vec<&[u8]> = key_indices.iter().map(|&k| keys[k].as_slice()).collect();
         match tx.get_many(&key_refs) {
             Ok(vals) => {
+                assert_eq!(
+                    vals.len(),
+                    key_indices.len(),
+                    "batched get_many returned wrong length"
+                );
                 read_counts
                     .batched_ro_get_many
                     .fetch_add(1, Ordering::Relaxed);
@@ -800,6 +806,7 @@ fn timed_full_scan(
     let mut tx = engine.begin().expect("scan begin");
     let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
     let raw = tx.get_many(&key_refs).expect("scan get_many");
+    assert_eq!(raw.len(), keys.len(), "scan get_many returned wrong length");
     tx.commit().expect("scan commit");
     let complete_ts = clock.tick();
     let lists: Vec<Vec<u64>> = raw.iter().map(|v| decode_list(v.as_deref())).collect();
