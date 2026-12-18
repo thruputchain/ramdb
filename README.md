@@ -86,32 +86,6 @@ See [inventory](crates/ramdb/examples/inventory.rs) for a report that spans a co
 - **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](crates/ramdb-shard/README.md) for zero-2PC sharding, or [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable key-value transactions.
 - **Recovery and full snapshots scale with live state size:** startup streams the latest snapshot plus WALs into RAM, and long-lived `ReadView`s retain overwritten versions until dropped.
 
-## Origin & Lineage
-
-Adam Belay (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah) developed the [original C++ engine](https://github.com/thruputchain/hogd/commit/b8f80820a83ec34a7ff2f7fe87abc6a4b09f9f72) from 2024 through 2026 with contributions from [Geoff Ramseyer](https://www.scs.stanford.edu/~geoff/) (Stanford), [Jack Humphries](https://cs.stanford.edu/~jhumphri/) (Stanford), and the rest of the Thruput team.
-
-RamDB puts more than a decade of Stutsman’s research to work in Thruput’s storage engine. He co-authored the RAMCloud papers on in-memory storage and crash recovery at Stanford and the Rocksteady, Splinter, and SolarDB papers at Utah.
-
-RamDB combines RAMCloud’s in-memory storage model with Silo’s epoch-based group commit. In Thruput, workers apply a block’s updates in parallel and commit them with a single sync.
-
-[Mark Mayo](https://www.vmunix.com/) built [`ramdb-tx`](crates/ramdb-tx/README.md) around Deuteronomy’s idea of separating transaction management from record storage. The same transaction API works with a single embedded database or across a cluster of shards.
-
-### Parallel execution
-
-1. G. Ramseyer and D. Mazières. [Groundhog: Linearly-Scalable Smart Contracting via Commutative Transaction Semantics](https://arxiv.org/abs/2404.03201). *arXiv:2404.03201*, 2024.
-2. G. Ramseyer et al. [Thruput Manifesto](https://www.thruput.network/whitepapers/thruput-manifesto.pdf). *Stellar Development Foundation*, 2026.
-
-### Storage and transaction processing
-
-1. J. Ousterhout et al. [The RAMCloud Storage System](https://pages.cs.wisc.edu/~remzi/Classes/739/Papers/ramcloud.pdf). *ACM Transactions on Computer Systems* 33(3), 2015.
-2. D. Ongaro et al. [Fast Crash Recovery in RAMCloud](https://www.scs.stanford.edu/~rumble/papers/ramcloud_sosp2011.pdf). *SOSP*, 2011.
-3. S. M. Rumble, A. Kejriwal, and J. Ousterhout. [Log-structured Memory for DRAM-based Storage](https://www.usenix.org/conference/fast14/technical-sessions/presentation/rumble). *FAST*, 2014.
-4. S. Tu et al. [Speedy Transactions in Multicore In-Memory Databases](https://www.read.seas.harvard.edu/~kohler/pubs/tu13speedy.pdf). *SOSP*, 2013.
-5. J. J. Levandoski et al. [Deuteronomy: Transaction Support for Cloud Data](https://www.microsoft.com/en-us/research/publication/deuteronomy-transaction-support-for-cloud-data/). *CIDR*, 2011.
-6. C. Kulkarni et al. [Rocksteady: Fast Migration for Low-Latency In-Memory Storage](https://www.flux.utah.edu/paper/kulkarni-sosp17/paper.pdf). *SOSP*, 2017.
-7. C. Kulkarni et al. [Splinter: Bare-Metal Extensions for Multi-Tenant Low-Latency Storage](https://www.usenix.org/conference/osdi18/presentation/kulkarni). *OSDI*, 2018.
-8. T. Zhu et al. [SolarDB: Toward a Shared-Everything Database on Distributed Log-Structured Storage](https://users.cs.utah.edu/~lifeifei/papers/solardb-tos19.pdf). *ACM Transactions on Storage* 15(2), 2019.
-
 ## Documentation & Workspace Map
 
 | Path | Contents |
@@ -146,6 +120,32 @@ Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, default
 | **Sharded cluster (`ramdb-shard`)** | **2.74M durable ops/s** | 8 `shardd` processes, default `glibc`, steady replace over TCP loopback, 50k × 128 B ops/block (`p50 = 18.0 ms`; `2.43M/s` on 4 shards; `GetAt` `5.16M reads/s`) |
 | **Serializable tx (`ramdb-tx`)** | **3.97M ro / 3.58k rw tx/s** | 4-key `ro` (32t local, `p50 = 7 µs`; 4-shard `665k tx/s`) and durable `rw-disjoint` transfers (`3,364 tx/s` 32t local; `3,579 tx/s` 64t 4-shard async64 on shared `/dev/md0` NVMe) |
 | **Offline resharding (`4 → 8`)** | **0.95M items/s** | 1M × 128 B items in **1.05 s** including full read-only CRC + XOR-digest verification |
+
+## Origin & Lineage
+
+Adam Belay (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah) developed the [original C++ engine](https://github.com/thruputchain/hogd/commit/b8f80820a83ec34a7ff2f7fe87abc6a4b09f9f72) from 2024 through 2026 with contributions from [Geoff Ramseyer](https://www.scs.stanford.edu/~geoff/) (Stanford), [Jack Humphries](https://cs.stanford.edu/~jhumphri/) (Stanford), and the rest of the Thruput team.
+
+RamDB puts more than a decade of Stutsman’s research to work in Thruput’s storage engine. He co-authored the RAMCloud papers on in-memory storage and crash recovery at Stanford and the Rocksteady, Splinter, and SolarDB papers at Utah.
+
+RamDB combines RAMCloud’s in-memory storage model with Silo’s epoch-based group commit. In Thruput, workers apply a block’s updates in parallel and commit them with a single sync.
+
+[Mark Mayo](https://www.vmunix.com/) built [`ramdb-tx`](crates/ramdb-tx/README.md) around Deuteronomy’s idea of separating transaction management from record storage. The same transaction API works with a single embedded database or across a cluster of shards.
+
+### Parallel execution
+
+1. G. Ramseyer and D. Mazières. [Groundhog: Linearly-Scalable Smart Contracting via Commutative Transaction Semantics](https://arxiv.org/abs/2404.03201). *arXiv:2404.03201*, 2024.
+2. G. Ramseyer et al. [Thruput Manifesto](https://www.thruput.network/whitepapers/thruput-manifesto.pdf). *Stellar Development Foundation*, 2026.
+
+### Storage and transaction processing
+
+1. J. Ousterhout et al. [The RAMCloud Storage System](https://pages.cs.wisc.edu/~remzi/Classes/739/Papers/ramcloud.pdf). *ACM Transactions on Computer Systems* 33(3), 2015.
+2. D. Ongaro et al. [Fast Crash Recovery in RAMCloud](https://www.scs.stanford.edu/~rumble/papers/ramcloud_sosp2011.pdf). *SOSP*, 2011.
+3. S. M. Rumble, A. Kejriwal, and J. Ousterhout. [Log-structured Memory for DRAM-based Storage](https://www.usenix.org/conference/fast14/technical-sessions/presentation/rumble). *FAST*, 2014.
+4. S. Tu et al. [Speedy Transactions in Multicore In-Memory Databases](https://www.read.seas.harvard.edu/~kohler/pubs/tu13speedy.pdf). *SOSP*, 2013.
+5. J. J. Levandoski et al. [Deuteronomy: Transaction Support for Cloud Data](https://www.microsoft.com/en-us/research/publication/deuteronomy-transaction-support-for-cloud-data/). *CIDR*, 2011.
+6. C. Kulkarni et al. [Rocksteady: Fast Migration for Low-Latency In-Memory Storage](https://www.flux.utah.edu/paper/kulkarni-sosp17/paper.pdf). *SOSP*, 2017.
+7. C. Kulkarni et al. [Splinter: Bare-Metal Extensions for Multi-Tenant Low-Latency Storage](https://www.usenix.org/conference/osdi18/presentation/kulkarni). *OSDI*, 2018.
+8. T. Zhu et al. [SolarDB: Toward a Shared-Everything Database on Distributed Log-Structured Storage](https://users.cs.utah.edu/~lifeifei/papers/solardb-tos19.pdf). *ACM Transactions on Storage* 15(2), 2019.
 
 ## License
 
