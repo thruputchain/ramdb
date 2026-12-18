@@ -1388,3 +1388,50 @@ fn sharded_open_rejects_tc_max_item_bytes_exceeding_shard_limit() {
         srv.shutdown();
     }
 }
+
+#[test]
+fn sharded_async_reopen_after_external_fence_fails_closed_instead_of_dropping_acked_commits() {
+    let cluster = TestCluster::start("async-split-brain", 2, 64);
+    let tc_a_dir = cluster.root.path().join("tc-a");
+    let tc_b_dir = cluster.root.path().join("tc-b");
+
+    // 1. TC A opens in async mode (wins epoch 1).
+    let mut cfg_a = cluster.sharded_tx_cfg();
+    cfg_a.max_inflight_epochs = 16;
+    let engine_a = TxEngine::open_sharded(&tc_a_dir, cfg_a.clone(), TxConfig::default()).unwrap();
+
+    // 2. TC B opens against the same empty cluster with a separate TC log (fences shards to
+    //    epoch 2) and commits B's own LSN 1.
+    let engine_b =
+        TxEngine::open_sharded(&tc_b_dir, cluster.sharded_tx_cfg(), TxConfig::default()).unwrap();
+    engine_b.transact(|tx| tx.put(b"k", b"from-B")).unwrap();
+
+    // 3. TC A (still unaware of epoch 2 in async mode) accepts and acks its own LSN 1 in tc-a's
+    //    local TcLog before its background shipper observes Fenced and poisons engine_a.
+    let mut tx_a = engine_a.begin().unwrap();
+    tx_a.put(b"k", b"from-A").unwrap();
+    let lsn_a = tx_a.commit().unwrap();
+    assert_eq!(lsn_a, 1);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !engine_a.stats().poisoned && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(engine_a.stats().poisoned);
+    drop(engine_a);
+
+    // 4. Reopening TC A MUST fail closed rather than silently dropping A's acked LSN 1 and
+    //    serving B's value (and must not fence TC B).
+    let reopen_res = TxEngine::open_sharded(&tc_a_dir, cfg_a, TxConfig::default());
+    assert!(
+        reopen_res.is_err(),
+        "stale TC A must fail closed when cluster epoch advanced past TC_META"
+    );
+
+    // TC B must remain unfenced and continue serving its committed history.
+    let mut ro_b = engine_b.begin().unwrap();
+    assert_eq!(ro_b.get(b"k").unwrap(), Some(b"from-B".to_vec()));
+    ro_b.commit().unwrap();
+    engine_b.transact(|tx| tx.put(b"k2", b"still-B")).unwrap();
+    assert_eq!(engine_b.stats().current_lsn, 2);
+}

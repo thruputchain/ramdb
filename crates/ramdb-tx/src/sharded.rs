@@ -206,12 +206,13 @@ impl ShardedBackend {
         )?;
         let tc_wal_lsn = tc_log.current_lsn();
         let tc_gc_base = tc_log.gc_base_lsn();
+        let tc_last_epoch = tc_log.last_coordinator_epoch();
         let torn_tail_bytes_truncated = tc_log.torn_tail_bytes_truncated;
         let torn_tail_reason = tc_log.torn_tail_reason;
 
-        // Check shard max_item_bytes BEFORE Hello (read-only Probe), then fence all N shards and
-        // verify TC-log recovery bounds strictly BEFORE any ahead shard is truncated and BEFORE
-        // any deferred TC log mutation is applied to disk.
+        // Check shard max_item_bytes and split-brain coordinator-epoch continuity BEFORE Hello
+        // (read-only Probe), then fence all N shards and verify TC-log recovery bounds strictly
+        // BEFORE any ahead shard is truncated and BEFORE any deferred TC log mutation hits disk.
         let tc_max_item_bytes = sharded_cfg.max_item_bytes;
         let mut invalid_arg: Option<String> = None;
         let coord_res = Coordinator::connect_and_recover_with_hooks(
@@ -228,6 +229,21 @@ impl ShardedBackend {
                     );
                     invalid_arg = Some(msg.clone());
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+                }
+                if let Some(last_epoch) = tc_last_epoch {
+                    let probe_max_epoch = probed
+                        .iter()
+                        .map(|s| s.meta.coordinator_epoch)
+                        .max()
+                        .unwrap_or(0);
+                    if probe_max_epoch > last_epoch {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "cluster coordinator epoch ({probe_max_epoch}) advanced past TC redo log epoch ({last_epoch}); another coordinator fenced this cluster"
+                            ),
+                        ));
+                    }
                 }
                 Ok(())
             },
@@ -263,8 +279,9 @@ impl ShardedBackend {
             }
         };
 
-        // Apply any deferred TC log mutations and fsync recovered segments BEFORE shard replay.
-        tc_log.finalize_after_fence()?;
+        // Apply any deferred TC log mutations, record the won coordinator epoch in TC_META,
+        // and fsync recovered segments BEFORE shard replay.
+        tc_log.finalize_after_fence(coordinator.coordinator_epoch())?;
 
         let common_lsn = coordinator.confirmed_lsn();
         assert!(common_lsn >= tc_gc_base && common_lsn <= tc_wal_lsn);

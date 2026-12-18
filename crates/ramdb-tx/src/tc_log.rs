@@ -29,8 +29,8 @@ const TC_META_NAME: &str = "TC_META";
 const TC_META_TMP_NAME: &str = "TC_META.tmp";
 
 const TC_META_MAGIC: [u8; 8] = *b"RMDBTCM1";
-const TC_META_VERSION: u32 = 1;
-const TC_META_SIZE: usize = 64;
+const TC_META_VERSION: u32 = 2;
+const TC_META_SIZE: usize = 72;
 
 const TLOG_MAGIC: [u8; 8] = *b"RMDBTLG1";
 const TLOG_VERSION: u32 = 1;
@@ -106,6 +106,7 @@ pub(crate) struct TcMeta {
     pub(crate) topology_gen: u64,
     pub(crate) partition: PartitionConfig,
     pub(crate) gc_base_lsn: u64,
+    pub(crate) last_coordinator_epoch: u64,
 }
 
 impl TcMeta {
@@ -118,6 +119,7 @@ impl TcMeta {
             topology_gen: cfg.topology_gen,
             partition: cfg.partition,
             gc_base_lsn,
+            last_coordinator_epoch: 0,
         }
     }
 
@@ -140,8 +142,9 @@ impl TcMeta {
         buf[48..50].copy_from_slice(&self.partition.prefix_len.to_le_bytes());
         buf[50..52].copy_from_slice(&0u16.to_le_bytes());
         buf[52..60].copy_from_slice(&self.gc_base_lsn.to_le_bytes());
-        let crc = crc32c(&buf[0..60]);
-        buf[60..64].copy_from_slice(&crc.to_le_bytes());
+        buf[60..68].copy_from_slice(&self.last_coordinator_epoch.to_le_bytes());
+        let crc = crc32c(&buf[0..68]);
+        buf[68..72].copy_from_slice(&crc.to_le_bytes());
         buf
     }
 
@@ -155,8 +158,8 @@ impl TcMeta {
         if buf[0..8] != TC_META_MAGIC {
             return Err(corruption("invalid TC_META magic"));
         }
-        let stored_crc = u32::from_le_bytes(buf[60..64].try_into().unwrap());
-        let calc_crc = crc32c(&buf[0..60]);
+        let stored_crc = u32::from_le_bytes(buf[68..72].try_into().unwrap());
+        let calc_crc = crc32c(&buf[0..68]);
         if stored_crc != calc_crc {
             return Err(corruption("TC_META CRC32C mismatch"));
         }
@@ -182,6 +185,7 @@ impl TcMeta {
                 prefix_len: u16::from_le_bytes(buf[48..50].try_into().unwrap()),
             },
             gc_base_lsn: u64::from_le_bytes(buf[52..60].try_into().unwrap()),
+            last_coordinator_epoch: u64::from_le_bytes(buf[60..68].try_into().unwrap()),
         })
     }
 
@@ -906,9 +910,16 @@ impl TcLog {
         self.meta.gc_base_lsn
     }
 
+    pub(crate) fn last_coordinator_epoch(&self) -> Option<u64> {
+        self.meta_persisted
+            .then_some(self.meta.last_coordinator_epoch)
+    }
+
     /// Apply any deferred recovery disk actions AFTER shard fencing has validated recovery bounds,
-    /// and durably fsync the active segment + directory BEFORE any epoch is replayed to shards.
-    pub(crate) fn finalize_after_fence(&mut self) -> Result<()> {
+    /// record the newly won `coordinator_epoch` in `TC_META`, and durably fsync the active segment
+    /// + directory BEFORE any epoch is replayed to shards.
+    pub(crate) fn finalize_after_fence(&mut self, coordinator_epoch: u64) -> Result<()> {
+        assert!(coordinator_epoch > 0, "coordinator_epoch must be >= 1");
         if !self.meta_persisted {
             let seg_path = self.dir.join(tlog_filename(0));
             let mut f = OpenOptions::new()
@@ -921,6 +932,7 @@ impl TcLog {
             f.write_all(&encode_tlog_header(0)).map_err(storage_io)?;
             sync_file_meta(&f, self.full_fsync).map_err(storage_io)?;
             sync_dir(&self.dir).map_err(storage_io)?;
+            self.meta.last_coordinator_epoch = coordinator_epoch;
             self.meta
                 .persist_atomic(&self.dir, self.full_fsync)
                 .map_err(storage_io)?;
@@ -971,6 +983,15 @@ impl TcLog {
             .seek(SeekFrom::Start(last_seg.valid_bytes))
             .map_err(storage_io)?;
         self.active_file = Some(active_file);
+
+        // Persist the newly won coordinator epoch to TC_META so a future reopen detects if a
+        // different coordinator fenced the cluster in between.
+        if self.meta.last_coordinator_epoch != coordinator_epoch {
+            self.meta.last_coordinator_epoch = coordinator_epoch;
+            self.meta
+                .persist_atomic(&self.dir, self.full_fsync)
+                .map_err(storage_io)?;
+        }
         Ok(())
     }
 
@@ -1150,7 +1171,7 @@ mod tests {
             let mut log = TcLog::open(&dir, &cfg, 4096, false).unwrap();
             assert_eq!(log.current_lsn(), 0);
             assert_eq!(log.gc_base_lsn(), 0);
-            log.finalize_after_fence().unwrap();
+            log.finalize_after_fence(1).unwrap();
 
             let val = vec![b'a'; 1500];
             for lsn in 1..=10u64 {
@@ -1192,7 +1213,7 @@ mod tests {
         );
         // Before finalize_after_fence(), disk must NOT have been mutated yet.
         assert_eq!(fs::metadata(&last_path).unwrap().len(), len_before_torn + 5);
-        log.finalize_after_fence().unwrap();
+        log.finalize_after_fence(1).unwrap();
         assert_eq!(fs::metadata(&last_path).unwrap().len(), len_before_torn);
 
         let replay = log.load_epochs_after(log.gc_base_lsn()).unwrap();
@@ -1214,7 +1235,7 @@ mod tests {
 
         {
             let mut log = TcLog::open(&dir, &cfg, 64 * 1024, false).unwrap();
-            log.finalize_after_fence().unwrap();
+            log.finalize_after_fence(1).unwrap();
             for lsn in 1..=4u64 {
                 let ops = vec![ShardWriteOp::Put {
                     key: format!("k-{lsn}").into_bytes(),
@@ -1260,7 +1281,7 @@ mod tests {
 
         let mut log = TcLog::open(&dir, &cfg, 4096, false).unwrap();
         assert_eq!(log.current_lsn(), 0);
-        log.finalize_after_fence().unwrap();
+        log.finalize_after_fence(1).unwrap();
         log.append_epoch(
             1,
             &[ShardWriteOp::Put {
