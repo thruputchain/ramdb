@@ -1604,21 +1604,21 @@ impl ShardTable {
 
     /// Prune dead `OldVersion` nodes and dead committed tombstones for all queued `dirty_hashes`.
     ///
-    /// Returns `(retained_removed, still_dirty)`.
+    /// Returns `(retained_removed, still_dirty, clean_oom)`.
     fn prune_dirty(
         &mut self,
         gc_committed: u64,
         active_views: &[u64],
         is_background: bool,
-    ) -> (usize, bool) {
+    ) -> (usize, bool, bool) {
         if self.dirty_hashes.is_empty() {
             if is_background {
                 self.arena.maybe_close_sparse_heads();
                 let clean_oom = self.clean_fragmented_segments(usize::MAX, true);
                 self.trim_pools_if_idle();
-                return (0, clean_oom);
+                return (0, clean_oom, clean_oom);
             }
-            return (0, false);
+            return (0, false, false);
         }
 
         let mut retained_removed = 0usize;
@@ -1686,7 +1686,7 @@ impl ShardTable {
             self.trim_pools_if_idle();
         }
         let still_dirty = !self.dirty_hashes.is_empty() || clean_oom;
-        (retained_removed, still_dirty)
+        (retained_removed, still_dirty, clean_oom)
     }
 
     fn trim_pools_if_idle(&mut self) {
@@ -2459,8 +2459,12 @@ impl ShardedMap {
 
     /// Sweep all dirty shards and prune dead `OldVersion` nodes and dead committed tombstones
     /// under `(gc_committed, active_views)`. Caller must serialize concurrent sweeps.
-    pub fn gc_dirty_shards(&self, gc_committed: u64, active_views: &[u64]) -> usize {
+    ///
+    /// Returns `(reclaimed_versions, hit_oom)` where `hit_oom` is `true` if any shard skipped
+    /// segment cleaning due to allocation failure and should be retried later.
+    pub fn gc_dirty_shards(&self, gc_committed: u64, active_views: &[u64]) -> (usize, bool) {
         let mut total_reclaimed = 0usize;
+        let mut any_oom = false;
 
         // `swap(0, AcqRel)` runs before `slot.lock.write()`, pairing with writers' `fetch_or(Release)`
         // under `slot.lock.write()`: any concurrent write either precedes `swap(0)` (seen under the
@@ -2475,20 +2479,21 @@ impl ShardedMap {
                     break;
                 }
                 let slot = &self.shards[shard_idx];
-                let (reclaimed, still_dirty) = {
+                let (reclaimed, still_dirty, clean_oom) = {
                     let mut table = slot.lock.write().unwrap();
                     let res = table.prune_dirty(gc_committed, active_views, true);
                     slot.retained.store(table.retained_count, Ordering::Relaxed);
                     res
                 };
                 total_reclaimed += reclaimed;
+                any_oom |= clean_oom;
                 if still_dirty {
                     self.mark_shard_dirty(shard_idx);
                 }
             }
         }
 
-        total_reclaimed
+        (total_reclaimed, any_oom)
     }
 
     #[cfg(test)]
@@ -2673,7 +2678,7 @@ mod tests {
             shard.put(h1, 1, b"acct1", &bal1, lsn, 0, false).unwrap();
         }
         assert!(shard.old_versions.len() > MIN_WARM_OLD_VERSIONS_PER_SHARD);
-        let (reclaimed, still_dirty) = shard.prune_dirty(300, &[], true);
+        let (reclaimed, still_dirty, _) = shard.prune_dirty(300, &[], true);
         assert_eq!(reclaimed, 201);
         assert!(!still_dirty);
         assert_eq!(shard.old_versions.len(), MIN_WARM_OLD_VERSIONS_PER_SHARD);
@@ -2681,7 +2686,7 @@ mod tests {
 
         // Deleting the last key and background-pruning releases all segments back to SegmentPool.
         shard.remove(h1, b"acct1", 300, false).unwrap();
-        let (_, still_dirty) = shard.prune_dirty(301, &[], true);
+        let (_, still_dirty, _) = shard.prune_dirty(301, &[], true);
         assert!(!still_dirty);
         assert_eq!(shard.live_len, 0);
         assert_eq!(shard.arena.seg_count, 0);
@@ -2796,7 +2801,7 @@ mod tests {
 
         shard.put(h3, 99, b"k3", b"live", 0, 0, false).unwrap();
         shard.put(h3, 88, b"k3", b"live2", 1, 0, false).unwrap();
-        let (reclaimed, _) = shard.prune_dirty(2, &[], false);
+        let (reclaimed, _, _) = shard.prune_dirty(2, &[], false);
         assert!(reclaimed >= 1);
         assert!(!shard.free_old.is_empty());
 
@@ -2855,7 +2860,7 @@ mod tests {
             let k = format!("rehash-{i}");
             shard.remove(0x5000 + i, k.as_bytes(), 5, false).unwrap();
         }
-        let (reclaimed, still_dirty) = shard.prune_dirty(6, &[], true);
+        let (reclaimed, still_dirty, _) = shard.prune_dirty(6, &[], true);
         assert!(reclaimed >= 3);
         assert!(!still_dirty);
         assert!(shard.arena.relocated_bytes > 0);
@@ -2899,7 +2904,7 @@ mod tests {
             shard.put(h, 0, k.as_bytes(), b"b", 11, 0, false).unwrap();
         }
 
-        let (reclaimed, still_dirty) = shard.prune_dirty(100, &[2], true);
+        let (reclaimed, still_dirty, _) = shard.prune_dirty(100, &[2], true);
         assert!(reclaimed >= 80);
         assert!(still_dirty);
         assert_eq!(shard.dirty_hashes, vec![h_pinned]);
@@ -2917,7 +2922,7 @@ mod tests {
         assert_eq!(shard.version_at(e_pin, 2), Some((2, b"p1".as_slice())));
         assert_eq!(shard.version_at(e_pin, 100), Some((4, b"p3".as_slice())));
 
-        let (reclaimed2, still_dirty2) = shard.prune_dirty(100, &[], true);
+        let (reclaimed2, still_dirty2, _) = shard.prune_dirty(100, &[], true);
         assert_eq!(reclaimed2, 1);
         assert!(!still_dirty2);
         assert!(shard.dirty_hashes.is_empty());
@@ -2946,7 +2951,7 @@ mod tests {
                 shard.remove(0x2000 + i, k.as_bytes(), 1, false).unwrap();
             }
         }
-        let (_, still_dirty) = shard.prune_dirty(2, &[], true);
+        let (_, still_dirty, _) = shard.prune_dirty(2, &[], true);
         assert!(!still_dirty);
         // All ~21 surviving 4 KiB records (~86 KiB total) compact into <= 3 segments in one pass.
         assert!(shard.arena.seg_count <= 3);

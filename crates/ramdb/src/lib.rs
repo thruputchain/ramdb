@@ -77,6 +77,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 pub use error::{Error, Result};
 pub use format::DEFAULT_MAX_ITEM_BYTES;
@@ -94,6 +95,8 @@ const DEFAULT_WAL_FILE_THRESHOLD: u64 = 128 * 1024 * 1024;
 const WAL_CLEANUP_RATIO: u64 = 4;
 const PARALLEL_APPLY_MIN_OPS: usize = 64;
 const MAX_APPLY_WORKERS: usize = 32;
+const GC_OOM_RETRY_INITIAL: Duration = Duration::from_millis(50);
+const GC_OOM_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// Configuration for opening a `Database`.
 #[derive(Clone, Debug)]
@@ -1615,7 +1618,10 @@ impl Database {
     pub fn collect_garbage(&self) -> usize {
         let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
         let (gc_committed, active_views) = self.inner.tracker.gc_watermark();
-        self.inner.map.gc_dirty_shards(gc_committed, &active_views)
+        self.inner
+            .map
+            .gc_dirty_shards(gc_committed, &active_views)
+            .0
     }
 
     /// Set or clear the minimum LSN that background and post-snapshot cleanup must keep
@@ -1689,7 +1695,7 @@ impl Database {
         {
             let mut st = mu.lock().unwrap();
             st.gc_paused = paused;
-            if !paused && st.gc_requested {
+            if !paused {
                 cv.notify_one();
             }
         }
@@ -1724,47 +1730,72 @@ impl Drop for Database {
 }
 
 #[inline]
-fn gc_runnable(st: &BgState) -> bool {
+fn gc_paused(st: &BgState) -> bool {
     #[cfg(test)]
     {
-        st.gc_requested && !st.gc_paused
+        st.gc_paused
     }
     #[cfg(not(test))]
     {
-        st.gc_requested
+        let _ = st;
+        false
     }
 }
 
 fn background_loop(inner: Arc<Inner>) {
     let (mu, cv) = &*inner.bg_wakeup;
+    let mut gc_retry_delay: Option<Duration> = None;
+    let mut gc_retry_at: Option<Instant> = None;
     loop {
         let (should_cleanup, force_cleanup, should_gc);
         {
             let mut st = mu.lock().unwrap();
-            while !st.cleanup_requested
-                && !st.force_cleanup_requested
-                && !gc_runnable(&st)
-                && !st.stop
-            {
-                st = cv.wait(st).unwrap();
+            loop {
+                if st.stop {
+                    return;
+                }
+                let paused = gc_paused(&st);
+                let retry_due = !paused && gc_retry_at.is_some_and(|at| Instant::now() >= at);
+                if st.cleanup_requested
+                    || st.force_cleanup_requested
+                    || (!paused && st.gc_requested)
+                    || retry_due
+                {
+                    should_cleanup = std::mem::replace(&mut st.cleanup_requested, false);
+                    force_cleanup = std::mem::replace(&mut st.force_cleanup_requested, false);
+                    should_gc = !paused && (st.gc_requested || retry_due);
+                    if should_gc {
+                        st.gc_requested = false;
+                    }
+                    break;
+                }
+                if !paused && let Some(at) = gc_retry_at {
+                    let rem = at.saturating_duration_since(Instant::now());
+                    let (next_st, _) = cv.wait_timeout(st, rem).unwrap();
+                    st = next_st;
+                } else {
+                    st = cv.wait(st).unwrap();
+                }
             }
-            if st.stop {
-                return;
-            }
-            should_cleanup = std::mem::replace(&mut st.cleanup_requested, false);
-            force_cleanup = std::mem::replace(&mut st.force_cleanup_requested, false);
-            should_gc = if gc_runnable(&st) {
-                st.gc_requested = false;
-                true
-            } else {
-                false
-            };
         }
 
         if should_gc {
-            let _sweep = inner.gc_sweep_mu.lock().unwrap();
-            let (gc_committed, active_views) = inner.tracker.gc_watermark();
-            let _ = inner.map.gc_dirty_shards(gc_committed, &active_views);
+            let hit_oom = {
+                let _sweep = inner.gc_sweep_mu.lock().unwrap();
+                let (gc_committed, active_views) = inner.tracker.gc_watermark();
+                inner.map.gc_dirty_shards(gc_committed, &active_views).1
+            };
+            if hit_oom {
+                let delay = match gc_retry_delay {
+                    None => GC_OOM_RETRY_INITIAL,
+                    Some(prev) => prev.saturating_mul(2).min(GC_OOM_RETRY_MAX),
+                };
+                gc_retry_delay = Some(delay);
+                gc_retry_at = Some(Instant::now() + delay);
+            } else {
+                gc_retry_delay = None;
+                gc_retry_at = None;
+            }
         }
 
         if force_cleanup {
@@ -1940,6 +1971,82 @@ mod tests {
         db.sync().unwrap();
         assert_eq!(reader.get(b"post-oom").as_deref(), Some(b"ok".as_slice()));
 
+        for i in 0..240u32 {
+            let k = format!("k-{i:03}");
+            if i % 4 == 0 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_gc_schedules_retry_after_oom_without_new_activity() {
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = temp_dir("gc_oom_bg_retry");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 256,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        db.set_bg_gc_paused(true);
+
+        let val = vec![0x55u8; 4096];
+        for i in 0..240u32 {
+            db.put(format!("k-{i:03}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+
+        let pin = db.snapshot();
+        for i in 0..240u32 {
+            if i % 4 != 0 {
+                db.remove(format!("k-{i:03}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+
+        // Arm OOM, release the view, and unpause `ramdb-bg` so the background thread runs GC
+        // under OOM and arms its backoff retry timer.
+        db.set_fail_segment_alloc(true);
+        drop(pin);
+        db.set_bg_gc_paused(false);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.oom_skipped_victims() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ramdb-bg to hit OOM"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Hold `gc_sweep_mu` after the first OOM sweep finishes so `segs_before` is captured
+        // and OOM is cleared atomically with respect to the next scheduled retry sweep.
+        let segs_before = {
+            let _sweep = db.inner.gc_sweep_mu.lock().unwrap();
+            let segs = db.checked_out_segments();
+            db.set_fail_segment_alloc(false);
+            segs
+        };
+
+        // Perform NO new writes, view drops, or manual `collect_garbage()` calls: `ramdb-bg`
+        // must automatically wake on its backoff timer and reclaim segments.
+        let retry_deadline = Instant::now() + Duration::from_secs(5);
+        while db.checked_out_segments() >= segs_before {
+            assert!(
+                Instant::now() < retry_deadline,
+                "ramdb-bg failed to retry GC automatically after OOM cleared (segs={})",
+                db.checked_out_segments()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let reader = db.reader();
         for i in 0..240u32 {
             let k = format!("k-{i:03}");
             if i % 4 == 0 {
