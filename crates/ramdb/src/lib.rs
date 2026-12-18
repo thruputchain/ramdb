@@ -1204,9 +1204,11 @@ impl Database {
     /// If `f` returns `Err` or unwinds after at least one mutation from this call entered the
     /// WAL/map, the [`Database`] is permanently poisoned (`Error::Poisoned`) so partial writes
     /// can never commit under a later LSN: committed [`Reader`] and [`ReadView`] handles never
-    /// observe those partial writes, while `Database::get*` and [`live::LatestReader`] reflect
-    /// in-memory state until the handle is dropped and reopened. If `f` fails or unwinds before
-    /// mutating anything, the database is not poisoned.
+    /// observe those partial writes, while `Database::get*` and any [`live::LatestReader`]
+    /// created from this [`Database`] remain bound to its in-memory map until dropped. Drop the
+    /// poisoned [`Database`] and all reader handles created from it before reopening and creating
+    /// fresh handles. If `f` fails or unwinds before mutating anything, the database is not
+    /// poisoned.
     pub fn apply_parallel<R>(
         &mut self,
         f: impl FnOnce(&live::ParallelWriter<'_>) -> Result<R>,

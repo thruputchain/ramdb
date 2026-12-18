@@ -3291,3 +3291,48 @@ fn live_apply_parallel_concurrent_same_key_matches_wal_replay() {
         assert_eq!(db2.get_tagged(&k), expected);
     }
 }
+
+#[test]
+fn latest_reader_is_instance_bound_across_poison_and_reopen() {
+    let dir = TempDir::new("latest-reader-detached");
+    let cfg = test_cfg();
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    db.put(b"committed", b"v1").unwrap();
+    assert_eq!(db.sync().unwrap(), 1);
+
+    let old_latest = db.latest_reader();
+    let committed = db.reader();
+
+    // Poison db via a failing apply_parallel after writing an uncommitted key.
+    let err = db.apply_parallel(|pw| {
+        pw.put(b"partial", b"uncommitted")?;
+        Err::<(), _>(Error::invalid("abort after partial write"))
+    });
+    assert!(matches!(err, Err(Error::InvalidArgument(_))));
+    assert!(matches!(db.sync(), Err(Error::Poisoned)));
+
+    // Committed readers never see the partial write; old_latest observes the poisoned instance.
+    assert_eq!(committed.get(b"partial"), None);
+    assert_eq!(
+        old_latest.get(b"partial").as_deref(),
+        Some(b"uncommitted".as_slice())
+    );
+
+    // Dropping db releases LOCK even while old_latest is still alive, and reopening creates a
+    // clean fresh map. old_latest stays bound to the old map until dropped; callers must replace
+    // it with a handle from the reopened Database.
+    drop(db);
+    let db2 = Database::open(dir.path(), cfg).unwrap();
+    let new_latest = db2.latest_reader();
+    assert_eq!(
+        old_latest.get(b"partial").as_deref(),
+        Some(b"uncommitted".as_slice())
+    );
+    assert_eq!(new_latest.get(b"partial"), None);
+    assert_eq!(
+        new_latest.get(b"committed").as_deref(),
+        Some(b"v1".as_slice())
+    );
+    drop(old_latest);
+    drop(committed);
+}
