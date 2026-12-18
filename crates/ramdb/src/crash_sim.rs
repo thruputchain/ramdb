@@ -28,14 +28,14 @@ use crate::{Config, Database};
 const SECTOR_BYTES: usize = 512;
 
 /// Deterministic SplitMix64 PRNG so any failure reproduces from a single `u64` seed.
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -43,7 +43,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn gen_range(&mut self, upper: usize) -> usize {
+    pub(crate) fn gen_range(&mut self, upper: usize) -> usize {
         if upper <= 1 {
             0
         } else {
@@ -51,8 +51,90 @@ impl Rng {
         }
     }
 
-    fn gen_bool(&mut self) -> bool {
+    pub(crate) fn gen_bool(&mut self) -> bool {
         (self.next_u64() & 1) == 1
+    }
+}
+
+/// Tag-aware key-value state snapshot (`key -> (tag, value)`).
+pub(crate) type TaggedState = BTreeMap<Vec<u8>, (u8, Vec<u8>)>;
+/// Plain key-value state snapshot (`key -> value`, ignoring record tags).
+pub(crate) type UntaggedState = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Versioned `BTreeMap` state oracle keyed by exclusive committed LSN, plus an
+/// uncommitted pending buffer mirroring `Database` read-your-own-writes state.
+#[derive(Clone, Debug)]
+pub(crate) struct VersionedOracle {
+    committed_lsn: u64,
+    pending: TaggedState,
+    versions: BTreeMap<u64, TaggedState>,
+}
+
+impl VersionedOracle {
+    pub(crate) fn new() -> Self {
+        let mut versions = BTreeMap::new();
+        versions.insert(0, BTreeMap::new());
+        Self {
+            committed_lsn: 0,
+            pending: BTreeMap::new(),
+            versions,
+        }
+    }
+
+    pub(crate) fn put(&mut self, key: Vec<u8>, val: Vec<u8>) {
+        self.put_tagged(key, 0, val);
+    }
+
+    pub(crate) fn put_tagged(&mut self, key: Vec<u8>, tag: u8, val: Vec<u8>) {
+        self.pending.insert(key, (tag, val));
+    }
+
+    pub(crate) fn remove(&mut self, key: &[u8]) {
+        self.pending.remove(key);
+    }
+
+    pub(crate) fn commit(&mut self) -> u64 {
+        self.committed_lsn += 1;
+        self.versions
+            .insert(self.committed_lsn, self.pending.clone());
+        self.committed_lsn
+    }
+
+    pub(crate) fn discard_pending(&mut self) {
+        self.pending = self.versions[&self.committed_lsn].clone();
+    }
+
+    pub(crate) fn truncate_to(&mut self, target_lsn: u64) {
+        self.committed_lsn = target_lsn;
+        self.versions.retain(|&lsn, _| lsn <= target_lsn);
+        self.pending = self.versions[&target_lsn].clone();
+    }
+
+    pub(crate) fn committed_lsn(&self) -> u64 {
+        self.committed_lsn
+    }
+
+    pub(crate) fn next_lsn(&self) -> u64 {
+        self.committed_lsn + 1
+    }
+
+    pub(crate) fn pending_state(&self) -> &TaggedState {
+        &self.pending
+    }
+
+    pub(crate) fn committed_state(&self) -> &TaggedState {
+        &self.versions[&self.committed_lsn]
+    }
+
+    pub(crate) fn state_at(&self, lsn: u64) -> Option<&TaggedState> {
+        self.versions.get(&lsn)
+    }
+
+    pub(crate) fn pending_untagged(&self) -> UntaggedState {
+        self.pending
+            .iter()
+            .map(|(k, (_, v))| (k.clone(), v.clone()))
+            .collect()
     }
 }
 
@@ -350,7 +432,7 @@ impl SimFs {
     }
 }
 
-fn fresh_sim_dir(tag: &str) -> PathBuf {
+pub(crate) fn fresh_sim_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -382,23 +464,17 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
 
     let guard = TraceGuard::start(&work_dir);
 
-    let mut cur_state: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut states: BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
-    states.insert(0, cur_state.clone());
-    guard.record_bounds(0, 0, Some((0, cur_state.clone())), None, "init");
+    let mut oracle = VersionedOracle::new();
+    guard.record_bounds(0, 0, Some((0, oracle.pending_untagged())), None, "init");
 
-    let mut cur_lsn = 0u64;
     let mut db = Some(Database::open(&work_dir, base_cfg.clone()).unwrap());
 
     // Helper closure to commit one batch of random puts/removes (sometimes empty, sometimes multi-sector).
     let do_commit = |db: &mut Database,
                      rng: &mut Rng,
-                     cur_lsn: &mut u64,
-                     cur_state: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-                     states: &mut BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>>,
+                     oracle: &mut VersionedOracle,
                      take_snapshot: bool,
                      label: &'static str| {
-        let mut next_state = cur_state.clone();
         let epoch = db.begin_epoch();
         let n_ops = match rng.gen_range(5) {
             0 => 0, // Exercise empty commit frames too.
@@ -406,12 +482,13 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
             2 => 8,
             _ => 14,
         };
+        let target_lsn = oracle.next_lsn();
         for _ in 0..n_ops {
             let k_idx = rng.gen_range(24);
             let key = format!("k{k_idx:02}").into_bytes();
             if rng.gen_range(4) == 0 {
                 epoch.remove(&key).unwrap();
-                next_state.remove(&key);
+                oracle.remove(&key);
             } else {
                 // Mix small values and multi-sector (~700B) values so sector-reordering hits real frames.
                 let vlen = if rng.gen_range(4) == 0 {
@@ -421,17 +498,16 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
                 };
                 let fill = (rng.next_u64() as u8) | 1;
                 let mut val = vec![fill; vlen];
-                val[0..8].copy_from_slice(&(*cur_lsn + 1).to_le_bytes());
+                val[0..8].copy_from_slice(&target_lsn.to_le_bytes());
                 epoch.put(&key, &val).unwrap();
-                next_state.insert(key, val);
+                oracle.put(key, val);
             }
         }
 
-        let target_lsn = *cur_lsn + 1;
         guard.record_bounds(
-            *cur_lsn,
+            oracle.committed_lsn(),
             target_lsn,
-            Some((target_lsn, next_state.clone())),
+            Some((target_lsn, oracle.pending_untagged())),
             None,
             label,
         );
@@ -447,9 +523,7 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
             guard.record_bounds(target_lsn, target_lsn, None, None, "ack_sync");
         }
 
-        *cur_lsn = target_lsn;
-        *cur_state = next_state.clone();
-        states.insert(target_lsn, next_state);
+        assert_eq!(oracle.commit(), target_lsn);
     };
 
     // Phase 1: 6 epochs with min_retained_lsn = Some(0), snapshot at LSN 3.
@@ -457,9 +531,7 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
         do_commit(
             db.as_mut().unwrap(),
             &mut rng,
-            &mut cur_lsn,
-            &mut cur_state,
-            &mut states,
+            &mut oracle,
             i == 3,
             if i == 3 { "snap_1" } else { "commit_p1" },
         );
@@ -469,11 +541,15 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
     // and clear min_retained_lsn to trigger two-phase snapshot + WAL cleanup on snapshot at 7'.
     drop(db.take());
     let trunc_target = 4u64;
-    guard.record_bounds(trunc_target, cur_lsn, None, None, "begin_truncate_mid");
+    guard.record_bounds(
+        trunc_target,
+        oracle.committed_lsn(),
+        None,
+        None,
+        "begin_truncate_mid",
+    );
     db = Some(Database::open_truncate(&work_dir, trunc_target, base_cfg.clone()).unwrap());
-    cur_lsn = trunc_target;
-    cur_state = states[&trunc_target].clone();
-    states.retain(|&lsn, _| lsn <= trunc_target);
+    oracle.truncate_to(trunc_target);
     guard.record_bounds(
         trunc_target,
         trunc_target,
@@ -487,9 +563,7 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
         do_commit(
             db.as_mut().unwrap(),
             &mut rng,
-            &mut cur_lsn,
-            &mut cur_state,
-            &mut states,
+            &mut oracle,
             i == 2,
             if i == 2 {
                 "snap_2_cleanup"
@@ -503,15 +577,16 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
     drop(db.take());
     let no_floor_cfg = sim_cfg(write_ahead, wal_threshold, None);
     db = Some(Database::open(&work_dir, no_floor_cfg.clone()).unwrap());
-    assert_eq!(db.as_ref().unwrap().stats().current_lsn, cur_lsn);
+    assert_eq!(
+        db.as_ref().unwrap().stats().current_lsn,
+        oracle.committed_lsn()
+    );
 
     for i in 0..3 {
         do_commit(
             db.as_mut().unwrap(),
             &mut rng,
-            &mut cur_lsn,
-            &mut cur_state,
-            &mut states,
+            &mut oracle,
             i == 1,
             if i == 1 {
                 "snap_3_cleanup"
@@ -533,25 +608,22 @@ fn record_truncate_zero_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
     let cfg = sim_cfg(128, 384, Some(0));
 
     let guard = TraceGuard::start(&work_dir);
-    let mut cur_state: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut states: BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
-    states.insert(0, cur_state.clone());
-    guard.record_bounds(0, 0, Some((0, cur_state.clone())), None, "init");
+    let mut oracle = VersionedOracle::new();
+    guard.record_bounds(0, 0, Some((0, oracle.pending_untagged())), None, "init");
 
     let mut db = Database::open(&work_dir, cfg.clone()).unwrap();
     for lsn in 1u64..=4 {
-        let mut next_state = cur_state.clone();
         let epoch = db.begin_epoch();
         for j in 0..6 {
             let key = format!("z{j:02}").into_bytes();
             let val = vec![(lsn as u8) ^ (j as u8) ^ (rng.next_u64() as u8); 96];
             epoch.put(&key, &val).unwrap();
-            next_state.insert(key, val);
+            oracle.put(key, val);
         }
         guard.record_bounds(
             lsn - 1,
             lsn,
-            Some((lsn, next_state.clone())),
+            Some((lsn, oracle.pending_untagged())),
             None,
             "commit_z",
         );
@@ -564,32 +636,30 @@ fn record_truncate_zero_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
             assert_eq!(epoch.sync().unwrap(), lsn);
             guard.record_bounds(lsn, lsn, None, None, "ack_z");
         }
-        cur_state = next_state.clone();
-        states.insert(lsn, next_state);
+        assert_eq!(oracle.commit(), lsn);
     }
     drop(db);
 
     // Truncate all the way back to genesis LSN 0 (in-place 0.log truncation + snap/WAL deletes).
     guard.record_bounds(0, 4, None, None, "begin_truncate_0");
     let mut db = Database::open_truncate(&work_dir, 0, cfg.clone()).unwrap();
-    cur_state.clear();
-    states.retain(|&lsn, _| lsn == 0);
+    oracle.truncate_to(0);
     guard.record_bounds(0, 0, None, Some(0), "finish_truncate_0");
 
     // Commit LSN 1 on the fresh post-truncate-0 timeline.
-    let mut next_state = BTreeMap::new();
     let epoch = db.begin_epoch();
     epoch.put(b"after-zero", b"fresh").unwrap();
-    next_state.insert(b"after-zero".to_vec(), b"fresh".to_vec());
+    oracle.put(b"after-zero".to_vec(), b"fresh".to_vec());
     guard.record_bounds(
         0,
         1,
-        Some((1, next_state.clone())),
+        Some((1, oracle.pending_untagged())),
         None,
         "commit_after_zero",
     );
     assert_eq!(epoch.sync().unwrap(), 1);
     guard.record_bounds(1, 1, None, None, "ack_after_zero");
+    assert_eq!(oracle.commit(), 1);
     drop(db);
 
     let events = guard.finish();

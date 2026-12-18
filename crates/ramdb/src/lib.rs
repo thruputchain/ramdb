@@ -65,6 +65,8 @@ pub mod error;
 pub mod format;
 pub mod live;
 pub(crate) mod map;
+#[cfg(test)]
+mod model_fuzz;
 pub(crate) mod os;
 pub mod recovery;
 pub(crate) mod siphash;
@@ -244,6 +246,10 @@ struct BgState {
     #[cfg(test)]
     gc_paused: bool,
     stop: bool,
+    #[cfg(test)]
+    busy: bool,
+    #[cfg(test)]
+    exited: bool,
 }
 
 struct RetentionState {
@@ -1002,6 +1008,10 @@ impl Database {
                 #[cfg(test)]
                 gc_paused: false,
                 stop: false,
+                #[cfg(test)]
+                busy: false,
+                #[cfg(test)]
+                exited: false,
             }),
             Condvar::new(),
         ));
@@ -1705,6 +1715,24 @@ impl Database {
             let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_background_idle(&self) {
+        // First wait for `ramdb-wal` to finish any post-commit rollover + `wal_grew_cb`.
+        self.inner.wal.wait_for_idle();
+        let (mu, cv) = &*self.inner.bg_wakeup;
+        let mut st = mu.lock().unwrap();
+        while !st.stop
+            && !st.exited
+            && (st.busy
+                || st.cleanup_requested
+                || st.force_cleanup_requested
+                || (!st.gc_paused && st.gc_requested))
+        {
+            st = cv.wait(st).unwrap();
+        }
+        assert!(!st.exited || st.stop, "ramdb-bg thread exited unexpectedly");
+    }
 }
 
 impl Drop for Database {
@@ -1746,10 +1774,29 @@ fn background_loop(inner: Arc<Inner>) {
     let (mu, cv) = &*inner.bg_wakeup;
     let mut gc_retry_delay: Option<Duration> = None;
     let mut gc_retry_at: Option<Instant> = None;
+    #[cfg(test)]
+    struct BgExitGuard<'a>(&'a Mutex<BgState>, &'a Condvar);
+    #[cfg(test)]
+    impl Drop for BgExitGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.busy = false;
+            st.exited = true;
+            self.1.notify_all();
+        }
+    }
+    #[cfg(test)]
+    let _exit_guard = BgExitGuard(mu, cv);
+
     loop {
         let (should_cleanup, force_cleanup, should_gc);
         {
             let mut st = mu.lock().unwrap();
+            #[cfg(test)]
+            if st.busy {
+                st.busy = false;
+                cv.notify_all();
+            }
             loop {
                 if st.stop {
                     return;
@@ -1766,6 +1813,10 @@ fn background_loop(inner: Arc<Inner>) {
                     should_gc = !paused && (st.gc_requested || retry_due);
                     if should_gc {
                         st.gc_requested = false;
+                    }
+                    #[cfg(test)]
+                    {
+                        st.busy = true;
                     }
                     break;
                 }

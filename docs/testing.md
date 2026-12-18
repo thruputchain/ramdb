@@ -19,6 +19,8 @@ On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
   - Exhaustive byte-by-byte truncation of WAL frame headers and rollover file headers, spilled `> 32 MiB` single-epoch replay, `chdir` isolation, and 128 KiB small-stack drop of a 6,000-node MVCC chain.
 - **Deterministic power-loss & crash-reordering simulator (`crates/ramdb/src/crash_sim.rs`):**
   - Records real `Database` filesystem mutations and sync barriers (`create`, `writev`, `set_len`, `rename`, `remove_file`, `sync_file`, `sync_dir`) across commits, WAL rollovers, online snapshots, cleanup, `open_truncate`, and `open_truncate(0)`, then replays a two-layer durable/pending POSIX storage model across every step to synthesize torn prefixes, zero-extended files, out-of-order 512-byte sectors, and dropped/reordered directory ops. Every crash image is checked against `verify_recoverable`, `open`, an exact `BTreeMap` state oracle, `oldest_recoverable_lsn` / `open_at_lsn`, strict post-open `verify`, and post-crash writes (reproducible via `RAMDB_SIM_SEED=<hex>`).
+- **Seeded model-based op fuzzer (`crates/ramdb/src/model_fuzz.rs`):**
+  - Reuses `crash_sim`'s seeded `Rng` and versioned `BTreeMap` oracle to drive single-threaded op streams (`put`, `put_tagged`, `remove`, empty epochs, repeated same-key writes, `sync`, `sync_and_snapshot`, dirty-epoch drop + poison + reopen, `Reader`/`ReadView` pin/clone/drop and detached handles, `collect_garbage`, `set_min_retained_lsn`, `reopen`, `open_at_lsn`, and `open_truncate`) with per-seed swarm `Config` variation and value sizes crossing the 32/33 B inline history and 32 KiB segment boundaries. Verifies `get`, `get_tagged`, `for_each_tagged`, `stats().current_lsn`, and returned LSNs across all handles, shrinks failures by truncating and dropping ops, and includes a negative-control test (`RAMDB_MODEL_SEED=<hex>` replays one seed, or sets the start seed when combined with `RAMDB_MODEL_ITERS=<n>`).
 - **Deterministic parser, recovery & wire fuzzing (`crates/ramdb/src/{format,recovery}.rs`, `crates/ramdb-shard/src/proto.rs`):**
   - 20,000 mutated/random inputs each against WAL/snapshot record decoders and `ramdb-shard` TCP wire framing (including length/count-bomb rejection before allocation), plus 240 mutated-seed on-disk file recovery iterations verifying every successful open matches an exact committed LSN prefix.
 - **Multi-process `SIGKILL` crash oracles (`crates/ramdb-tools/src/bin/crash_test.rs`, `crates/ramdb-shard/src/bin/cluster_crash_test.rs`):**
@@ -45,6 +47,9 @@ cargo run -p ramdb --example group_commit
 cargo run --release -p ramdb-tools --bin crash_test -- /tmp/ramdb-crash 15
 cargo build --release -p ramdb-shard --bins
 cargo run --release -p ramdb-shard --bin cluster_crash_test -- /tmp/ramdb-cluster-crash 16
+
+# Longer model-based op fuzzer soak (2,000 seeds; replay a failing seed with RAMDB_MODEL_SEED=<hex>)
+RAMDB_MODEL_ITERS=2000 cargo test --release -p ramdb --lib model_fuzz::model_based_op_fuzzer
 ```
 
 For benchmark commands (`qualify`, `churn`, `hotread`, `shard_bench`, `tx_bench`) and hardware results, see [docs/benchmarks.md](benchmarks.md).
