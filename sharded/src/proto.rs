@@ -17,6 +17,21 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_APPLY_OPS: usize = 512_000;
 /// Maximum keys decoded from a single `GetAt` request (and values in `GetAtOk`).
 pub const MAX_GET_AT_KEYS: usize = 256_000;
+/// Fixed wire body header bytes for an `ApplyBlock` frame (`msg_type + expected_lsn + force_snapshot + count`).
+pub const APPLY_BLOCK_HEADER_BYTES: usize = 1 + 8 + 1 + 4;
+/// Fixed wire body header bytes for a `GetAt` frame (`msg_type + lsn + count`).
+pub const GET_AT_HEADER_BYTES: usize = 1 + 8 + 4;
+/// Fixed wire body header bytes for a `GetAtFenced` frame (`msg_type + coordinator_epoch + lsn + count`).
+pub const GET_AT_FENCED_HEADER_BYTES: usize = 1 + 8 + 8 + 4;
+
+/// Exact encoded wire byte size of one `ApplyBlock` operation (`Some(val_len)` for Put, `None` for Remove).
+#[inline]
+pub const fn apply_op_encoded_bytes(key_len: usize, val_len: Option<usize>) -> usize {
+    match val_len {
+        Some(v) => 1 + 4 + key_len + 4 + v,
+        None => 1 + 4 + key_len,
+    }
+}
 /// Cap retained per-connection scratch buffer capacity after oversized frames (2 MiB).
 pub(crate) const MAX_RETAINED_CONN_BUF: usize = 2 * 1024 * 1024;
 
@@ -47,6 +62,7 @@ enum MsgType {
     ApplyBlock = 3,
     Truncate = 4,
     GetAt = 5,
+    GetAtFenced = 6,
     // Responses
     ProbeOk = 129,
     HelloOk = 130,
@@ -127,6 +143,13 @@ pub enum Request {
     Truncate { target_lsn: u64 },
     /// Consistent multi-key read at exact exclusive `lsn` from the shard's `ReadView` ring.
     GetAt { lsn: u64, keys: Vec<Vec<u8>> },
+    /// Consistent multi-key read at `lsn`, rejected with [`ErrorCode::Fenced`] if the shard's
+    /// persisted `coordinator_epoch` has advanced past `coordinator_epoch`.
+    GetAtFenced {
+        coordinator_epoch: u64,
+        lsn: u64,
+        keys: Vec<Vec<u8>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +232,11 @@ pub(crate) enum BorrowedRequest<'a> {
         lsn: u64,
         keys: Vec<&'a [u8]>,
     },
+    GetAtFenced {
+        coordinator_epoch: u64,
+        lsn: u64,
+        keys: Vec<&'a [u8]>,
+    },
 }
 
 impl BorrowedRequest<'_> {
@@ -250,6 +278,15 @@ impl BorrowedRequest<'_> {
             },
             Self::Truncate { target_lsn } => Request::Truncate { target_lsn },
             Self::GetAt { lsn, keys } => Request::GetAt {
+                lsn,
+                keys: keys.into_iter().map(|k| k.to_vec()).collect(),
+            },
+            Self::GetAtFenced {
+                coordinator_epoch,
+                lsn,
+                keys,
+            } => Request::GetAtFenced {
+                coordinator_epoch,
                 lsn,
                 keys: keys.into_iter().map(|k| k.to_vec()).collect(),
             },
@@ -438,7 +475,20 @@ pub(crate) fn write_request_into<W: Write>(
             ops,
         } => return write_apply_block_iter(w, buf, *expected_lsn, *force_snapshot, ops.iter()),
         Request::GetAt { lsn, keys } => {
-            return write_get_at_iter(w, buf, *lsn, keys.iter().map(Vec::as_slice));
+            return write_get_at_iter(w, buf, None, *lsn, keys.iter().map(Vec::as_slice));
+        }
+        Request::GetAtFenced {
+            coordinator_epoch,
+            lsn,
+            keys,
+        } => {
+            return write_get_at_iter(
+                w,
+                buf,
+                Some(*coordinator_epoch),
+                *lsn,
+                keys.iter().map(Vec::as_slice),
+            );
         }
         _ => {}
     }
@@ -446,7 +496,9 @@ pub(crate) fn write_request_into<W: Write>(
         Request::Probe => 0usize,
         Request::Hello { .. } => 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8,
         Request::Truncate { .. } => 8,
-        Request::ApplyBlock { .. } | Request::GetAt { .. } => unreachable!(),
+        Request::ApplyBlock { .. } | Request::GetAt { .. } | Request::GetAtFenced { .. } => {
+            unreachable!()
+        }
     };
     buf.clear();
     buf.reserve(payload_len);
@@ -474,7 +526,9 @@ pub(crate) fn write_request_into<W: Write>(
             buf.extend_from_slice(&target_lsn.to_le_bytes());
             MsgType::Truncate
         }
-        Request::ApplyBlock { .. } | Request::GetAt { .. } => unreachable!(),
+        Request::ApplyBlock { .. } | Request::GetAt { .. } | Request::GetAtFenced { .. } => {
+            unreachable!()
+        }
     };
     debug_assert_eq!(buf.len(), payload_len);
     encode_frame(w, ty, buf)
@@ -537,6 +591,7 @@ where
 fn write_get_at_iter<'a, W: Write, I>(
     w: &mut W,
     buf: &mut Vec<u8>,
+    fenced_epoch: Option<u64>,
     lsn: u64,
     keys: I,
 ) -> io::Result<()>
@@ -544,7 +599,11 @@ where
     I: ExactSizeIterator<Item = &'a [u8]> + Clone,
 {
     let count = checked_u32_len(keys.len())?;
-    let mut payload_len = 8 + 4;
+    let mut payload_len = if fenced_epoch.is_some() {
+        8 + 8 + 4
+    } else {
+        8 + 4
+    };
     for k in keys.clone() {
         let _ = checked_u32_len(k.len())?;
         payload_len = checked_payload_add(payload_len, 4)?;
@@ -552,6 +611,9 @@ where
     }
     buf.clear();
     buf.reserve(payload_len);
+    if let Some(epoch) = fenced_epoch {
+        buf.extend_from_slice(&epoch.to_le_bytes());
+    }
     buf.extend_from_slice(&lsn.to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes());
     for k in keys {
@@ -559,7 +621,12 @@ where
         buf.extend_from_slice(k);
     }
     debug_assert_eq!(buf.len(), payload_len);
-    encode_frame(w, MsgType::GetAt, buf)
+    let ty = if fenced_epoch.is_some() {
+        MsgType::GetAtFenced
+    } else {
+        MsgType::GetAt
+    };
+    encode_frame(w, ty, buf)
 }
 
 /// Write and flush an `ApplyBlock` frame directly from borrowed `&WriteOp` references.
@@ -580,7 +647,18 @@ pub(crate) fn write_get_at_refs<W: Write>(
     lsn: u64,
     keys: &[&[u8]],
 ) -> io::Result<()> {
-    write_get_at_iter(w, buf, lsn, keys.iter().copied())
+    write_get_at_iter(w, buf, None, lsn, keys.iter().copied())
+}
+
+/// Write and flush a `GetAtFenced` frame directly from borrowed key slices.
+pub(crate) fn write_get_at_fenced_refs<W: Write>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    coordinator_epoch: u64,
+    lsn: u64,
+    keys: &[&[u8]],
+) -> io::Result<()> {
+    write_get_at_iter(w, buf, Some(coordinator_epoch), lsn, keys.iter().copied())
 }
 
 /// Read and decode one `Request` (`Ok(None)` on clean EOF).
@@ -715,6 +793,26 @@ fn decode_borrowed_request<'a>(ty: u8, payload: &'a [u8]) -> io::Result<Borrowed
                 keys.push(c.read_slice_u32()?);
             }
             BorrowedRequest::GetAt { lsn, keys }
+        }
+        6 => {
+            let coordinator_epoch = c.read_u64()?;
+            let lsn = c.read_u64()?;
+            let count = c.read_u32()? as usize;
+            if count > MAX_GET_AT_KEYS || count > c.rem() / 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "key count exceeds limit or remaining bytes",
+                ));
+            }
+            let mut keys = Vec::with_capacity(count);
+            for _ in 0..count {
+                keys.push(c.read_slice_u32()?);
+            }
+            BorrowedRequest::GetAtFenced {
+                coordinator_epoch,
+                lsn,
+                keys,
+            }
         }
         _ => {
             return Err(io::Error::new(
@@ -1006,6 +1104,11 @@ mod tests {
             },
             Request::Truncate { target_lsn: 11 },
             Request::GetAt {
+                lsn: 12,
+                keys: vec![b"a".to_vec(), b"bb".to_vec()],
+            },
+            Request::GetAtFenced {
+                coordinator_epoch: 5,
                 lsn: 12,
                 keys: vec![b"a".to_vec(), b"bb".to_vec()],
             },

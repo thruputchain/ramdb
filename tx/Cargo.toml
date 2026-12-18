@@ -12,3 +12,4 @@ categories = ["database-implementations", "concurrency"]
 
 [dependencies]
 ramdb = { version = "0.1.0", path = ".." }
+ramdb-shard = { version = "0.1.0", path = "../sharded" }

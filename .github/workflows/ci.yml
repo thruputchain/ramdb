@@ -58,15 +58,15 @@ jobs:
           count=$(printf '%s\n' "$deps" | wc -l)
           test "$count" -eq 2
 
-          sdeps=$(cargo tree --locked -p ramdb-shard --prefix none | sort -u)
+          sdeps=$(cargo tree --locked --no-dedupe -p ramdb-shard --prefix none | sort -u)
           echo "$sdeps"
           scount=$(printf '%s\n' "$sdeps" | wc -l)
           test "$scount" -eq 3
 
-          tdeps=$(cargo tree --locked -p ramdb-tx --prefix none | sort -u)
+          tdeps=$(cargo tree --locked --no-dedupe -p ramdb-tx --prefix none | sort -u)
           echo "$tdeps"
           tcount=$(printf '%s\n' "$tdeps" | wc -l)
-          test "$tcount" -eq 3
+          test "$tcount" -eq 4
 
   test:
     name: Test (${{ matrix.target }})

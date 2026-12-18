@@ -11,15 +11,18 @@
 //!   [`Coordinator::commit_block`].
 //! - Serves globally consistent cross-shard reads at `lsn <= confirmed_lsn` via `GetAt`.
 
+use std::fmt;
 use std::io::{self, BufReader, BufWriter};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::meta::{PartitionConfig, ShardMeta};
 use crate::proto::{
-    ErrorCode, Request, Response, WriteOp, read_response_into, trim_rx_buf, trim_tx_buf,
-    write_apply_block_refs, write_get_at_refs, write_request_into,
+    ErrorCode, GET_AT_FENCED_HEADER_BYTES, GET_AT_HEADER_BYTES, MAX_FRAME_BYTES, MAX_GET_AT_KEYS,
+    Request, Response, ShardStatus, WriteOp, read_response_into, trim_rx_buf, trim_tx_buf,
+    write_apply_block_refs, write_get_at_fenced_refs, write_get_at_refs, write_request_into,
 };
 
 /// Cluster topology and endpoint configuration for a [`Coordinator`].
@@ -113,6 +116,58 @@ impl ShardConn {
     fn rpc_get_at(&mut self, lsn: u64, keys: &[&[u8]]) -> io::Result<Response> {
         self.send_and_recv(|w, buf| write_get_at_refs(w, buf, lsn, keys))
     }
+
+    fn rpc_get_at_fenced(
+        &mut self,
+        coordinator_epoch: u64,
+        lsn: u64,
+        keys: &[&[u8]],
+    ) -> io::Result<Response> {
+        self.send_and_recv(|w, buf| write_get_at_fenced_refs(w, buf, coordinator_epoch, lsn, keys))
+    }
+
+    fn send_get_at_only(
+        &mut self,
+        fenced_epoch: Option<u64>,
+        lsn: u64,
+        keys: &[&[u8]],
+    ) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!(
+                    "shard {} connection poisoned by earlier transport error",
+                    self.shard_id
+                ),
+            ));
+        }
+        // Mark poisoned until the matching response is fully consumed so an early error or panic
+        // never returns a socket with an unread in-flight response back to the idle pool.
+        self.poisoned = true;
+        let write_res = match fenced_epoch {
+            Some(epoch) => {
+                write_get_at_fenced_refs(&mut self.writer, &mut self.tx_buf, epoch, lsn, keys)
+            }
+            None => write_get_at_refs(&mut self.writer, &mut self.tx_buf, lsn, keys),
+        };
+        trim_tx_buf(&mut self.tx_buf);
+        write_res
+    }
+
+    fn recv_response_after_send(&mut self) -> io::Result<Response> {
+        let read_res = read_response_into(&mut self.reader, &mut self.rx_buf);
+        trim_rx_buf(&mut self.rx_buf);
+        match read_res {
+            Ok(resp) => {
+                self.poisoned = false;
+                Ok(resp)
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Run `f(conn, arg)` across all shard connections in parallel using scoped threads, falling
@@ -169,6 +224,21 @@ impl Coordinator {
     /// Returns a coordinator aligned at `confirmed_lsn() == common_lsn`. Callers should
     /// deterministically replay any committed consensus blocks from `common_lsn` onward.
     pub fn connect_and_recover(cfg: ClusterConfig) -> io::Result<Self> {
+        Self::connect_and_recover_with_check(cfg, |_| Ok(()))
+    }
+
+    /// Like [`Coordinator::connect_and_recover`], but invokes `pre_truncate` after all `N`
+    /// shards have been fenced with `Hello` and checked for height skew and rollback floor,
+    /// and strictly BEFORE any ahead shard is truncated.
+    ///
+    /// Returning `Err` from `pre_truncate` aborts recovery without modifying any shard.
+    pub fn connect_and_recover_with_check<F>(
+        cfg: ClusterConfig,
+        pre_truncate: F,
+    ) -> io::Result<Self>
+    where
+        F: FnOnce(&[ShardStatus]) -> io::Result<()>,
+    {
         let num_shards = u32::try_from(cfg.endpoints.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many shards"))?;
         if num_shards == 0 {
@@ -285,6 +355,9 @@ impl Coordinator {
                 ));
             }
         }
+
+        // Caller-supplied recovery precondition check (after fencing, before any truncation).
+        pre_truncate(&statuses)?;
 
         // Phase 4: Truncate any 1-block-ahead shards in parallel to `common_lsn`.
         let needs_trunc: Vec<bool> = statuses
@@ -463,6 +536,667 @@ impl Coordinator {
                 ));
             }
             for (orig_idx, val) in orig_indices.into_iter().zip(vals) {
+                out[orig_idx] = val;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Errors returned by [`ShardReadPool`] point-in-time reads.
+#[derive(Debug)]
+pub enum ReadAtError {
+    /// One or more shards already evicted `lsn` from their `ReadView` ring.
+    ViewExpired(String),
+    /// Requested `lsn` exceeds a shard's current committed LSN.
+    FutureLsn(String),
+    /// The shard's persisted `coordinator_epoch` advanced past this read pool's fencing epoch.
+    Fenced(String),
+    /// Transport, framing, or unexpected shard RPC failure.
+    Io(io::Error),
+}
+
+impl fmt::Display for ReadAtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ViewExpired(msg) => write!(f, "shard view expired: {msg}"),
+            Self::FutureLsn(msg) => write!(f, "requested future LSN: {msg}"),
+            Self::Fenced(msg) => write!(f, "shard read fenced: {msg}"),
+            Self::Io(e) => write!(f, "shard read I/O error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadAtError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ReadAtError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+fn is_closed_socket_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+struct PoolSlot {
+    idle: Vec<ShardConn>,
+    total_open: usize,
+    max_conns: usize,
+}
+
+struct ShardPool {
+    expected_meta: ShardMeta,
+    fenced_epoch: Option<u64>,
+    addr: SocketAddr,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    mu: Mutex<PoolSlot>,
+    cv: Condvar,
+}
+
+struct PooledConn<'a> {
+    pool: &'a ShardPool,
+    conn: Option<ShardConn>,
+    was_idle: bool,
+}
+
+impl Drop for PooledConn<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.pool.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = self.conn.take()
+            && !conn.poisoned
+        {
+            slot.idle.push(conn);
+        } else {
+            slot.total_open = slot.total_open.saturating_sub(1);
+        }
+        self.pool.cv.notify_one();
+    }
+}
+
+impl ShardPool {
+    fn connect_verified(&self) -> io::Result<ShardConn> {
+        let mut conn = ShardConn::connect(
+            self.expected_meta.shard_id,
+            self.addr,
+            self.connect_timeout,
+            self.io_timeout,
+        )?;
+        match conn.rpc(&Request::Probe)? {
+            Response::ProbeOk(st) => {
+                if !st.meta.matches_topology(&self.expected_meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "shard {} read-pool topology mismatch: got {:?}, expected {:?}",
+                            self.expected_meta.shard_id, st.meta, self.expected_meta
+                        ),
+                    ));
+                }
+                Ok(conn)
+            }
+            Response::Err { code, message } => Err(io::Error::other(format!(
+                "shard {} read-pool Probe error ({code:?}): {message}",
+                self.expected_meta.shard_id
+            ))),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected read-pool Probe response: {other:?}"),
+            )),
+        }
+    }
+
+    fn checkout(&self) -> io::Result<PooledConn<'_>> {
+        {
+            let mut slot = self.mu.lock().unwrap();
+            loop {
+                if let Some(conn) = slot.idle.pop() {
+                    return Ok(PooledConn {
+                        pool: self,
+                        conn: Some(conn),
+                        was_idle: true,
+                    });
+                }
+                if slot.total_open < slot.max_conns {
+                    slot.total_open += 1;
+                    break;
+                }
+                slot = self.cv.wait(slot).unwrap();
+            }
+        }
+
+        // Connect and verify shard identity outside the pool lock.
+        match self.connect_verified() {
+            Ok(conn) => Ok(PooledConn {
+                pool: self,
+                conn: Some(conn),
+                was_idle: false,
+            }),
+            Err(e) => {
+                let mut slot = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+                slot.total_open = slot.total_open.saturating_sub(1);
+                self.cv.notify_one();
+                Err(e)
+            }
+        }
+    }
+
+    /// Bypass idle sockets (evicting stale LIFO idle entries since the newest idle socket was
+    /// already closed by the peer) and open a fresh identity-verified socket under `max_conns`.
+    fn checkout_fresh(&self) -> io::Result<PooledConn<'_>> {
+        let stale: Vec<ShardConn> = {
+            let mut slot = self.mu.lock().unwrap();
+            let drained = std::mem::take(&mut slot.idle);
+            slot.total_open = slot.total_open.saturating_sub(drained.len());
+            if !drained.is_empty() {
+                self.cv.notify_all();
+            }
+            while slot.total_open >= slot.max_conns {
+                if let Some(evicted) = slot.idle.pop() {
+                    slot.total_open = slot.total_open.saturating_sub(1);
+                    drop(evicted);
+                    break;
+                }
+                slot = self.cv.wait(slot).unwrap();
+            }
+            slot.total_open += 1;
+            drained
+        };
+        drop(stale);
+
+        match self.connect_verified() {
+            Ok(conn) => Ok(PooledConn {
+                pool: self,
+                conn: Some(conn),
+                was_idle: false,
+            }),
+            Err(e) => {
+                let mut slot = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+                slot.total_open = slot.total_open.saturating_sub(1);
+                self.cv.notify_one();
+                Err(e)
+            }
+        }
+    }
+
+    fn query_chunk(
+        &self,
+        lsn: u64,
+        keys: &[&[u8]],
+        start_fresh: bool,
+    ) -> Result<Vec<Option<Vec<u8>>>, ReadAtError> {
+        let mut use_fresh = start_fresh;
+        loop {
+            let mut pooled = if use_fresh {
+                self.checkout_fresh()?
+            } else {
+                self.checkout()?
+            };
+            let was_idle = pooled.was_idle;
+            let conn = pooled.conn.as_mut().unwrap();
+            let resp = match self.fenced_epoch {
+                Some(epoch) => conn.rpc_get_at_fenced(epoch, lsn, keys),
+                None => conn.rpc_get_at(lsn, keys),
+            };
+            match resp {
+                Ok(Response::GetAtOk { values }) => {
+                    if values.len() != keys.len() {
+                        pooled.conn.as_mut().unwrap().poisoned = true;
+                        return Err(ReadAtError::Io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "shard {} GetAt value count mismatch (got {}, expected {})",
+                                self.expected_meta.shard_id,
+                                values.len(),
+                                keys.len()
+                            ),
+                        )));
+                    }
+                    return Ok(values);
+                }
+                Ok(Response::Err {
+                    code: ErrorCode::ViewExpired,
+                    message,
+                }) => {
+                    return Err(ReadAtError::ViewExpired(format!(
+                        "shard {}: {message}",
+                        self.expected_meta.shard_id
+                    )));
+                }
+                Ok(Response::Err {
+                    code: ErrorCode::FutureLsn,
+                    message,
+                }) => {
+                    return Err(ReadAtError::FutureLsn(format!(
+                        "shard {}: {message}",
+                        self.expected_meta.shard_id
+                    )));
+                }
+                Ok(Response::Err {
+                    code: ErrorCode::Fenced,
+                    message,
+                }) => {
+                    return Err(ReadAtError::Fenced(format!(
+                        "shard {}: {message}",
+                        self.expected_meta.shard_id
+                    )));
+                }
+                Ok(Response::Err {
+                    code: ErrorCode::Invalid,
+                    message,
+                }) if keys.len() > 1 && message.contains("MAX_FRAME_BYTES") => {
+                    // Response exceeded MAX_FRAME_BYTES: bisect at the exact same pinned LSN.
+                    drop(pooled);
+                    let mid = keys.len() / 2;
+                    let mut left = self.query_chunk(lsn, &keys[..mid], false)?;
+                    let right = self.query_chunk(lsn, &keys[mid..], false)?;
+                    left.extend(right);
+                    return Ok(left);
+                }
+                Ok(Response::Err { code, message }) => {
+                    return Err(ReadAtError::Io(io::Error::other(format!(
+                        "shard {} GetAt error ({code:?}): {message}",
+                        self.expected_meta.shard_id
+                    ))));
+                }
+                Ok(other) => {
+                    pooled.conn.as_mut().unwrap().poisoned = true;
+                    return Err(ReadAtError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected GetAt response: {other:?}"),
+                    )));
+                }
+                Err(e) => {
+                    drop(pooled);
+                    if was_idle && !use_fresh && is_closed_socket_error(&e) {
+                        use_fresh = true;
+                        continue;
+                    }
+                    return Err(ReadAtError::Io(e));
+                }
+            }
+        }
+    }
+
+    fn query_keys(&self, lsn: u64, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, ReadAtError> {
+        self.query_keys_with_fresh(lsn, keys, false)
+    }
+
+    fn query_keys_with_fresh(
+        &self,
+        lsn: u64,
+        keys: &[&[u8]],
+        start_fresh: bool,
+    ) -> Result<Vec<Option<Vec<u8>>>, ReadAtError> {
+        let header_bytes = if self.fenced_epoch.is_some() {
+            GET_AT_FENCED_HEADER_BYTES
+        } else {
+            GET_AT_HEADER_BYTES
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        let mut start = 0usize;
+        let mut fresh = start_fresh;
+        while start < keys.len() {
+            let mut end = start;
+            let mut frame_bytes = header_bytes;
+            while end < keys.len() && (end - start) < MAX_GET_AT_KEYS {
+                let Some(key_wire) = keys[end].len().checked_add(4) else {
+                    return Err(ReadAtError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "key length overflow",
+                    )));
+                };
+                if frame_bytes.saturating_add(key_wire) > MAX_FRAME_BYTES {
+                    if end == start {
+                        return Err(ReadAtError::Io(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("single GetAt key exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"),
+                        )));
+                    }
+                    break;
+                }
+                frame_bytes += key_wire;
+                end += 1;
+            }
+            let chunk_vals = self.query_chunk(lsn, &keys[start..end], fresh)?;
+            fresh = false;
+            out.extend(chunk_vals);
+            start = end;
+        }
+        Ok(out)
+    }
+}
+
+/// Concurrent sessionless read connection pool (`Send + Sync`) for point-in-time `GetAt` reads
+/// across all `N` shards without blocking on [`Coordinator`]'s writer mutex.
+///
+/// Single-shard reads execute inline on the caller thread with zero thread spawns; multi-shard
+/// reads run the first shard inline and fan out remaining shards on scoped helper threads.
+pub struct ShardReadPool {
+    cfg: ClusterConfig,
+    pools: Vec<ShardPool>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ShardReadPool>();
+};
+
+impl ShardReadPool {
+    /// Create a lazy read connection pool capped at `max_conns_per_shard` concurrent TCP
+    /// connections per shard.
+    pub fn new(cfg: ClusterConfig, max_conns_per_shard: usize) -> io::Result<Self> {
+        Self::new_internal(cfg, max_conns_per_shard, None)
+    }
+
+    /// Create a lazy read connection pool whose reads are fenced at `coordinator_epoch`
+    /// (`GetAtFenced`), rejecting reads with [`ReadAtError::Fenced`] if any shard's active
+    /// coordinator epoch has advanced past `coordinator_epoch`.
+    pub fn new_fenced(
+        cfg: ClusterConfig,
+        max_conns_per_shard: usize,
+        coordinator_epoch: u64,
+    ) -> io::Result<Self> {
+        Self::new_internal(cfg, max_conns_per_shard, Some(coordinator_epoch))
+    }
+
+    fn new_internal(
+        cfg: ClusterConfig,
+        max_conns_per_shard: usize,
+        fenced_epoch: Option<u64>,
+    ) -> io::Result<Self> {
+        let num_shards = u32::try_from(cfg.endpoints.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many shards"))?;
+        if num_shards == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cluster must have at least 1 shard",
+            ));
+        }
+        if max_conns_per_shard == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_conns_per_shard must be >= 1",
+            ));
+        }
+        let pools = cfg
+            .endpoints
+            .iter()
+            .enumerate()
+            .map(|(i, &addr)| ShardPool {
+                expected_meta: ShardMeta {
+                    cluster_id: cfg.cluster_id,
+                    shard_id: i as u32,
+                    num_shards,
+                    topology_gen: cfg.topology_gen,
+                    partition: cfg.partition,
+                    coordinator_epoch: 0,
+                },
+                fenced_epoch,
+                addr,
+                connect_timeout: cfg.connect_timeout,
+                io_timeout: cfg.io_timeout,
+                mu: Mutex::new(PoolSlot {
+                    idle: Vec::new(),
+                    total_open: 0,
+                    max_conns: max_conns_per_shard,
+                }),
+                cv: Condvar::new(),
+            })
+            .collect();
+        Ok(Self { cfg, pools })
+    }
+
+    /// Read a single `key` at exact exclusive `lsn` inline on the caller thread (zero thread spawns).
+    pub fn get_at(&self, lsn: u64, key: &[u8]) -> Result<Option<Vec<u8>>, ReadAtError> {
+        let sid = self.cfg.partition.shard_for(key, self.pools.len() as u32) as usize;
+        let mut vals = self.pools[sid].query_keys(lsn, &[key])?;
+        Ok(vals.pop().flatten())
+    }
+
+    /// Read `keys` at exact exclusive `lsn`, preserving input order.
+    ///
+    /// Executes inline when all keys map to a single shard; fans out across scoped helper threads
+    /// only for the remaining shards when multiple shards are touched.
+    pub fn get_multi_at(
+        &self,
+        lsn: u64,
+        keys: &[&[u8]],
+    ) -> Result<Vec<Option<Vec<u8>>>, ReadAtError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if keys.len() == 1 {
+            return Ok(vec![self.get_at(lsn, keys[0])?]);
+        }
+
+        let num_shards = self.pools.len() as u32;
+        let mut orig_indices_by_shard: Vec<Vec<usize>> = vec![Vec::new(); self.pools.len()];
+        let mut keys_by_shard: Vec<Vec<&[u8]>> = vec![Vec::new(); self.pools.len()];
+        for (orig_idx, &key) in keys.iter().enumerate() {
+            let sid = self.cfg.partition.shard_for(key, num_shards) as usize;
+            orig_indices_by_shard[sid].push(orig_idx);
+            keys_by_shard[sid].push(key);
+        }
+
+        let active_shards: Vec<usize> = keys_by_shard
+            .iter()
+            .enumerate()
+            .filter_map(|(sid, ks)| (!ks.is_empty()).then_some(sid))
+            .collect();
+
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        if active_shards.len() == 1 {
+            let sid = active_shards[0];
+            let vals = self.pools[sid].query_keys(lsn, &keys_by_shard[sid])?;
+            for (&orig_idx, val) in orig_indices_by_shard[sid].iter().zip(vals) {
+                out[orig_idx] = val;
+            }
+            return Ok(out);
+        }
+
+        // Fast pipelined path for small multi-shard requests: check out connections in strictly
+        // ascending shard order (deadlock-free), write all K requests before reading responses
+        // so all K shards execute in parallel with zero OS thread spawns.
+        const PIPELINE_MAX_REQ_BYTES: usize = 32 * 1024;
+        let header_bytes = if self.pools[0].fenced_epoch.is_some() {
+            GET_AT_FENCED_HEADER_BYTES
+        } else {
+            GET_AT_HEADER_BYTES
+        };
+        let can_pipeline = active_shards.iter().all(|&sid| {
+            let ks = &keys_by_shard[sid];
+            if ks.len() > MAX_GET_AT_KEYS {
+                return false;
+            }
+            let mut bytes = header_bytes;
+            for &k in ks {
+                bytes = bytes.saturating_add(4).saturating_add(k.len());
+                if bytes > PIPELINE_MAX_REQ_BYTES {
+                    return false;
+                }
+            }
+            true
+        });
+
+        if can_pipeline {
+            return self.get_multi_at_pipelined(
+                lsn,
+                &active_shards,
+                &keys_by_shard,
+                &orig_indices_by_shard,
+                out,
+            );
+        }
+
+        type ShardReadResult = Result<Vec<Option<Vec<u8>>>, ReadAtError>;
+        let mut results: Vec<Option<ShardReadResult>> =
+            (0..active_shards.len()).map(|_| None).collect();
+        let mut unspawned: Vec<usize> = Vec::new();
+
+        thread::scope(|s| {
+            let (first_res, rest_res) = results.split_first_mut().unwrap();
+            for (offset, (&sid, slot)) in active_shards[1..]
+                .iter()
+                .zip(rest_res.iter_mut())
+                .enumerate()
+            {
+                let pool = &self.pools[sid];
+                let shard_keys = &keys_by_shard[sid];
+                if thread::Builder::new()
+                    .name("ramdb-shard-read".into())
+                    .spawn_scoped(s, move || {
+                        *slot = Some(pool.query_keys(lsn, shard_keys));
+                    })
+                    .is_err()
+                {
+                    unspawned.push(offset + 1);
+                }
+            }
+            let first_sid = active_shards[0];
+            *first_res = Some(self.pools[first_sid].query_keys(lsn, &keys_by_shard[first_sid]));
+        });
+
+        for idx in unspawned {
+            let sid = active_shards[idx];
+            results[idx] = Some(self.pools[sid].query_keys(lsn, &keys_by_shard[sid]));
+        }
+
+        for (&sid, res_opt) in active_shards.iter().zip(results) {
+            let vals = res_opt.unwrap()?;
+            for (&orig_idx, val) in orig_indices_by_shard[sid].iter().zip(vals) {
+                out[orig_idx] = val;
+            }
+        }
+        Ok(out)
+    }
+
+    fn get_multi_at_pipelined(
+        &self,
+        lsn: u64,
+        active_shards: &[usize],
+        keys_by_shard: &[Vec<&[u8]>],
+        orig_indices_by_shard: &[Vec<usize>],
+        mut out: Vec<Option<Vec<u8>>>,
+    ) -> Result<Vec<Option<Vec<u8>>>, ReadAtError> {
+        // `active_shards` is strictly ascending (`0 < 1 < ... < N-1`), eliminating circular wait
+        // across concurrent callers checking out connections from multiple shard pools.
+        let mut conns: Vec<Option<PooledConn<'_>>> = Vec::with_capacity(active_shards.len());
+        for &sid in active_shards {
+            conns.push(Some(self.pools[sid].checkout()?));
+        }
+
+        let mut sent = vec![false; active_shards.len()];
+        let mut fallback_shards: Vec<(usize, bool)> = Vec::new();
+        for (i, &sid) in active_shards.iter().enumerate() {
+            let fenced_epoch = self.pools[sid].fenced_epoch;
+            let pooled = conns[i].as_mut().unwrap();
+            let was_idle = pooled.was_idle;
+            let conn = pooled.conn.as_mut().unwrap();
+            match conn.send_get_at_only(fenced_epoch, lsn, &keys_by_shard[sid]) {
+                Ok(()) => sent[i] = true,
+                Err(e) => {
+                    conns[i] = None;
+                    if was_idle && is_closed_socket_error(&e) {
+                        fallback_shards.push((sid, true));
+                    } else {
+                        return Err(ReadAtError::Io(e));
+                    }
+                }
+            }
+        }
+
+        for (i, &sid) in active_shards.iter().enumerate() {
+            if !sent[i] {
+                continue;
+            }
+            let pooled = conns[i].as_mut().unwrap();
+            let was_idle = pooled.was_idle;
+            let resp = pooled.conn.as_mut().unwrap().recv_response_after_send();
+            match resp {
+                Ok(Response::GetAtOk { values }) => {
+                    if values.len() != keys_by_shard[sid].len() {
+                        pooled.conn.as_mut().unwrap().poisoned = true;
+                        return Err(ReadAtError::Io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "shard {sid} GetAt value count mismatch (got {}, expected {})",
+                                values.len(),
+                                keys_by_shard[sid].len()
+                            ),
+                        )));
+                    }
+                    for (&orig_idx, val) in orig_indices_by_shard[sid].iter().zip(values) {
+                        out[orig_idx] = val;
+                    }
+                }
+                Ok(Response::Err {
+                    code: ErrorCode::ViewExpired,
+                    message,
+                }) => {
+                    return Err(ReadAtError::ViewExpired(format!("shard {sid}: {message}")));
+                }
+                Ok(Response::Err {
+                    code: ErrorCode::FutureLsn,
+                    message,
+                }) => {
+                    return Err(ReadAtError::FutureLsn(format!("shard {sid}: {message}")));
+                }
+                Ok(Response::Err {
+                    code: ErrorCode::Fenced,
+                    message,
+                }) => {
+                    return Err(ReadAtError::Fenced(format!("shard {sid}: {message}")));
+                }
+                Ok(Response::Err {
+                    code: ErrorCode::Invalid,
+                    message,
+                }) if keys_by_shard[sid].len() > 1 && message.contains("MAX_FRAME_BYTES") => {
+                    conns[i] = None;
+                    fallback_shards.push((sid, false));
+                }
+                Ok(Response::Err { code, message }) => {
+                    return Err(ReadAtError::Io(io::Error::other(format!(
+                        "shard {sid} GetAt error ({code:?}): {message}"
+                    ))));
+                }
+                Ok(other) => {
+                    pooled.conn.as_mut().unwrap().poisoned = true;
+                    return Err(ReadAtError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected GetAt response: {other:?}"),
+                    )));
+                }
+                Err(e) => {
+                    conns[i] = None;
+                    if was_idle && is_closed_socket_error(&e) {
+                        fallback_shards.push((sid, true));
+                    } else {
+                        return Err(ReadAtError::Io(e));
+                    }
+                }
+            }
+        }
+        drop(conns);
+
+        for (sid, start_fresh) in fallback_shards {
+            let vals =
+                self.pools[sid].query_keys_with_fresh(lsn, &keys_by_shard[sid], start_fresh)?;
+            for (&orig_idx, val) in orig_indices_by_shard[sid].iter().zip(vals) {
                 out[orig_idx] = val;
             }
         }

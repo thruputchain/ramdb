@@ -147,6 +147,8 @@ struct ServerInner {
     idle_read_timeout: Duration,
     // Lock-free mirror of `WriterState::active_session` (`0` = none) for pre-alloc/timeout checks.
     active_session_id: AtomicU64,
+    // Lock-free mirror of `WriterState::meta.coordinator_epoch` for fenced `GetAtFenced` reads.
+    active_epoch: AtomicU64,
     // Monotonic session IDs starting at 1 (`0` is reserved for "no active writer").
     next_session_id: AtomicU64,
     unavailable: AtomicBool,
@@ -216,6 +218,7 @@ impl ServerInner {
         let mut views = VecDeque::with_capacity(cap);
         views.push_back(db.snapshot());
 
+        let initial_epoch = meta.coordinator_epoch;
         Ok(Self {
             shard_root: canon_root,
             db_dir,
@@ -238,6 +241,7 @@ impl ServerInner {
             max_connections: max_connections.max(1),
             idle_read_timeout,
             active_session_id: AtomicU64::new(0),
+            active_epoch: AtomicU64::new(initial_epoch),
             next_session_id: AtomicU64::new(1),
             unavailable: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -388,6 +392,8 @@ impl ServerInner {
                 }
                 st.meta = updated;
                 st.active_session = Some(session_id);
+                self.active_epoch
+                    .store(updated.coordinator_epoch, Ordering::Release);
                 self.active_session_id.store(session_id, Ordering::Release);
 
                 ServerReply::Response(match Self::status_from(&st) {
@@ -669,111 +675,135 @@ impl ServerInner {
                     },
                 )
             }
-            BorrowedRequest::GetAt { lsn, keys } => {
-                // Step 1: Clone the exact matching ReadView while holding `ring` briefly.
-                let view = {
-                    let mut ring = self.ring.lock().unwrap();
-                    if !ring.accepting_reads {
-                        return ServerReply::Response(Response::Err {
-                            code: ErrorCode::Unavailable,
-                            message: "shard is recovering or unavailable".into(),
-                        });
-                    }
-                    if let Some(v) = ring.views.iter().find(|v| v.lsn() == lsn) {
-                        let cloned = v.clone();
-                        ring.in_flight_reads += 1;
-                        cloned
-                    } else {
-                        let newest = ring.views.back().map(|v| v.lsn()).unwrap_or(0);
-                        let oldest = ring.views.front().map(|v| v.lsn()).unwrap_or(0);
-                        return ServerReply::Response(if lsn > newest {
-                            Response::Err {
-                                code: ErrorCode::FutureLsn,
-                                message: format!("lsn {lsn} > newest {newest}"),
-                            }
-                        } else {
-                            Response::Err {
-                                code: ErrorCode::ViewExpired,
-                                message: format!("lsn {lsn} < oldest pinned {oldest}"),
-                            }
-                        });
-                    }
-                };
+            BorrowedRequest::GetAt { lsn, keys } => self.handle_get_at(None, lsn, keys, resp_buf),
+            BorrowedRequest::GetAtFenced {
+                coordinator_epoch,
+                lsn,
+                keys,
+            } => self.handle_get_at(Some(coordinator_epoch), lsn, keys, resp_buf),
+        }
+    }
 
-                // RAII guard ensures `view` drops and `in_flight_reads` decrements before socket I/O
-                // (even on early return or panic).
-                struct ReadGuard<'a> {
-                    server: &'a ServerInner,
-                    view: Option<ReadView>,
+    fn handle_get_at(
+        &self,
+        fenced_epoch: Option<u64>,
+        lsn: u64,
+        keys: Vec<&[u8]>,
+        resp_buf: &mut Vec<u8>,
+    ) -> ServerReply {
+        if let Some(req_epoch) = fenced_epoch {
+            let cur_epoch = self.active_epoch.load(Ordering::Acquire);
+            if req_epoch < cur_epoch {
+                return ServerReply::Response(Response::Err {
+                    code: ErrorCode::Fenced,
+                    message: format!(
+                        "read coordinator_epoch {req_epoch} fenced by active epoch {cur_epoch}"
+                    ),
+                });
+            }
+        }
+        // Step 1: Clone the exact matching ReadView while holding `ring` briefly.
+        let view = {
+            let mut ring = self.ring.lock().unwrap();
+            if !ring.accepting_reads {
+                return ServerReply::Response(Response::Err {
+                    code: ErrorCode::Unavailable,
+                    message: "shard is recovering or unavailable".into(),
+                });
+            }
+            if let Some(v) = ring.views.iter().find(|v| v.lsn() == lsn) {
+                let cloned = v.clone();
+                ring.in_flight_reads += 1;
+                cloned
+            } else {
+                let newest = ring.views.back().map(|v| v.lsn()).unwrap_or(0);
+                let oldest = ring.views.front().map(|v| v.lsn()).unwrap_or(0);
+                return ServerReply::Response(if lsn > newest {
+                    Response::Err {
+                        code: ErrorCode::FutureLsn,
+                        message: format!("lsn {lsn} > newest {newest}"),
+                    }
+                } else {
+                    Response::Err {
+                        code: ErrorCode::ViewExpired,
+                        message: format!("lsn {lsn} < oldest pinned {oldest}"),
+                    }
+                });
+            }
+        };
+
+        // RAII guard ensures `view` drops and `in_flight_reads` decrements before socket I/O
+        // (even on early return or panic).
+        struct ReadGuard<'a> {
+            server: &'a ServerInner,
+            view: Option<ReadView>,
+        }
+        impl Drop for ReadGuard<'_> {
+            fn drop(&mut self) {
+                drop(self.view.take());
+                let mut ring = self.server.ring.lock().unwrap();
+                ring.in_flight_reads -= 1;
+                if ring.in_flight_reads == 0 && !ring.accepting_reads {
+                    self.server.reads_drained_cv.notify_all();
                 }
-                impl Drop for ReadGuard<'_> {
-                    fn drop(&mut self) {
-                        drop(self.view.take());
-                        let mut ring = self.server.ring.lock().unwrap();
-                        ring.in_flight_reads -= 1;
-                        if ring.in_flight_reads == 0 && !ring.accepting_reads {
-                            self.server.reads_drained_cv.notify_all();
-                        }
+            }
+        }
+        let read_guard = ReadGuard {
+            server: self,
+            view: Some(view),
+        };
+
+        // Step 2: Encode lookups straight into `resp_buf` with zero per-value allocations.
+        let Ok(mut enc) = GetAtOkEncoder::new(resp_buf, keys.len()) else {
+            return ServerReply::Response(Response::Err {
+                code: ErrorCode::Invalid,
+                message: "GetAt key count overflow".into(),
+            });
+        };
+        let view_ref = read_guard.view.as_ref().unwrap();
+        let mut too_large = false;
+        for &k in &keys {
+            match view_ref.get_with(k, |v| enc.push_some_if_fits(v)) {
+                None => {
+                    if !enc.push_none() {
+                        too_large = true;
+                        break;
                     }
                 }
-                let read_guard = ReadGuard {
-                    server: self,
-                    view: Some(view),
-                };
-
-                // Step 2: Encode lookups straight into `resp_buf` with zero per-value allocations.
-                let Ok(mut enc) = GetAtOkEncoder::new(resp_buf, keys.len()) else {
-                    return ServerReply::Response(Response::Err {
-                        code: ErrorCode::Invalid,
-                        message: "GetAt key count overflow".into(),
-                    });
-                };
-                let view_ref = read_guard.view.as_ref().unwrap();
-                let mut too_large = false;
-                for &k in &keys {
+                Some(PushOutcome::Pushed) => {}
+                Some(PushOutcome::TooLarge) => {
+                    too_large = true;
+                    break;
+                }
+                Some(PushOutcome::NeedReserve(needed)) => {
+                    // Grow `resp_buf` outside the shard read lock, then re-read from
+                    // the same immutable pinned `ReadView`.
+                    enc.reserve(needed);
                     match view_ref.get_with(k, |v| enc.push_some_if_fits(v)) {
-                        None => {
-                            if !enc.push_none() {
-                                too_large = true;
-                                break;
-                            }
-                        }
                         Some(PushOutcome::Pushed) => {}
                         Some(PushOutcome::TooLarge) => {
                             too_large = true;
                             break;
                         }
-                        Some(PushOutcome::NeedReserve(needed)) => {
-                            // Grow `resp_buf` outside the shard read lock, then re-read from
-                            // the same immutable pinned `ReadView`.
-                            enc.reserve(needed);
-                            match view_ref.get_with(k, |v| enc.push_some_if_fits(v)) {
-                                Some(PushOutcome::Pushed) => {}
-                                Some(PushOutcome::TooLarge) => {
-                                    too_large = true;
-                                    break;
-                                }
-                                Some(PushOutcome::NeedReserve(_)) | None => {
-                                    unreachable!("pinned ReadView value changed after reserve");
-                                }
-                            }
+                        Some(PushOutcome::NeedReserve(_)) | None => {
+                            unreachable!("pinned ReadView value changed after reserve");
                         }
                     }
                 }
-
-                // Step 3: Release ReadView and in-flight reader count BEFORE socket I/O.
-                drop(read_guard);
-
-                if too_large {
-                    resp_buf.clear();
-                    ServerReply::Response(Response::Err {
-                        code: ErrorCode::Invalid,
-                        message: "GetAt response exceeds MAX_FRAME_BYTES".into(),
-                    })
-                } else {
-                    ServerReply::EncodedGetAtOk
-                }
             }
+        }
+
+        // Step 3: Release ReadView and in-flight reader count BEFORE socket I/O.
+        drop(read_guard);
+
+        if too_large {
+            resp_buf.clear();
+            ServerReply::Response(Response::Err {
+                code: ErrorCode::Invalid,
+                message: "GetAt response exceeds MAX_FRAME_BYTES".into(),
+            })
+        } else {
+            ServerReply::EncodedGetAtOk
         }
     }
 }

@@ -4,34 +4,47 @@
 //! record store (DC):
 //! - **Strict serializability** via optimistic concurrency control (OCC) against a monotonic
 //!   direct-mapped conflict timestamp table and serial group-commit validation.
-//! - **Read-only fast path:** read-only transactions read from a shared per-epoch pinned
-//!   [`ReadView`] and commit with zero validation, zero locking, and zero `fdatasync`.
+//! - **Read-only fast path:** read-only transactions read from a pinned consistent snapshot
+//!   and commit with zero validation, zero locking, and zero `fdatasync`.
 //! - **Flat-combining group commit:** concurrent read-write committers batch into a single
-//!   durable `ramdb` epoch (one `fdatasync` per batch) with single-batch baton-passing leadership,
-//!   coalescing validated writes in serial order so blind writes stay strictly serializable under
-//!   parallel `Writer` apply.
+//!   durable epoch with single-batch baton-passing leadership, coalescing validated writes in
+//!   serial order so blind writes stay strictly serializable under parallel apply.
 //! - **Zero extra dependencies and 100% safe Rust** (`#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod commit;
+mod conflict;
+mod error;
+mod local;
+mod sharded;
+mod tc_log;
+
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
 use std::hash::BuildHasher;
-use std::io::Write as _;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ramdb::format::item_fits;
-use ramdb::{Config, Database, ReadView, SnapshotHandle, TornTailReason};
+use ramdb::{Config, Database, ReadView, TornTailReason};
+use ramdb_shard::ReadAtError;
 
-const PARALLEL_APPLY_MIN_OPS: usize = 512;
-const SNAPSHOT_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
+use crate::commit::{
+    BatchExecution, CommitQueue, PendingCommit, ReplySlot, SlotOutcome, TxDecision,
+    deliver_batch_failure,
+};
+use crate::conflict::ConflictTable;
+use crate::local::{CachePadded, LocalBackend};
+use crate::sharded::ShardedBackend;
+
+pub use crate::error::{Result, TxError};
+pub use crate::sharded::ShardedTxConfig;
 
 /// Configuration for [`TxEngine`].
 #[derive(Clone, Debug)]
@@ -47,7 +60,7 @@ pub struct TxConfig {
     /// Maximum automatic retry attempts performed by [`TxEngine::transact`] on retryable errors.
     pub max_retries: usize,
     /// Automatically trigger an online background snapshot when `Database::snapshot_recommended()`
-    /// is true (local mode).
+    /// is true (local mode only).
     pub auto_snapshot: bool,
 }
 
@@ -88,75 +101,6 @@ impl TxConfig {
     }
 }
 
-/// Errors returned by [`TxEngine`] and [`Tx`].
-#[derive(Debug)]
-pub enum TxError {
-    /// Optimistic validation failed due to a concurrent write (or conflict-table hash collision).
-    /// Safe to retry with a fresh transaction.
-    Conflict,
-    /// The pinned snapshot is no longer available on the storage backend.
-    /// Safe to retry with a fresh transaction.
-    SnapshotExpired,
-    /// Invalid key or configuration parameter (for example, an empty key). Do not retry.
-    InvalidArgument(String),
-    /// Key/value exceeded backend item limits or commit queue capacity was reached.
-    LimitExceeded(String),
-    /// Caller attempted to use or commit a transaction after a prior operation returned an error.
-    TxPoisoned,
-    /// Transient read I/O failure; this transaction is aborted while the engine stays healthy.
-    ReadIo(std::io::Error),
-    /// Commit durability is uncertain (for example, WAL `sync()` returned an I/O error).
-    /// Do NOT blindly retry; reopen the database and inspect committed state.
-    CommitUnknown(String),
-    /// Engine fail-stopped after a fatal or uncertain storage error. Drop and reopen to recover.
-    EnginePoisoned(String),
-    /// Error opening or recovering the underlying storage engine.
-    Storage(ramdb::Error),
-}
-
-impl TxError {
-    /// Returns `true` when retrying the transaction from a fresh [`TxEngine::begin`] is safe.
-    #[inline]
-    pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Conflict | Self::SnapshotExpired)
-    }
-}
-
-impl fmt::Display for TxError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Conflict => write!(f, "transaction conflict"),
-            Self::SnapshotExpired => write!(f, "transaction snapshot expired"),
-            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
-            Self::LimitExceeded(msg) => write!(f, "limit exceeded: {msg}"),
-            Self::TxPoisoned => write!(f, "transaction poisoned by an earlier error"),
-            Self::ReadIo(e) => write!(f, "read I/O error: {e}"),
-            Self::CommitUnknown(msg) => write!(f, "commit durability uncertain: {msg}"),
-            Self::EnginePoisoned(msg) => write!(f, "transaction engine poisoned: {msg}"),
-            Self::Storage(e) => write!(f, "storage error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for TxError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::ReadIo(e) => Some(e),
-            Self::Storage(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<ramdb::Error> for TxError {
-    fn from(err: ramdb::Error) -> Self {
-        Self::Storage(err)
-    }
-}
-
-/// Convenience result alias for `ramdb-tx`.
-pub type Result<T> = std::result::Result<T, TxError>;
-
 /// Point-in-time metrics for [`TxEngine`].
 #[derive(Clone, Debug)]
 pub struct TxStats {
@@ -180,141 +124,15 @@ pub struct TxStats {
     pub torn_tail_reason: Option<TornTailReason>,
 }
 
-/// Leader-owned direct-mapped monotonic conflict timestamp table.
-///
-/// Invariant: for every key `k` committed since open at post-commit LSN `last_lsn(k) > open_lsn`,
-/// `slots[hash(k) & mask] >= last_lsn(k)`. Every `Tx` created on this engine has
-/// `read_ts >= open_lsn`, so zero-initialized slots never miss a conflict for post-open writes.
-/// Because slots only ever increase, hash collisions can cause conservative false aborts but
-/// never a false commit, with fixed O(1) memory and zero GC.
-struct ConflictTable {
-    slots: Box<[u64]>,
-    mask: usize,
-}
-
-impl ConflictTable {
-    fn new(slots: usize) -> Self {
-        debug_assert!(slots.is_power_of_two());
-        Self {
-            slots: vec![0u64; slots].into_boxed_slice(),
-            mask: slots - 1,
-        }
-    }
-
-    #[inline]
-    fn get(&self, hash: u64) -> u64 {
-        self.slots[(hash as usize) & self.mask]
-    }
-
-    #[inline]
-    fn stamp(&mut self, hash: u64, commit_lsn: u64) {
-        let idx = (hash as usize) & self.mask;
-        debug_assert!(commit_lsn >= self.slots[idx]);
-        self.slots[idx] = commit_lsn;
-    }
-}
-
-type WriteOp = (Vec<u8>, Option<Vec<u8>>);
-
-enum SlotState {
-    Waiting,
-    PromoteToLeader(PendingCommit),
-    Done(Result<u64>),
-}
-
-enum SlotOutcome {
-    PromoteToLeader(PendingCommit),
-    Done(Result<u64>),
-}
-
-struct ReplySlot {
-    mu: Mutex<SlotState>,
-    cv: Condvar,
-}
-
-impl ReplySlot {
-    fn new() -> Self {
-        Self {
-            mu: Mutex::new(SlotState::Waiting),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn complete(&self, res: Result<u64>) {
-        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*g, SlotState::Waiting) {
-            *g = SlotState::Done(res);
-            self.cv.notify_one();
-        }
-    }
-
-    fn promote(&self, req: PendingCommit) {
-        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*g, SlotState::Waiting) {
-            *g = SlotState::PromoteToLeader(req);
-            self.cv.notify_one();
-        }
-    }
-
-    fn wait(&self) -> SlotOutcome {
-        let mut g = self.mu.lock().unwrap();
-        while matches!(*g, SlotState::Waiting) {
-            g = self.cv.wait(g).unwrap();
-        }
-        match std::mem::replace(&mut *g, SlotState::Waiting) {
-            SlotState::PromoteToLeader(req) => SlotOutcome::PromoteToLeader(req),
-            SlotState::Done(res) => SlotOutcome::Done(res),
-            SlotState::Waiting => unreachable!(),
-        }
-    }
-}
-
-struct PendingCommit {
-    read_ts: u64,
-    read_hashes: Vec<u64>,
-    write_hashes: Vec<u64>,
-    writes: Vec<WriteOp>,
-    reply: Option<Arc<ReplySlot>>,
-}
-
-struct CommitQueue {
-    leader_active: bool,
-    pending: VecDeque<PendingCommit>,
-    poisoned: Option<String>,
-}
-
-struct SnapshotTracking {
-    last_error: Option<String>,
-    retry_after: Option<Instant>,
-}
-
-struct LocalBackend {
-    db: Database,
-    current_lsn: u64,
-    conflict_table: ConflictTable,
-}
-
+#[allow(clippy::large_enum_variant)]
 enum Backend {
-    Local(Mutex<LocalBackend>),
+    Local(LocalBackend),
+    Sharded(ShardedBackend),
 }
 
-enum BatchExecution {
-    Success {
-        committed_lsn: Option<u64>,
-        replies: Vec<(Option<Arc<ReplySlot>>, bool)>,
-    },
-    Fatal {
-        replies: Vec<(Option<Arc<ReplySlot>>, bool)>,
-        reason: String,
-        uncertain: bool,
-    },
-}
-
-fn log_snapshot_error(msg: &str) {
-    let _ = writeln!(
-        std::io::stderr(),
-        "ramdb-tx background snapshot failed: {msg}"
-    );
+enum TxSnapshot {
+    Local(Arc<ReadView>),
+    Sharded(u64),
 }
 
 struct EngineInner {
@@ -323,9 +141,6 @@ struct EngineInner {
     key_hasher: RandomState,
     torn_tail_bytes_truncated: u64,
     torn_tail_reason: Option<TornTailReason>,
-    /// Shared pinned snapshot for the latest durably committed epoch.
-    /// Updated BEFORE waking committed callers so subsequent `begin()` calls linearize after them.
-    latest_view: RwLock<Arc<ReadView>>,
     /// Mirrors `commit_mu.poisoned.is_some()` for lock-free `begin()` checks.
     poisoned: AtomicBool,
     /// Lock hierarchy (outer -> inner; locks on separate branches are never nested):
@@ -334,27 +149,12 @@ struct EngineInner {
     /// - `commit_mu` (leaf lock; never nested with `backend`, `latest_view`, or `ReplySlot.mu`)
     /// - `ReplySlot.mu` (leaf lock)
     commit_mu: Mutex<CommitQueue>,
-    inflight_snap: Mutex<Option<SnapshotHandle>>,
-    snapshot_state: Mutex<SnapshotTracking>,
     backend: Backend,
     tx_committed: AtomicU64,
-    tx_read_only_committed: AtomicU64,
+    tx_read_only_committed: CachePadded<AtomicU64>,
     tx_conflicts: AtomicU64,
     batches_committed: AtomicU64,
     retry_jitter: AtomicU64,
-}
-
-impl Drop for EngineInner {
-    fn drop(&mut self) {
-        let handle = self
-            .inflight_snap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(h) = handle {
-            let _ = h.wait();
-        }
-    }
 }
 
 /// RAII guard for the active group-commit leader (`leader_active == true`).
@@ -409,32 +209,30 @@ impl EngineInner {
         self.poisoned.store(true, Ordering::Release);
         let msg = q.poisoned.clone().unwrap();
         q.leader_active = false;
+        q.in_flight_followers = 0;
         let stranded = std::mem::take(&mut q.pending);
         (msg, stranded)
     }
 
-    /// Reap a finished background snapshot without blocking. Holds `inflight_snap` across
-    /// the instant `wait()` and `snapshot_state` update so a newly launched snapshot cannot
-    /// race with recording the previous snapshot's error and retry cooldown.
-    fn reap_finished_snapshot(&self) {
-        let mut slot = self.inflight_snap.lock().unwrap();
-        if slot.as_ref().is_some_and(SnapshotHandle::is_finished) {
-            let handle = slot.take().unwrap();
-            match handle.wait() {
-                Ok(_) => {
-                    let mut st = self.snapshot_state.lock().unwrap();
-                    st.last_error = None;
-                    st.retry_after = None;
-                }
-                Err(ramdb::Error::Busy) => {}
-                Err(e) => {
-                    let msg = format!("{e}");
-                    log_snapshot_error(&msg);
-                    let mut st = self.snapshot_state.lock().unwrap();
-                    st.last_error = Some(msg);
-                    st.retry_after = Some(Instant::now() + SNAPSHOT_ERROR_COOLDOWN);
-                }
+    /// Record fail-stop poison observed on a non-leader read path (for example `ReadAtError::Fenced`)
+    /// without disturbing an active leader's ownership of `leader_active`.
+    fn poison_from_reader(&self, reason: &str) {
+        let mut q = self.commit_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if q.poisoned.is_none() {
+            q.poisoned = Some(reason.to_string());
+        }
+        self.poisoned.store(true, Ordering::Release);
+    }
+
+    fn map_sharded_read_err(&self, err: ReadAtError) -> TxError {
+        match err {
+            ReadAtError::ViewExpired(_) => TxError::SnapshotExpired,
+            ReadAtError::FutureLsn(msg) => TxError::ReadIo(std::io::Error::other(msg)),
+            ReadAtError::Fenced(msg) => {
+                self.poison_from_reader(&msg);
+                TxError::EnginePoisoned(msg)
             }
+            ReadAtError::Io(e) => TxError::ReadIo(e),
         }
     }
 
@@ -453,8 +251,10 @@ impl EngineInner {
                 q.leader_active = true;
                 EnqueueResult::BecomeLeader(req)
             } else {
-                if q.pending.len() >= self.cfg.max_queued_commits {
-                    return Err(TxError::LimitExceeded(format!(
+                if q.pending.len().saturating_add(q.in_flight_followers)
+                    >= self.cfg.max_queued_commits
+                {
+                    return Err(TxError::Overloaded(format!(
                         "commit queue full ({} queued)",
                         self.cfg.max_queued_commits
                     )));
@@ -490,11 +290,12 @@ impl EngineInner {
         let mut batch = Vec::with_capacity(self.cfg.max_batch_txns.clamp(1, 64));
         batch.push(leader_req);
 
-        {
+        let taken_followers = {
             let mut q = self.commit_mu.lock().unwrap();
             if let Some(ref msg) = q.poisoned {
                 let err_msg = msg.clone();
                 q.leader_active = false;
+                q.in_flight_followers = 0;
                 let stranded = std::mem::take(&mut q.pending);
                 drop(q);
                 for item in stranded {
@@ -516,29 +317,58 @@ impl EngineInner {
                 }
                 batch.push(item);
             }
-        }
+            q.in_flight_followers = take;
+            take
+        };
 
-        match self.execute_local_batch(batch) {
+        let exec = match self.backend {
+            Backend::Local(ref local) => local.execute_batch(
+                batch,
+                &self.tx_committed,
+                &self.tx_conflicts,
+                &self.batches_committed,
+            ),
+            Backend::Sharded(ref sharded) => sharded.execute_batch(
+                batch,
+                &self.tx_committed,
+                &self.tx_conflicts,
+                &self.batches_committed,
+            ),
+        };
+
+        match exec {
             BatchExecution::Success {
                 committed_lsn,
                 replies,
+                deferred,
             } => {
-                // Hand off leadership (or release it) before waking this batch's followers.
+                // Re-queue any deferred follower items at the front in arrival order, then hand
+                // off leadership (or release it) before waking this batch's followers.
                 let (next_leader, poison_stranded) = {
                     let mut q = self.commit_mu.lock().unwrap();
+                    q.in_flight_followers = q.in_flight_followers.saturating_sub(taken_followers);
                     if let Some(ref msg) = q.poisoned {
                         let reason = msg.clone();
                         q.leader_active = false;
-                        let stranded = std::mem::take(&mut q.pending);
-                        (None, Some((reason, stranded)))
-                    } else if let Some(next) = q.pending.pop_front() {
-                        if let Some(ref slot) = next.reply {
-                            guard.in_flight_replies.push(Arc::clone(slot));
+                        q.in_flight_followers = 0;
+                        let mut stranded = std::mem::take(&mut q.pending);
+                        for item in deferred.into_iter().rev() {
+                            stranded.push_front(item);
                         }
-                        (Some(next), None)
+                        (None, Some((reason, stranded)))
                     } else {
-                        q.leader_active = false;
-                        (None, None)
+                        for item in deferred.into_iter().rev() {
+                            q.pending.push_front(item);
+                        }
+                        if let Some(next) = q.pending.pop_front() {
+                            if let Some(ref slot) = next.reply {
+                                guard.in_flight_replies.push(Arc::clone(slot));
+                            }
+                            (Some(next), None)
+                        } else {
+                            q.leader_active = false;
+                            (None, None)
+                        }
                     }
                 };
 
@@ -551,9 +381,9 @@ impl EngineInner {
                 }
 
                 let mut leader_result = None;
-                for (slot_opt, passed) in replies {
-                    let res = match (passed, committed_lsn) {
-                        (true, Some(lsn)) => Ok(lsn),
+                for (slot_opt, decision) in replies {
+                    let res = match (decision, committed_lsn) {
+                        (TxDecision::Committed, Some(lsn)) => Ok(lsn),
                         _ => Err(TxError::Conflict),
                     };
                     if let Some(slot) = slot_opt {
@@ -576,6 +406,7 @@ impl EngineInner {
             }
             BatchExecution::Fatal {
                 replies,
+                deferred,
                 reason,
                 uncertain,
             } => {
@@ -583,6 +414,11 @@ impl EngineInner {
                 // calls strictly observe the fail-stop state.
                 let (poison_msg, stranded) = self.poison_queue_and_drain(&reason);
                 let leader_result = deliver_batch_failure(replies, &poison_msg, uncertain);
+                for item in deferred {
+                    if let Some(slot) = item.reply {
+                        slot.complete(Err(TxError::EnginePoisoned(poison_msg.clone())));
+                    }
+                }
                 for item in stranded {
                     if let Some(slot) = item.reply {
                         slot.complete(Err(TxError::EnginePoisoned(poison_msg.clone())));
@@ -593,211 +429,6 @@ impl EngineInner {
             }
         }
     }
-
-    fn execute_local_batch(&self, batch: Vec<PendingCommit>) -> BatchExecution {
-        let Backend::Local(ref local_mu) = self.backend;
-        let mut local = local_mu.lock().unwrap();
-
-        let Some(target_lsn) = local.current_lsn.checked_add(1) else {
-            let replies = batch.into_iter().map(|i| (i.reply, true)).collect();
-            return BatchExecution::Fatal {
-                replies,
-                reason: "LSN overflow".to_string(),
-                uncertain: false,
-            };
-        };
-
-        // Validate transactions sequentially in arrival order and coalesce validated write sets
-        // in serial order (last writer wins per key for blind writes).
-        let mut replies: Vec<(Option<Arc<ReplySlot>>, bool)> = Vec::with_capacity(batch.len());
-        let mut coalesced: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
-        let mut validated_count = 0u64;
-        let mut conflict_count = 0u64;
-
-        for item in batch {
-            let mut conflict = false;
-            for &h in &item.read_hashes {
-                if local.conflict_table.get(h) > item.read_ts {
-                    conflict = true;
-                    break;
-                }
-            }
-            if conflict {
-                conflict_count += 1;
-                replies.push((item.reply, false));
-                continue;
-            }
-            for &h in &item.write_hashes {
-                local.conflict_table.stamp(h, target_lsn);
-            }
-            for (k, v) in item.writes {
-                coalesced.insert(k, v);
-            }
-            validated_count += 1;
-            replies.push((item.reply, true));
-        }
-
-        if conflict_count > 0 {
-            self.tx_conflicts
-                .fetch_add(conflict_count, Ordering::Relaxed);
-        }
-
-        if validated_count == 0 {
-            return BatchExecution::Success {
-                committed_lsn: None,
-                replies,
-            };
-        }
-
-        self.reap_finished_snapshot();
-        let want_snap = self.cfg.auto_snapshot
-            && self.inflight_snap.lock().unwrap().is_none()
-            && self
-                .snapshot_state
-                .lock()
-                .unwrap()
-                .retry_after
-                .is_none_or(|t| Instant::now() >= t)
-            && local.db.snapshot_recommended()
-            && !local.db.stats().snapshot_in_progress;
-
-        let ops: Vec<WriteOp> = coalesced.into_iter().collect();
-        let epoch = local.db.begin_epoch();
-        let apply_err = apply_unique_ops(&epoch, &ops);
-        if let Some(e) = apply_err {
-            drop(epoch);
-            return BatchExecution::Fatal {
-                replies,
-                reason: format!("epoch apply failed: {e}"),
-                uncertain: false,
-            };
-        }
-
-        let sync_res = if want_snap {
-            epoch.sync_and_snapshot().map(|(lsn, handle)| {
-                *self.inflight_snap.lock().unwrap() = Some(handle);
-                lsn
-            })
-        } else {
-            epoch.sync()
-        };
-
-        match sync_res {
-            Ok(committed_lsn) => {
-                debug_assert_eq!(committed_lsn, target_lsn);
-                local.current_lsn = committed_lsn;
-                let new_view = Arc::new(local.db.snapshot());
-                debug_assert_eq!(new_view.lsn(), committed_lsn);
-                // Publish new ReadView BEFORE returning/waking committed callers for linearizability,
-                // and drop the previous ReadView outside the write lock so unpinning does not block readers.
-                let old_view = std::mem::replace(&mut *self.latest_view.write().unwrap(), new_view);
-                drop(old_view);
-
-                self.tx_committed
-                    .fetch_add(validated_count, Ordering::Relaxed);
-                self.batches_committed.fetch_add(1, Ordering::Relaxed);
-
-                BatchExecution::Success {
-                    committed_lsn: Some(committed_lsn),
-                    replies,
-                }
-            }
-            Err(e) => BatchExecution::Fatal {
-                replies,
-                reason: format!("WAL sync failed: {e}"),
-                uncertain: true,
-            },
-        }
-    }
-}
-
-fn deliver_batch_failure(
-    replies: Vec<(Option<Arc<ReplySlot>>, bool)>,
-    reason: &str,
-    uncertain: bool,
-) -> Option<Result<u64>> {
-    let mut leader_result = None;
-    for (slot_opt, passed) in replies {
-        let err = if !passed {
-            TxError::Conflict
-        } else if uncertain {
-            TxError::CommitUnknown(reason.to_string())
-        } else {
-            TxError::EnginePoisoned(reason.to_string())
-        };
-        if let Some(slot) = slot_opt {
-            slot.complete(Err(err));
-        } else {
-            leader_result = Some(Err(err));
-        }
-    }
-    leader_result
-}
-
-fn apply_worker_count() -> usize {
-    static WORKERS: OnceLock<usize> = OnceLock::new();
-    *WORKERS.get_or_init(|| {
-        thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 8))
-            .unwrap_or(1)
-    })
-}
-
-fn apply_chunk(epoch: &ramdb::Epoch<'_>, chunk: &[WriteOp]) -> Option<ramdb::Error> {
-    let mut writer = epoch.writer();
-    for (k, v) in chunk {
-        let res = match v {
-            Some(val) => writer.put(k, val),
-            None => writer.remove(k),
-        };
-        if let Err(e) = res {
-            return Some(e);
-        }
-    }
-    None
-}
-
-/// Apply a slice of **key-unique** operations into `epoch`, running chunk 0 inline on the
-/// leader and spawning `workers - 1` scoped helpers for large batches (falling back inline
-/// if thread spawning fails).
-fn apply_unique_ops(epoch: &ramdb::Epoch<'_>, ops: &[WriteOp]) -> Option<ramdb::Error> {
-    let workers = apply_worker_count().min(ops.len());
-    if ops.len() < PARALLEL_APPLY_MIN_OPS || workers <= 1 {
-        return apply_chunk(epoch, ops);
-    }
-
-    let chunk_size = ops.len().div_ceil(workers);
-    let chunks: Vec<&[WriteOp]> = ops.chunks(chunk_size).collect();
-    let mut errs: Vec<Option<ramdb::Error>> = (0..chunks.len()).map(|_| None).collect();
-    let mut unspawned: Vec<usize> = Vec::new();
-
-    thread::scope(|s| {
-        let (first_err, rest_errs) = errs.split_first_mut().unwrap();
-        for (offset, (&chunk, err_slot)) in chunks[1..].iter().zip(rest_errs.iter_mut()).enumerate()
-        {
-            if thread::Builder::new()
-                .name("ramdb-tx-apply".into())
-                .spawn_scoped(s, move || {
-                    *err_slot = apply_chunk(epoch, chunk);
-                })
-                .is_err()
-            {
-                unspawned.push(offset + 1);
-            }
-        }
-        *first_err = apply_chunk(epoch, chunks[0]);
-    });
-
-    if errs.iter().any(Option::is_some) {
-        return errs.into_iter().flatten().next();
-    }
-
-    for idx in unspawned {
-        if let Some(e) = apply_chunk(epoch, chunks[idx]) {
-            return Some(e);
-        }
-    }
-    None
 }
 
 /// Strictly serializable transaction engine (`Clone + Send + Sync`).
@@ -828,6 +459,7 @@ impl TxEngine {
         let initial_view = Arc::new(db.snapshot());
         debug_assert_eq!(initial_view.lsn(), current_lsn);
         let conflict_table = ConflictTable::new(tx_cfg.conflict_table_slots);
+        let auto_snapshot = tx_cfg.auto_snapshot;
 
         let inner = Arc::new(EngineInner {
             cfg: tx_cfg,
@@ -835,25 +467,64 @@ impl TxEngine {
             key_hasher: RandomState::new(),
             torn_tail_bytes_truncated: db_stats.torn_tail_bytes_truncated,
             torn_tail_reason: db_stats.torn_tail_reason,
-            latest_view: RwLock::new(initial_view),
             poisoned: AtomicBool::new(false),
             commit_mu: Mutex::new(CommitQueue {
                 leader_active: false,
+                in_flight_followers: 0,
                 pending: VecDeque::new(),
                 poisoned: None,
             }),
-            inflight_snap: Mutex::new(None),
-            snapshot_state: Mutex::new(SnapshotTracking {
-                last_error: None,
-                retry_after: None,
-            }),
-            backend: Backend::Local(Mutex::new(LocalBackend {
+            backend: Backend::Local(LocalBackend::new(
                 db,
                 current_lsn,
+                initial_view,
                 conflict_table,
-            })),
+                auto_snapshot,
+            )),
             tx_committed: AtomicU64::new(0),
-            tx_read_only_committed: AtomicU64::new(0),
+            tx_read_only_committed: CachePadded(AtomicU64::new(0)),
+            tx_conflicts: AtomicU64::new(0),
+            batches_committed: AtomicU64::new(0),
+            retry_jitter: AtomicU64::new(1),
+        });
+
+        Ok(Self { inner })
+    }
+
+    /// Open a disaggregated transaction engine backed by a `ramdb-shard` cluster and a local
+    /// TC durable redo log in `tc_wal_dir`.
+    ///
+    /// Recovery fences all shards, checks TC redo log bounds strictly before any shard is
+    /// truncated, and deterministically replays any epochs logged in `tc_wal_dir` beyond the
+    /// cluster's common LSN before accepting new transactions.
+    pub fn open_sharded(
+        tc_wal_dir: impl AsRef<Path>,
+        sharded_cfg: ShardedTxConfig,
+        tx_cfg: TxConfig,
+    ) -> Result<Self> {
+        tx_cfg.validate()?;
+        let max_item_bytes = sharded_cfg.max_item_bytes;
+        let conflict_table = ConflictTable::new(tx_cfg.conflict_table_slots);
+        let backend = ShardedBackend::open(tc_wal_dir.as_ref(), sharded_cfg, conflict_table)?;
+        let torn_tail_bytes_truncated = backend.torn_tail_bytes_truncated;
+        let torn_tail_reason = backend.torn_tail_reason;
+
+        let inner = Arc::new(EngineInner {
+            cfg: tx_cfg,
+            max_item_bytes,
+            key_hasher: RandomState::new(),
+            torn_tail_bytes_truncated,
+            torn_tail_reason,
+            poisoned: AtomicBool::new(false),
+            commit_mu: Mutex::new(CommitQueue {
+                leader_active: false,
+                in_flight_followers: 0,
+                pending: VecDeque::new(),
+                poisoned: None,
+            }),
+            backend: Backend::Sharded(backend),
+            tx_committed: AtomicU64::new(0),
+            tx_read_only_committed: CachePadded(AtomicU64::new(0)),
             tx_conflicts: AtomicU64::new(0),
             batches_committed: AtomicU64::new(0),
             retry_jitter: AtomicU64::new(1),
@@ -865,10 +536,13 @@ impl TxEngine {
     /// Begin a new strictly serializable transaction pinned at the latest durably committed LSN.
     pub fn begin(&self) -> Result<Tx> {
         self.inner.check_not_poisoned()?;
-        let view = Arc::clone(&self.inner.latest_view.read().unwrap());
+        let snapshot = match self.inner.backend {
+            Backend::Local(ref local) => TxSnapshot::Local(local.snapshot_view()),
+            Backend::Sharded(ref sharded) => TxSnapshot::Sharded(sharded.latest_lsn()),
+        };
         Ok(Tx {
             engine: Arc::clone(&self.inner),
-            view: Some(view),
+            snapshot: Some(snapshot),
             read_hashes: Vec::new(),
             write_set: HashMap::new(),
             poisoned: false,
@@ -920,14 +594,15 @@ impl TxEngine {
 
     /// Return a point-in-time snapshot of transaction engine statistics.
     pub fn stats(&self) -> TxStats {
-        self.inner.reap_finished_snapshot();
-        let current_lsn = self.inner.latest_view.read().unwrap().lsn();
+        let (current_lsn, last_snapshot_error) = match self.inner.backend {
+            Backend::Local(ref local) => (local.latest_lsn(), local.last_snapshot_error()),
+            Backend::Sharded(ref sharded) => (sharded.latest_lsn(), None),
+        };
         let poisoned = self.inner.poisoned.load(Ordering::Acquire);
-        let last_snapshot_error = self.inner.snapshot_state.lock().unwrap().last_error.clone();
         TxStats {
             current_lsn,
             tx_committed: self.inner.tx_committed.load(Ordering::Relaxed),
-            tx_read_only_committed: self.inner.tx_read_only_committed.load(Ordering::Relaxed),
+            tx_read_only_committed: self.inner.tx_read_only_committed.0.load(Ordering::Relaxed),
             tx_conflicts: self.inner.tx_conflicts.load(Ordering::Relaxed),
             batches_committed: self.inner.batches_committed.load(Ordering::Relaxed),
             poisoned,
@@ -945,7 +620,7 @@ impl TxEngine {
 /// and commit partial or non-serializable state.
 pub struct Tx {
     engine: Arc<EngineInner>,
-    view: Option<Arc<ReadView>>,
+    snapshot: Option<TxSnapshot>,
     read_hashes: Vec<u64>,
     write_set: HashMap<Vec<u8>, Option<Vec<u8>>>,
     poisoned: bool,
@@ -961,7 +636,11 @@ impl Tx {
     /// Exclusive durable LSN at which this transaction's snapshot is pinned.
     #[inline]
     pub fn read_lsn(&self) -> u64 {
-        self.view.as_ref().map(|v| v.lsn()).unwrap_or(0)
+        match self.snapshot {
+            Some(TxSnapshot::Local(ref v)) => v.lsn(),
+            Some(TxSnapshot::Sharded(lsn)) => lsn,
+            None => 0,
+        }
     }
 
     /// Read `key` at this transaction's snapshot (observing prior writes in this transaction).
@@ -980,7 +659,21 @@ impl Tx {
         }
         let h = self.engine.hash_key(key);
         self.read_hashes.push(h);
-        Ok(self.view.as_ref().unwrap().get(key))
+        match self.snapshot.as_ref().unwrap() {
+            TxSnapshot::Local(view) => Ok(view.get(key)),
+            TxSnapshot::Sharded(lsn) => {
+                let Backend::Sharded(ref sharded) = self.engine.backend else {
+                    unreachable!();
+                };
+                match sharded.get_at(*lsn, key) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        self.poisoned = true;
+                        Err(self.engine.map_sharded_read_err(e))
+                    }
+                }
+            }
+        }
     }
 
     /// Zero-copy read of `key` via callback `f` (observing prior writes in this transaction).
@@ -1000,29 +693,99 @@ impl Tx {
         }
         let h = self.engine.hash_key(key);
         self.read_hashes.push(h);
-        let mut cb = Some(f);
-        if let Some(out) = self
-            .view
-            .as_ref()
-            .unwrap()
-            .get_with(key, |v| cb.take().unwrap()(Some(v)))
-        {
-            Ok(out)
-        } else {
-            Ok(cb.take().unwrap()(None))
+        match self.snapshot.as_ref().unwrap() {
+            TxSnapshot::Local(view) => {
+                let mut cb = Some(f);
+                if let Some(out) = view.get_with(key, |v| cb.take().unwrap()(Some(v))) {
+                    Ok(out)
+                } else {
+                    Ok(cb.take().unwrap()(None))
+                }
+            }
+            TxSnapshot::Sharded(lsn) => {
+                let Backend::Sharded(ref sharded) = self.engine.backend else {
+                    unreachable!();
+                };
+                match sharded.get_at(*lsn, key) {
+                    Ok(val) => Ok(f(val.as_deref())),
+                    Err(e) => {
+                        self.poisoned = true;
+                        Err(self.engine.map_sharded_read_err(e))
+                    }
+                }
+            }
         }
     }
 
     /// Read multiple keys at this transaction's snapshot in order.
+    ///
+    /// In sharded mode, all keys not satisfied from the local write set are fetched in a single
+    /// parallel cross-shard `GetAt` round trip.
     pub fn get_many(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
         if self.poisoned {
             return Err(TxError::TxPoisoned);
         }
-        let mut out = Vec::with_capacity(keys.len());
         for &k in keys {
-            out.push(self.get(k)?);
+            if k.is_empty() {
+                self.poisoned = true;
+                return Err(TxError::InvalidArgument("key must not be empty".into()));
+            }
         }
-        Ok(out)
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.snapshot.as_ref().unwrap() {
+            TxSnapshot::Local(view) => {
+                let mut out = Vec::with_capacity(keys.len());
+                if self.write_set.is_empty() {
+                    self.read_hashes.reserve(keys.len());
+                    for &k in keys {
+                        self.read_hashes.push(self.engine.hash_key(k));
+                        out.push(view.get(k));
+                    }
+                } else {
+                    for &k in keys {
+                        if let Some(entry) = self.write_set.get(k) {
+                            out.push(entry.clone());
+                        } else {
+                            self.read_hashes.push(self.engine.hash_key(k));
+                            out.push(view.get(k));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            TxSnapshot::Sharded(lsn) => {
+                let Backend::Sharded(ref sharded) = self.engine.backend else {
+                    unreachable!();
+                };
+                let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+                let mut remote_indices = Vec::new();
+                let mut remote_keys = Vec::new();
+                for (idx, &k) in keys.iter().enumerate() {
+                    if let Some(entry) = self.write_set.get(k) {
+                        out[idx] = entry.clone();
+                    } else {
+                        self.read_hashes.push(self.engine.hash_key(k));
+                        remote_indices.push(idx);
+                        remote_keys.push(k);
+                    }
+                }
+                if !remote_keys.is_empty() {
+                    let vals = match sharded.get_multi_at(*lsn, &remote_keys) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.poisoned = true;
+                            return Err(self.engine.map_sharded_read_err(e));
+                        }
+                    };
+                    for (idx, val) in remote_indices.into_iter().zip(vals) {
+                        out[idx] = val;
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Buffer an insert or overwrite of `key` with `value` in this transaction's write set.
@@ -1084,18 +847,23 @@ impl Tx {
         if self.write_set.is_empty() {
             self.engine
                 .tx_read_only_committed
+                .0
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(read_ts);
         }
 
-        // Release pinned ReadView before blocking on group commit / fdatasync.
-        drop(self.view.take());
+        // Release pinned snapshot before blocking on group commit / fdatasync.
+        drop(self.snapshot.take());
 
         let mut writes = Vec::with_capacity(self.write_set.len());
         let mut write_hashes = Vec::with_capacity(self.write_set.len());
         for (k, v) in self.write_set.drain() {
             write_hashes.push(self.engine.hash_key(&k));
             writes.push((k, v));
+        }
+
+        if let Backend::Sharded(ref sharded) = self.engine.backend {
+            sharded.check_tx_limits(&writes)?;
         }
 
         self.engine.submit_commit(PendingCommit {
@@ -1123,18 +891,6 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
-    }
-
-    #[test]
-    fn conflict_table_is_monotonic_and_preserves_older_writes_on_collision() {
-        let mut ct = ConflictTable::new(64);
-        assert_eq!(ct.get(7), 0);
-        ct.stamp(7, 3);
-        assert_eq!(ct.get(7), 3);
-        // Hash 7 + 64 collides in slot 7; monotonic overwrite preserves >= 3 for both keys.
-        ct.stamp(7 + 64, 5);
-        assert_eq!(ct.get(7), 5);
-        assert_eq!(ct.get(7 + 64), 5);
     }
 
     #[test]
@@ -1196,7 +952,7 @@ mod tests {
 
         let mut tx = engine.begin().unwrap();
         tx.put(b"k", b"v").unwrap();
-        assert!(matches!(tx.commit(), Err(TxError::LimitExceeded(_))));
+        assert!(matches!(tx.commit(), Err(TxError::Overloaded(_))));
 
         // Begin a dirty tx before poisoning, then poison the engine and verify both begin()
         // and the pre-existing dirty tx's commit() fail with EnginePoisoned.
@@ -1283,28 +1039,6 @@ mod tests {
     }
 
     #[test]
-    fn deliver_batch_failure_preserves_conflict_vs_commit_unknown() {
-        let conflict_slot = Arc::new(ReplySlot::new());
-        let validated_slot = Arc::new(ReplySlot::new());
-        let replies = vec![
-            (None, true),
-            (Some(Arc::clone(&conflict_slot)), false),
-            (Some(Arc::clone(&validated_slot)), true),
-        ];
-
-        let leader_res = deliver_batch_failure(replies, "WAL sync failed: EIO", true);
-        assert!(matches!(leader_res, Some(Err(TxError::CommitUnknown(_)))));
-        assert!(matches!(
-            conflict_slot.wait(),
-            SlotOutcome::Done(Err(TxError::Conflict))
-        ));
-        assert!(matches!(
-            validated_slot.wait(),
-            SlotOutcome::Done(Err(TxError::CommitUnknown(_)))
-        ));
-    }
-
-    #[test]
     fn fatal_batch_publishes_poison_before_waking_followers() {
         let dir = temp_unit_dir("poison-order");
         let db_cfg = Config {
@@ -1317,8 +1051,10 @@ mod tests {
         // Force LSN overflow on the next commit to trigger a deterministic BatchExecution::Fatal
         // through the full run_as_leader path with multiple concurrent followers.
         {
-            let Backend::Local(ref mu) = engine.inner.backend;
-            mu.lock().unwrap().current_lsn = u64::MAX;
+            let Backend::Local(ref local) = engine.inner.backend else {
+                unreachable!();
+            };
+            local.state.lock().unwrap().current_lsn = u64::MAX;
         }
 
         let threads = 16usize;

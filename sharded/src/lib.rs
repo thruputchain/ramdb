@@ -6,7 +6,7 @@ pub mod proto;
 pub mod reshard;
 pub mod server;
 
-pub use coordinator::{ClusterConfig, Coordinator};
+pub use coordinator::{ClusterConfig, Coordinator, ReadAtError, ShardReadPool};
 pub use meta::{PartitionConfig, ShardMeta};
 pub use proto::{ErrorCode, ShardStatus, WriteOp};
 pub use reshard::{ReshardReport, reshard_offline};

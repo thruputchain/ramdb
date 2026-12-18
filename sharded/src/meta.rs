@@ -196,6 +196,46 @@ impl ShardMeta {
     }
 }
 
+/// Sync a file's data to durable storage (`fdatasync` on Linux, `F_FULLFSYNC` when `full_fsync`
+/// is true or `fsync` when false on macOS, and `fsync` on other Unix platforms).
+pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    {
+        let rc = if full_fsync {
+            // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
+            unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }
+        } else {
+            // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
+            unsafe { libc::fsync(fd) }
+        };
+        if rc == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = full_fsync;
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
+        let rc = unsafe { libc::fdatasync(fd) };
+        if rc == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = full_fsync;
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
+        let rc = unsafe { libc::fsync(fd) };
+        if rc == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 /// Sync a directory entry table to durable storage.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     let f = File::open(dir)?;

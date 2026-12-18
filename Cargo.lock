@@ -36,4 +36,5 @@ name = "ramdb-tx"
 version = "0.1.0"
 dependencies = [
  "ramdb",
+ "ramdb-shard",
 ]
