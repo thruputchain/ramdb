@@ -281,6 +281,8 @@ pub fn list_db_files(dir: &Path) -> Result<(Vec<SnapshotFile>, Vec<WalFile>)> {
     let mut snaps = Vec::new();
     let mut wals = Vec::new();
 
+    #[cfg(test)]
+    crate::os::fault::check_read_dir()?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
@@ -420,6 +422,8 @@ fn is_valid_partial_frame_header(prefix: &[u8]) -> bool {
 }
 
 fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    #[cfg(test)]
+    crate::os::fault::check_read()?;
     let mut got = 0;
     while got < buf.len() {
         match r.read(&mut buf[got..]) {
@@ -433,6 +437,8 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usiz
 }
 
 fn rest_is_zero<R: Read>(r: &mut R) -> std::io::Result<bool> {
+    #[cfg(test)]
+    crate::os::fault::check_read()?;
     let mut buf = [0u8; 4096];
     loop {
         match r.read(&mut buf) {
@@ -650,6 +656,8 @@ fn load_snapshot_file(
         )));
     }
     let path = dir.join(&snap.name);
+    #[cfg(test)]
+    crate::os::fault::check_open()?;
     let file = File::open(&path)?;
     let mut reader = BufReader::with_capacity(512 * 1024, file);
 
@@ -868,6 +876,8 @@ fn load_wal_file(
 ) -> Result<WalLoadResult> {
     let tolerate_corrupt_tail = is_last_file && tolerate_final_tail;
     let path = dir.join(&wal.name);
+    #[cfg(test)]
+    crate::os::fault::check_open()?;
     let file = if is_last_file && truncate_tail {
         let f = OpenOptions::new().read(true).write(true).open(&path)?;
         trace_file_opened(&path, &f);
@@ -964,6 +974,8 @@ fn load_wal_file(
             reader.seek(SeekFrom::Start(meta.payload_offset))?;
             let start = arena.len();
             arena.resize(start + meta.payload_len, 0);
+            #[cfg(test)]
+            crate::os::fault::check_read()?;
             reader.read_exact(&mut arena[start..start + meta.payload_len])?;
             wave.push(WaveChunk {
                 start,
@@ -1567,6 +1579,8 @@ fn contains_valid_commit_after(
     let mut buf = vec![0u8; CHUNK + COMMIT_FRAME_LEN];
     let mut valid = 0usize;
     loop {
+        #[cfg(test)]
+        crate::os::fault::check_read()?;
         let n = reader.read(&mut buf[valid..valid + CHUNK])?;
         if n == 0 {
             return Ok(false);
@@ -1613,6 +1627,8 @@ fn contains_valid_commit_after(
 /// prior snapshot on read-write open.
 pub(crate) fn cleanup_stale_temp_files(dir: &Path, full_fsync: bool) -> Result<usize> {
     let mut removed = 0usize;
+    #[cfg(test)]
+    crate::os::fault::check_read_dir()?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -1686,6 +1702,8 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
     // Phase 4: truncate (if needed) and sync every kept WAL file so any commit recovered
     // before an earlier process's fdatasync is durable before new commits are accepted.
     for (path, keep_bytes, needs_truncate) in kept_wals {
+        #[cfg(test)]
+        crate::os::fault::check_open()?;
         let f = OpenOptions::new().read(true).write(true).open(&path)?;
         trace_file_opened(&path, &f);
         if needs_truncate {
@@ -1706,6 +1724,8 @@ fn bytes_below_lsn(
     target_lsn: u64,
     is_last_wal: bool,
 ) -> Result<u64> {
+    #[cfg(test)]
+    crate::os::fault::check_open()?;
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
 

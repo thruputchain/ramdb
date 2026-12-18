@@ -4,6 +4,7 @@ On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
 - **`dependency-policy` & `workflow-lint` jobs (`thruputchain/actions`):** `cargo-deny` (`deny.toml`), 8-day `Cargo.lock` publish-age cooldown (`.cargo/cooldown.toml`), `actionlint`, and `zizmor`.
 - **`check` job (`x86_64` Linux):** formatting (`cargo fmt --all -- --check`), Clippy (`-D warnings`), rustdoc (`-D warnings` on `ramdb`, `ramdb-shard`, and `ramdb-tx`), and library dependency-tree checks.
 - **`test` matrix (`x86_64` Linux, `aarch64` Linux, and `aarch64` macOS):** debug and release workspace test suites, runnable examples, and both multi-process `SIGKILL` crash oracles (`crash_test` and `cluster_crash_test`).
+- **Scheduled `sanitizers` workflow (`.github/workflows/sanitizers.yml`, daily + `workflow_dispatch` on `x86_64` Linux):** Miri (`-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check` over in-memory and `unsafe`-bearing unit tests; `arena.rs` swaps `mmap` for heap under `#[cfg(miri)]`, while native `mmap`/`madvise`/`munmap` reclamation stays verified by `ci.yml`, ASan, and TSan), AddressSanitizer (`--workspace --lib --tests`), and ThreadSanitizer (`-Zbuild-std` across concurrent `ramdb`, `ramdb-shard`, and `ramdb-tx` suites).
 
 ## Verification Layers
 
@@ -14,8 +15,9 @@ On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
   - `open_at_lsn`, `open_truncate`, strict `verify`, read-only `verify_recoverable`, `min_retained_lsn` zero-2PC multi-shard rollback, ignoring non-canonical leading-zero filenames, stale older snapshots from interrupted cleanup, and corruption rejection (missing middle WAL, overlapping WAL ranges, newest-snapshot gaps, below-snapshot tail gaps, duplicate commits, post-commit zero+stale tails, length bitflips).
   - `ramdb-shard` fencing, wiped-`db/` rejection, mid-frame read timeout closure, intra-shard worker bucket balance + same-key ordering, `GetAt` ring eviction + concurrent `Truncate` draining, and offline `M -> N` resharding.
   - `ramdb-tx` OCC strict serializability (write skew, negative-read phantoms, lost updates, blind-write coalescing, baton-passing starvation freedom, leader unwind/poison ordering), `TcLog` torn-tail/interior-corruption/pre-truncate recovery, `ShardReadPool` idle-timeout reconnection + oversized response bisection + `GetAtFenced` fencing, and async redo shipper failure, lagged TC-log GC, tombstone overlay, pinned `SnapshotExpired`, and backpressure conservation.
-- **Deterministic I/O fault injection & crash-edge tests (`crates/ramdb/src/{wal,snapshot,recovery,os}.rs`, `crates/ramdb/tests/io_faults.rs`):**
+- **Deterministic I/O fault injection, Nth-op fault sweeps & crash-edge tests (`crates/ramdb/src/{wal,snapshot,recovery,os,fault_sweep}.rs`, `crates/ramdb/tests/io_faults.rs`, `crates/ramdb-tx/src/tc_log.rs`):**
   - Live `ENOSPC` / `EIO` / `EACCES` injection on `writev`, `fdatasync`, `sync_dir`, `remove_file`, and short vectored writes (verifying mid-commit torn-write truncation, post-rollover write-ahead EIO truncation, rollover poisoning, WAL `EIO` precedence over `Error::Poisoned`, snapshot temp-file cleanup, and two-phase snapshot-then-WAL cleanup ordering).
+  - SQLite-style Nth-operation fault sweeps (`FaultSpec::FailNth`, one-shot `EIO`, persistent `EIO`, and `ENOSPC` partial header/payload writes) failing every hooked I/O op (`open`, `read_dir`, `read`, `write`, `set_len`, `sync_file`, `rename`, `remove_file`, `sync_dir`) across core `ramdb` write/rollover/snapshot/cleanup, `Database::open` and `open_truncate` recovery, read-only `verify`/`verify_recoverable`/`open_at_lsn` disk immutability, and `ramdb-tx` `TcLog` lifecycle, multi-segment GC, and torn-tail/torn-rollover recovery.
   - Exhaustive byte-by-byte truncation of WAL frame headers and rollover file headers, spilled `> 32 MiB` single-epoch replay, `chdir` isolation, and 128 KiB small-stack drop of a 6,000-node MVCC chain.
 - **Deterministic power-loss & crash-reordering simulator (`crates/ramdb/src/crash_sim.rs`):**
   - Records real `Database` filesystem mutations and sync barriers (`create`, `writev`, `set_len`, `rename`, `remove_file`, `sync_file`, `sync_dir`) across commits, WAL rollovers, online snapshots, cleanup, `open_truncate`, and `open_truncate(0)`, then replays a two-layer durable/pending POSIX storage model across every step to synthesize torn prefixes, zero-extended files, out-of-order 512-byte sectors, and dropped/reordered directory ops. Every crash image is checked against `verify_recoverable`, `open`, an exact `BTreeMap` state oracle, `oldest_recoverable_lsn` / `open_at_lsn`, strict post-open `verify`, and post-crash writes (reproducible via `RAMDB_SIM_SEED=<hex>`).
@@ -55,6 +57,15 @@ RAMDB_MODEL_ITERS=2000 cargo test --release -p ramdb --lib model_fuzz::model_bas
 
 # Longer controlled-schedule concurrent fuzzer soak (1,000 seeds; replay with RAMDB_SCHED_SEED=<hex>)
 RAMDB_SCHED_ITERS=1000 cargo test --release -p ramdb --lib sched_fuzz::controlled_schedule_concurrent_fuzzer
+
+# AddressSanitizer (requires nightly; use your host target triple)
+RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --target aarch64-apple-darwin --workspace --lib --tests
+
+# ThreadSanitizer (requires nightly + rust-src)
+RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb --lib sched_fuzz
+
+# Miri on in-memory and unsafe-bearing unit tests (requires nightly + miri + rust-src)
+MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test -p ramdb --lib arena::tests
 ```
 
 For benchmark commands (`qualify`, `churn`, `hotread`, `shard_bench`, `tx_bench`) and hardware results, see [docs/benchmarks.md](benchmarks.md).

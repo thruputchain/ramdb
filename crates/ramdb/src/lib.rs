@@ -62,6 +62,8 @@ pub(crate) mod arena;
 mod crash_sim;
 pub mod crc32c;
 pub mod error;
+#[cfg(test)]
+mod fault_sweep;
 pub mod format;
 pub mod live;
 pub(crate) mod map;

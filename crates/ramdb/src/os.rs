@@ -63,6 +63,8 @@ fn sync_file_raw(file: &File, full_fsync: bool) -> io::Result<()> {
 
 /// Truncate or extend `file` to `new_len` bytes.
 pub fn set_len(file: &File, new_len: u64) -> io::Result<()> {
+    #[cfg(test)]
+    fault::check_set_len()?;
     file.set_len(new_len)?;
     #[cfg(test)]
     trace::record_truncate(file, new_len);
@@ -71,6 +73,8 @@ pub fn set_len(file: &File, new_len: u64) -> io::Result<()> {
 
 /// Atomically rename `from` to `to` within the same filesystem.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    fault::check_rename()?;
     fs::rename(from, to)?;
     #[cfg(test)]
     trace::record_rename(from, to);
@@ -221,6 +225,8 @@ pub struct DirLock {
 impl DirLock {
     pub fn acquire(dir: &Path) -> Result<Self> {
         let lock_path = dir.join("LOCK");
+        #[cfg(test)]
+        fault::check_open()?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -428,10 +434,69 @@ fn write_prefix_raw(file: &File, slices: &[&[u8]], mut limit: usize) -> io::Resu
 #[cfg(test)]
 pub(crate) mod fault {
     use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
-    static ACTIVE: Mutex<Option<FaultSpec>> = Mutex::new(None);
+    static FAULT_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: Mutex<FaultState> = Mutex::new(FaultState::empty());
+
+    #[repr(u8)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum FaultOpKind {
+        Write = 0,
+        SyncFile = 1,
+        SyncDir = 2,
+        RemoveFile = 3,
+        SetLen = 4,
+        Rename = 5,
+        Open = 6,
+        ReadDir = 7,
+        Read = 8,
+    }
+
+    impl FaultOpKind {
+        pub(crate) const fn bit(self) -> u16 {
+            1u16 << (self as u8)
+        }
+    }
+
+    struct FaultState {
+        spec: Option<FaultSpec>,
+        ops_seen: usize,
+        fired_count: usize,
+        first_fired_op: Option<FaultOpKind>,
+    }
+
+    impl FaultState {
+        const fn empty() -> Self {
+            Self {
+                spec: None,
+                ops_seen: 0,
+                fired_count: 0,
+                first_fired_op: None,
+            }
+        }
+
+        fn reset(&mut self, spec: Option<FaultSpec>) {
+            self.spec = spec;
+            self.ops_seen = 0;
+            self.fired_count = 0;
+            self.first_fired_op = None;
+            FAULT_ACTIVE.store(spec.is_some(), Ordering::Release);
+        }
+
+        fn record_op(&mut self, _kind: FaultOpKind) {
+            self.ops_seen += 1;
+        }
+
+        fn note_fired(&mut self, kind: FaultOpKind) {
+            self.fired_count += 1;
+            if self.first_fired_op.is_none() {
+                self.first_fired_op = Some(kind);
+            }
+        }
+    }
 
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum FaultSpec {
@@ -453,6 +518,15 @@ pub(crate) mod fault {
         },
         FailRemoveFile {
             skip: usize,
+            raw_os_error: i32,
+        },
+        /// SQLite-style Nth-operation fault: skips `skip` hooked I/O operations across all op
+        /// kinds, then fails the next op (and every subsequent op when `persistent == true`)
+        /// with `raw_os_error`. On `Write`, optionally writes `partial_write_bytes` before error.
+        FailNth {
+            skip: usize,
+            persistent: bool,
+            partial_write_bytes: Option<usize>,
             raw_os_error: i32,
         },
     }
@@ -477,24 +551,53 @@ pub(crate) mod fault {
     impl FaultGuard {
         pub(crate) fn install(spec: FaultSpec) -> Self {
             let serial = io_test_lock();
-            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset(Some(spec));
+            Self { _serial: serial }
+        }
+
+        pub(crate) fn disarmed() -> Self {
+            let serial = io_test_lock();
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset(None);
             Self { _serial: serial }
         }
 
         pub(crate) fn set(&self, spec: Option<FaultSpec>) {
-            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = spec;
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset(spec);
+        }
+
+        pub(crate) fn ops_seen(&self) -> usize {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).ops_seen
+        }
+
+        pub(crate) fn fired_count(&self) -> usize {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).fired_count
+        }
+
+        pub(crate) fn first_fired_op(&self) -> Option<FaultOpKind> {
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .first_fired_op
         }
     }
 
     impl Drop for FaultGuard {
         fn drop(&mut self) {
-            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset(None);
         }
     }
 
     pub(crate) fn take_write_action() -> Option<WriteAction> {
-        let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_mut()? {
+        if !FAULT_ACTIVE.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut st = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        st.spec?;
+        st.record_op(FaultOpKind::Write);
+        match st.spec.as_mut()? {
             FaultSpec::FailWrite {
                 skip,
                 partial_bytes,
@@ -508,57 +611,138 @@ pub(crate) mod fault {
                         partial_bytes: *partial_bytes,
                         raw_os_error: *raw_os_error,
                     };
-                    *guard = None;
+                    st.note_fired(FaultOpKind::Write);
+                    st.spec = None;
+                    FAULT_ACTIVE.store(false, Ordering::Release);
                     Some(action)
                 }
             }
             FaultSpec::ShortWrite { max_bytes_per_call } => {
-                Some(WriteAction::ShortLimit((*max_bytes_per_call).max(1)))
+                let limit = (*max_bytes_per_call).max(1);
+                st.note_fired(FaultOpKind::Write);
+                Some(WriteAction::ShortLimit(limit))
+            }
+            FaultSpec::FailNth {
+                skip,
+                persistent,
+                partial_write_bytes,
+                raw_os_error,
+            } => {
+                if *skip > 0 {
+                    *skip -= 1;
+                    None
+                } else {
+                    let action = WriteAction::Fail {
+                        partial_bytes: *partial_write_bytes,
+                        raw_os_error: *raw_os_error,
+                    };
+                    let keep = *persistent;
+                    st.note_fired(FaultOpKind::Write);
+                    if !keep {
+                        st.spec = None;
+                        FAULT_ACTIVE.store(false, Ordering::Release);
+                    }
+                    Some(action)
+                }
             }
             _ => None,
         }
     }
 
-    pub(crate) fn check_sync_file() -> io::Result<()> {
-        let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(FaultSpec::FailSyncFile { skip, raw_os_error }) = guard.as_mut() {
-            if *skip > 0 {
-                *skip -= 1;
-            } else {
-                let err = io::Error::from_raw_os_error(*raw_os_error);
-                *guard = None;
-                return Err(err);
+    fn check_op(kind: FaultOpKind) -> io::Result<()> {
+        if !FAULT_ACTIVE.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut st = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.spec.is_none() {
+            return Ok(());
+        }
+        st.record_op(kind);
+        let fired_err: Option<(i32, bool)> = match st.spec.as_mut() {
+            Some(FaultSpec::FailSyncFile { skip, raw_os_error })
+                if kind == FaultOpKind::SyncFile =>
+            {
+                if *skip > 0 {
+                    *skip -= 1;
+                    None
+                } else {
+                    Some((*raw_os_error, false))
+                }
             }
+            Some(FaultSpec::FailSyncDir { skip, raw_os_error }) if kind == FaultOpKind::SyncDir => {
+                if *skip > 0 {
+                    *skip -= 1;
+                    None
+                } else {
+                    Some((*raw_os_error, false))
+                }
+            }
+            Some(FaultSpec::FailRemoveFile { skip, raw_os_error })
+                if kind == FaultOpKind::RemoveFile =>
+            {
+                if *skip > 0 {
+                    *skip -= 1;
+                    None
+                } else {
+                    Some((*raw_os_error, false))
+                }
+            }
+            Some(FaultSpec::FailNth {
+                skip,
+                persistent,
+                raw_os_error,
+                ..
+            }) => {
+                if *skip > 0 {
+                    *skip -= 1;
+                    None
+                } else {
+                    Some((*raw_os_error, *persistent))
+                }
+            }
+            _ => None,
+        };
+        if let Some((raw_os_error, persistent)) = fired_err {
+            st.note_fired(kind);
+            if !persistent {
+                st.spec = None;
+                FAULT_ACTIVE.store(false, Ordering::Release);
+            }
+            return Err(io::Error::from_raw_os_error(raw_os_error));
         }
         Ok(())
+    }
+
+    pub(crate) fn check_sync_file() -> io::Result<()> {
+        check_op(FaultOpKind::SyncFile)
     }
 
     pub(crate) fn check_sync_dir() -> io::Result<()> {
-        let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(FaultSpec::FailSyncDir { skip, raw_os_error }) = guard.as_mut() {
-            if *skip > 0 {
-                *skip -= 1;
-            } else {
-                let err = io::Error::from_raw_os_error(*raw_os_error);
-                *guard = None;
-                return Err(err);
-            }
-        }
-        Ok(())
+        check_op(FaultOpKind::SyncDir)
     }
 
     pub(crate) fn check_remove_file() -> io::Result<()> {
-        let mut guard = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(FaultSpec::FailRemoveFile { skip, raw_os_error }) = guard.as_mut() {
-            if *skip > 0 {
-                *skip -= 1;
-            } else {
-                let err = io::Error::from_raw_os_error(*raw_os_error);
-                *guard = None;
-                return Err(err);
-            }
-        }
-        Ok(())
+        check_op(FaultOpKind::RemoveFile)
+    }
+
+    pub(crate) fn check_set_len() -> io::Result<()> {
+        check_op(FaultOpKind::SetLen)
+    }
+
+    pub(crate) fn check_rename() -> io::Result<()> {
+        check_op(FaultOpKind::Rename)
+    }
+
+    pub(crate) fn check_open() -> io::Result<()> {
+        check_op(FaultOpKind::Open)
+    }
+
+    pub(crate) fn check_read_dir() -> io::Result<()> {
+        check_op(FaultOpKind::ReadDir)
+    }
+
+    pub(crate) fn check_read() -> io::Result<()> {
+        check_op(FaultOpKind::Read)
     }
 }
 

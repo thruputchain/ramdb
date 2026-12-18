@@ -516,6 +516,8 @@ fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File>
     use std::os::unix::fs::OpenOptionsExt;
 
     let path = dir.join(DbFileName::wal_name(begin_lsn));
+    #[cfg(test)]
+    crate::os::fault::check_open()?;
     let file = OpenOptions::new()
         .write(true)
         .create(true)
