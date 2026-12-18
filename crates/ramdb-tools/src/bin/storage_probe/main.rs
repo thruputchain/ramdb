@@ -1,6 +1,6 @@
 //! Storage probe: measures the flush cost and write bandwidth of the device
 //! that holds NEW_DIR, runs a RamDB epoch sweep there, and compares each
-//! measured sync with the model `flush cost + unflushed WAL bytes ÷ bandwidth`.
+//! measured sync with the model `flush cost + WAL bytes ÷ bandwidth`.
 //!
 //! Usage: storage_probe NEW_DIR [--full-fsync] [--quick]
 //!
@@ -258,10 +258,7 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
             wal_bytes,
             early_bytes,
         } = *row;
-        // Write-ahead hands `early_bytes` to write(2) during the put phase. The
-        // model counts them as already transferred, which holds only if the
-        // kernel wrote them back before sync.
-        let pred = bandwidth.map(|b| predict_sync_s(flush_p50, wal_bytes - early_bytes, b));
+        let pred = bandwidth.map(|b| predict_sync_s(flush_p50, wal_bytes, b));
         put(&format!("sweep_{name}_put_ms"), ms(put_s));
         put(&format!("sweep_{name}_sync_ms"), ms(sync_s));
         put(

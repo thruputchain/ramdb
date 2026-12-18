@@ -1,5 +1,5 @@
-//! Sync cost model: a sync costs a fixed flush plus the time to move the
-//! unflushed WAL bytes at the device's write bandwidth.
+//! Sync cost model: a sync costs a fixed flush plus the time to move all of
+//! the epoch's WAL bytes at the device's write bandwidth.
 
 /// One `tx_bench` batch: about 16 transfers × 2 puts × 24 B records plus frame overhead.
 pub const TX_BATCH_BYTES: f64 = 1024.0;
@@ -24,8 +24,10 @@ pub fn break_even_bytes(flush_s: f64, bandwidth_bps: f64) -> f64 {
     flush_s * bandwidth_bps
 }
 
-pub fn predict_sync_s(flush_s: f64, unflushed_bytes: f64, bandwidth_bps: f64) -> f64 {
-    flush_s + unflushed_bytes / bandwidth_bps
+/// Sync seconds = flush cost + `wal_bytes` ÷ bandwidth. Write-ahead bytes count
+/// in full: they wait in the page cache until the sync writes them back.
+pub fn predict_sync_s(flush_s: f64, wal_bytes: f64, bandwidth_bps: f64) -> f64 {
+    flush_s + wal_bytes / bandwidth_bps
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
