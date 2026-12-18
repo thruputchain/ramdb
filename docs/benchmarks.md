@@ -10,6 +10,7 @@ All write numbers below measure **batched durable throughput** (one `fdatasync` 
 - **`hotread`**: continuous concurrent `Reader` lookups across 262,144 keys (spread keys vs. single hot key).
 - **`shard_bench`**: multi-process `ramdb-shard` cluster over TCP loopback with per-block parallel `ApplyBlock` and cross-shard `GetAt`.
 - **`tx_bench`**: `ramdb-tx` strictly serializable OCC transactions (`rw-disjoint` 2-account transfers across 10k accounts, `rw-hot-64` contended transfers across 64 accounts, `mixed-80-20`, and `ro-4key` zero-fsync reads) in fused local mode and 4-shard disaggregated mode (sync `async_epochs=0` vs pipelined `async_epochs=64`).
+- **`storage_probe`**: flush cost, write bandwidth and a RamDB epoch sweep on one directory. It prints the inputs of the [performance model](#storage-and-the-performance-model). `scripts/bench-storage.sh` runs it and the storage-sensitive benchmarks on several mounts.
 
 ## Storage and the performance model
 
@@ -32,22 +33,22 @@ What each benchmark stresses:
 
 | Benchmark | WAL bytes per commit | Stresses |
 | --- | --- | --- |
-| `tx_bench` | ~1 KB, assumed (a batch of ~16 transactions; the probe's typical commit size) | Flush cost. In 4-shard mode, 5 WALs (1 transaction-coordinator (TC) WAL + 4 shard WALs) flush on one device at the same time. |
+| `tx_bench` | ~1 KB per batch of ~16 transactions (assumed; the probe's `class_tx_batch` uses this size) | Flush cost. In 4-shard mode, 5 WALs (1 transaction-coordinator (TC) WAL + 4 shard WALs) flush on one device at the same time. |
 | `qualify` | 9.4 MB per epoch | Flush cost and bandwidth. The online snapshot (151 MB) is bandwidth. |
 | `churn` | 25.3 MB per epoch | Bandwidth. |
 | Reopen, verify, `hotread`, read-only `tx_bench` | none | CPU and memory. The same on every disk. |
 
-tmpfs has no device. `fdatasync` returns at once, and the probe's "bandwidth" is the memory-copy rate of `write(2)`. Write-ahead copies most bytes during the put phase, so sync copies only the tail. The model and the classes do not apply to tmpfs. Use it to see the CPU ceiling.
+tmpfs has no device. `fdatasync` returns at once, and the probe's "bandwidth" is the memory-copy rate of `write(2)`. Write-ahead copies most bytes during the put phase, so sync copies only the tail. The model and the classes do not apply to tmpfs. On Linux tmpfs and ramfs, the probe prints `NA` for the break-even size, the classes and the predicted syncs. Use tmpfs to see the CPU ceiling.
 
 ### Measure your disk
 
-`storage_probe NEW_DIR` measures the model inputs with the syscalls RamDB uses: `writev`, then `fdatasync` on Linux, or `fsync(2)` on macOS (`F_FULLFSYNC` with `--full-fsync`). Point `NEW_DIR` at the volume that will hold the WAL. The probe creates `NEW_DIR`, writes about 2 GiB in it, and removes it at the end. A run takes 4–15 s on the disks below. `--quick` uses fewer samples and smaller sizes.
+`storage_probe NEW_DIR` measures the model inputs with the syscalls RamDB uses: `writev`, then `fdatasync` on Linux, or `fsync(2)` on macOS (`F_FULLFSYNC` with `--full-fsync`). RamDB's default `Config` uses `F_FULLFSYNC` on macOS; pass `--full-fsync` to measure that. The benchmarks and the probe default use `fsync(2)`. Point `NEW_DIR` at the volume that will hold the WAL. The probe creates `NEW_DIR`, writes about 2 GiB in it, and removes it at the end. A run takes 4–15 s on the disks below. `--quick` uses fewer samples and smaller sizes.
 
 1. **Flush cost:** append 4 KiB, then sync, 2,000 times. Each append grows the file, as RamDB's WAL appends do (no preallocation), so each sync also commits a size change.
 2. **Write + sync:** 64 KiB, 1 MiB, 8 MiB and 32 MiB, each written and then synced.
 3. **Sustained bandwidth:** 2 GiB in 1 MiB writes, one sync at the end. The data is random but repeats every 1 MiB, so storage that deduplicates or compresses shows a bandwidth that is too high.
 4. **Concurrent flush:** 5 files, one thread each, 4 KiB append + sync. This models 4-shard `ramdb-tx` on one device.
-5. **Epoch sweep:** a real `Database` with the default `Config` commits 5 epochs at each size. The probe prints the measured sync next to the model's prediction.
+5. **Epoch sweep:** a real `Database` commits 5 epochs at each size. It uses the default `Config`, except that `full_fsync` follows `--full-fsync` and sync statistics are on. The probe prints the measured sync next to the model's prediction.
 
 The probe prints one `key=value` line per metric on stdout, including the break-even size and the class of the three reference workloads. A human summary goes to stderr.
 
@@ -77,7 +78,7 @@ At 8 MiB and 32 MiB the prediction is within 25% of the measured sync on both bl
 
 `scripts/bench-storage.sh -r 3` on the three mounts, with runs interleaved across mounts. Cells show the median of 3 runs (min–max). No run had more than 1.1 co-tenant cores.
 
-`qualify` (64 workers, `WA=16384`, 9.4 MB WAL per epoch):
+`qualify` (64 workers, `WA=16384`: 16 KiB write-ahead, `Config::wal_write_ahead_bytes`; 9.4 MB WAL per epoch):
 
 | Mount | Grow | Replace | Grow sync p50 | Replace sync p50 | Predicted sync | Snapshot | Total |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -113,7 +114,7 @@ The spread was under 20% of the median for every row except local `rw-disjoint` 
 ### Tuning for your disk
 
 - Run `storage_probe` on the WAL volume. Compare your WAL bytes per commit with the break-even size.
-- **Flush-bound** (small commits, most often on drives without PLP): a sync costs about one flush, whatever the size. Put more work in each commit. Batch client writes and acknowledge them after one sync (see [group_commit.rs](../crates/ramdb/examples/group_commit.rs)), or use larger epochs. On `md0`, a 64 KiB commit syncs in 5.9 ms and an 8 MiB commit in 8.2 ms.
+- **Flush-bound** (small commits, most often on drives without PLP): a sync costs about one flush, whatever the size. Put more work in each commit. Batch client writes and acknowledge them after one sync (see [group_commit.rs](../crates/ramdb/examples/group_commit.rs)), or use larger epochs. Both raise commit latency, because each write waits for the rest of its batch. On `md0`, a 64 KiB commit syncs in 5.9 ms and an 8 MiB commit in 8.2 ms.
 - **Bandwidth-bound** (large commits on a drive with modest bandwidth): sync time grows with the bytes, and larger epochs do not help per byte. Watch the WAL bytes per operation (value size and record overhead) and the snapshot size, because snapshots also write at the device bandwidth. Write-ahead does not shorten the device transfer. Shards on separate devices each get their own bandwidth.
 - **Several WALs on one device** share its flushes. Sharded `ramdb-tx` on one host pays this cost. Pipelined async mode (`ShardedTxConfig::max_inflight_epochs > 0`) overlaps the TC and shard flushes. It helps most when the flush cost is high. It is opt-in and has operational requirements, such as single-TC exclusivity and shard ring sizing: see [the `ramdb-tx` contract](../crates/ramdb-tx/README.md#concurrency--durability-contract) before you turn it on.
 - **tmpfs** shows the CPU ceiling. It is not durable. Use it to separate CPU cost from storage cost, not to hold production data.
@@ -241,7 +242,7 @@ To place a disk on the [performance model](#storage-and-the-performance-model), 
 
 ```bash
 # storage_probe: NEW_DIR [--full-fsync] [--quick]
-cargo run --release -p ramdb-tools --bin storage_probe -- /tmp/ramdb-probe
+cargo run --release -p ramdb-tools --bin storage_probe -- /mnt/disk/ramdb-probe
 
 # bench-storage.sh: [-r REPS] [-o OUT_DIR] DIR...  (set BIN_DIR to skip the build)
 scripts/bench-storage.sh -r 3 /mnt/disk-a/ramdb-bench /mnt/disk-b/ramdb-bench
