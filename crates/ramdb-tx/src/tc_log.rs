@@ -4,8 +4,8 @@
 //! - Exclusive directory lock (`TC_LOCK`) via `File::try_lock()`.
 //! - Atomic, checksummed `TC_META` binding `(cluster_id, num_shards, topology_gen, partition,
 //!   gc_base_lsn, tc_id)`.
-//! - Contiguous segment files `{begin_lsn}.tlog`, each starting with a 24-byte checksummed header
-//!   followed by checksummed epoch frames (`TCEP`).
+//! - Contiguous segment files `{begin_lsn}.tlog`, each starting with a 32-byte checksummed header
+//!   followed by salted checksummed epoch frames (`TCEP`).
 //! - Read-only scan in [`TcLog::open`]; disk mutations (torn-tail truncation, torn rollover
 //!   removal, genesis creation, and pre-replay fsync) run only in [`TcLog::finalize_after_fence`]
 //!   after shards are fenced and validated.
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ramdb::TornTailReason;
-use ramdb::crc32c::crc32c;
+use ramdb::crc32c::{crc32c, crc32c_append};
 use ramdb_shard::{ClusterConfig, PartitionConfig, WriteOp as ShardWriteOp};
 
 use crate::error::{Result, TxError};
@@ -36,8 +36,8 @@ const TC_META_VERSION: u32 = 2;
 const TC_META_SIZE: usize = 72;
 
 const TLOG_MAGIC: [u8; 8] = *b"RMDBTLG1";
-const TLOG_VERSION: u32 = 1;
-const TLOG_HEADER_SIZE: usize = 24;
+const TLOG_VERSION: u32 = 2;
+const TLOG_HEADER_SIZE: usize = 32;
 
 const FRAME_MAGIC: [u8; 4] = *b"TCEP";
 const FRAME_HEADER_SIZE: usize = 24;
@@ -307,29 +307,64 @@ impl TcMeta {
     }
 }
 
-fn encode_tlog_header(begin_lsn: u64) -> [u8; TLOG_HEADER_SIZE] {
+fn generate_file_salt() -> io::Result<u64> {
+    ramdb::format::random_file_salt().map_err(|e| match e {
+        ramdb::Error::Io(io_err) => io_err,
+        other => io::Error::other(other.to_string()),
+    })
+}
+
+fn check_tlog_version_if_magic(prefix: &[u8; 12]) -> Result<()> {
+    if prefix[0..8] == TLOG_MAGIC {
+        let version = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
+        if version != TLOG_VERSION {
+            return Err(TxError::Storage(ramdb::Error::UnsupportedVersion {
+                found: u16::try_from(version).unwrap_or(u16::MAX),
+            }));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn tlog_frame_header_crc(prefix: &[u8; 20], file_salt: u64) -> u32 {
+    crc32c_append(file_salt as u32, prefix)
+}
+
+#[inline]
+fn tlog_frame_payload_crc(payload: &[u8], file_salt: u64) -> u32 {
+    crc32c_append((file_salt >> 32) as u32, payload)
+}
+
+fn encode_tlog_header(begin_lsn: u64, file_salt: u64) -> [u8; TLOG_HEADER_SIZE] {
     let mut buf = [0u8; TLOG_HEADER_SIZE];
     buf[0..8].copy_from_slice(&TLOG_MAGIC);
     buf[8..12].copy_from_slice(&TLOG_VERSION.to_le_bytes());
     buf[12..20].copy_from_slice(&begin_lsn.to_le_bytes());
-    let crc = crc32c(&buf[0..20]);
-    buf[20..24].copy_from_slice(&crc.to_le_bytes());
+    buf[20..28].copy_from_slice(&file_salt.to_le_bytes());
+    let crc = crc32c(&buf[0..28]);
+    buf[28..32].copy_from_slice(&crc.to_le_bytes());
     buf
 }
 
-fn decode_tlog_header(buf: &[u8; TLOG_HEADER_SIZE]) -> std::result::Result<u64, &'static str> {
+fn decode_tlog_header(buf: &[u8; TLOG_HEADER_SIZE], path: &Path) -> Result<(u64, u64)> {
     if buf[0..8] != TLOG_MAGIC {
-        return Err("invalid tlog magic");
+        return Err(corruption(format!(
+            "invalid tlog magic in {}",
+            path.display()
+        )));
     }
-    let stored = u32::from_le_bytes(buf[20..24].try_into().unwrap());
-    if stored != crc32c(&buf[0..20]) {
-        return Err("tlog header CRC mismatch");
+    check_tlog_version_if_magic(buf[0..12].try_into().unwrap())?;
+    let stored = u32::from_le_bytes(buf[28..32].try_into().unwrap());
+    if stored != crc32c(&buf[0..28]) {
+        return Err(corruption(format!(
+            "tlog header CRC mismatch in {}",
+            path.display()
+        )));
     }
-    let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-    if version != TLOG_VERSION {
-        return Err("unsupported tlog version");
-    }
-    Ok(u64::from_le_bytes(buf[12..20].try_into().unwrap()))
+    let begin_lsn = u64::from_le_bytes(buf[12..20].try_into().unwrap());
+    let file_salt = u64::from_le_bytes(buf[20..28].try_into().unwrap());
+    Ok((begin_lsn, file_salt))
 }
 
 fn tlog_filename(begin_lsn: u64) -> String {
@@ -345,7 +380,12 @@ fn parse_tlog_filename(name: &str) -> Option<u64> {
     Some(lsn)
 }
 
-fn encode_epoch_frame(dst: &mut Vec<u8>, lsn: u64, ops: &[ShardWriteOp]) -> io::Result<()> {
+fn encode_epoch_frame(
+    dst: &mut Vec<u8>,
+    lsn: u64,
+    file_salt: u64,
+    ops: &[ShardWriteOp],
+) -> io::Result<()> {
     let op_count = u32::try_from(ops.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many ops in TC epoch"))?;
 
@@ -411,12 +451,12 @@ fn encode_epoch_frame(dst: &mut Vec<u8>, lsn: u64, ops: &[ShardWriteOp]) -> io::
     }
     debug_assert_eq!(dst.len(), FRAME_HEADER_SIZE + payload_len);
 
-    let payload_crc = crc32c(&dst[FRAME_HEADER_SIZE..]);
+    let payload_crc = tlog_frame_payload_crc(&dst[FRAME_HEADER_SIZE..], file_salt);
     dst[0..4].copy_from_slice(&FRAME_MAGIC);
     dst[4..8].copy_from_slice(&payload_len_u32.to_le_bytes());
     dst[8..16].copy_from_slice(&lsn.to_le_bytes());
     dst[16..20].copy_from_slice(&payload_crc.to_le_bytes());
-    let hdr_crc = crc32c(&dst[0..20]);
+    let hdr_crc = tlog_frame_header_crc(dst[0..20].try_into().unwrap(), file_salt);
     dst[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
     Ok(())
 }
@@ -501,6 +541,7 @@ fn contains_valid_frame_after(
     start_off: u64,
     file_len: u64,
     min_lsn: u64,
+    file_salt: u64,
 ) -> io::Result<bool> {
     if file_len.saturating_sub(start_off) < FRAME_HEADER_SIZE as u64 {
         return Ok(false);
@@ -525,7 +566,7 @@ fn contains_valid_frame_after(
             let hdr: &[u8; FRAME_HEADER_SIZE] =
                 window[i..i + FRAME_HEADER_SIZE].try_into().unwrap();
             let stored_hdr_crc = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
-            if stored_hdr_crc != crc32c(&hdr[0..20]) {
+            if stored_hdr_crc != tlog_frame_header_crc(hdr[0..20].try_into().unwrap(), file_salt) {
                 continue;
             }
             let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as u64;
@@ -543,7 +584,9 @@ fn contains_valid_frame_after(
             file.seek(SeekFrom::Start(payload_start))?;
             read_exact_checked(file, &mut tail)?;
             let stored_payload_crc = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
-            if stored_payload_crc == crc32c(&tail) && decode_epoch_payload(&tail).is_ok() {
+            if stored_payload_crc == tlog_frame_payload_crc(&tail, file_salt)
+                && decode_epoch_payload(&tail).is_ok()
+            {
                 return Ok(true);
             }
             // Restore read cursor to resume scanning the stream.
@@ -563,6 +606,7 @@ struct SegmentInfo {
     begin_lsn: u64,
     end_lsn: u64,
     valid_bytes: u64,
+    file_salt: u64,
     path: PathBuf,
 }
 
@@ -583,6 +627,11 @@ fn scan_segment(
     let mut file = open_read_checked(path).map_err(storage_io)?;
     let file_len = file.metadata().map_err(storage_io)?.len();
     if file_len < TLOG_HEADER_SIZE as u64 {
+        if file_len >= 12 {
+            let mut prefix = [0u8; 12];
+            read_exact_checked(&mut file, &mut prefix).map_err(storage_io)?;
+            check_tlog_version_if_magic(&prefix)?;
+        }
         return Err(corruption(format!(
             "truncated TC log header in {} ({file_len} bytes)",
             path.display()
@@ -590,8 +639,7 @@ fn scan_segment(
     }
     let mut hdr = [0u8; TLOG_HEADER_SIZE];
     read_exact_checked(&mut file, &mut hdr).map_err(storage_io)?;
-    let begin_lsn = decode_tlog_header(&hdr)
-        .map_err(|msg| corruption(format!("{msg} in {}", path.display())))?;
+    let (begin_lsn, file_salt) = decode_tlog_header(&hdr, path)?;
     if begin_lsn != expected_begin_lsn {
         return Err(corruption(format!(
             "TC log {} header begin_lsn {begin_lsn} != filename {expected_begin_lsn}",
@@ -635,7 +683,9 @@ fn scan_segment(
                 })
             } else {
                 let stored_hdr_crc = u32::from_le_bytes(frame_hdr[20..24].try_into().unwrap());
-                if stored_hdr_crc != crc32c(&frame_hdr[0..20]) {
+                if stored_hdr_crc
+                    != tlog_frame_header_crc(frame_hdr[0..20].try_into().unwrap(), file_salt)
+                {
                     Some(TailFailure::Reason {
                         reason: TornTailReason::CorruptFrameHeader,
                         check_later_frames: true,
@@ -663,7 +713,7 @@ fn scan_segment(
                         read_exact_checked(&mut file, &mut payload_buf).map_err(storage_io)?;
                         let stored_payload_crc =
                             u32::from_le_bytes(frame_hdr[16..20].try_into().unwrap());
-                        if stored_payload_crc != crc32c(&payload_buf) {
+                        if stored_payload_crc != tlog_frame_payload_crc(&payload_buf, file_salt) {
                             Some(TailFailure::Reason {
                                 reason: TornTailReason::CommitPayloadCrcMismatch,
                                 check_later_frames: true,
@@ -694,8 +744,14 @@ fn scan_segment(
                         )));
                     }
                     if check_later_frames
-                        && contains_valid_frame_after(&mut file, off + 1, file_len, cur_lsn)
-                            .map_err(storage_io)?
+                        && contains_valid_frame_after(
+                            &mut file,
+                            off + 1,
+                            file_len,
+                            cur_lsn,
+                            file_salt,
+                        )
+                        .map_err(storage_io)?
                     {
                         return Err(corruption(format!(
                             "interior corruption in TC log {} at offset {off} (valid later epoch exists): {reason:?}",
@@ -715,6 +771,7 @@ fn scan_segment(
             begin_lsn,
             end_lsn: cur_lsn,
             valid_bytes: off,
+            file_salt,
             path: path.to_path_buf(),
         },
         torn,
@@ -748,7 +805,7 @@ fn read_segment_epochs_after(
         }
         payload_buf.resize(payload_len, 0);
         read_exact_checked(&mut file, &mut payload_buf).map_err(storage_io)?;
-        if stored_payload_crc != crc32c(&payload_buf) {
+        if stored_payload_crc != tlog_frame_payload_crc(&payload_buf, seg.file_salt) {
             return Err(corruption(format!(
                 "TC log {} payload CRC mismatch during replay at LSN {frame_lsn}",
                 seg.path.display()
@@ -842,7 +899,7 @@ impl TcLog {
         let meta_path = canon_dir.join(TC_META_NAME);
         if !meta_path.exists() {
             // Allow either a clean empty directory or an interrupted genesis initialization
-            // (a single `0.tlog` with <= 24 bytes and zero committed epochs).
+            // (a single `0.tlog` with <= 32 bytes and zero committed epochs).
             let interrupted_empty_genesis = tlog_files.len() == 1
                 && tlog_files[0].0 == 0
                 && fs::metadata(&tlog_files[0].1).map_err(storage_io)?.len()
@@ -893,15 +950,21 @@ impl TcLog {
         let mut torn_tail_reason = None;
         let mut pending_remove_rollover: Option<PathBuf> = None;
 
-        // Detect an interrupted trailing rollover header (requires >= 2 files and <= 24 bytes
-        // with a truncated, zero-filled, or CRC-corrupt header; a valid-CRC header with wrong
-        // begin_lsn is fatal corruption, not a torn rollover).
+        // Detect an interrupted trailing rollover header (requires >= 2 files and <= 32 bytes
+        // with a truncated, zero-filled, or CRC-corrupt header; an unsupported format version or
+        // a valid-CRC header with wrong begin_lsn is fatal, not a torn rollover).
         let mut torn_rollover_candidate: Option<(u64, PathBuf, u64, TornTailReason)> = None;
         if tlog_files.len() >= 2 {
             let (last_begin, ref last_path) = *tlog_files.last().unwrap();
             let last_len = fs::metadata(last_path).map_err(storage_io)?.len();
             if last_len <= TLOG_HEADER_SIZE as u64 {
                 let header_torn = if last_len < TLOG_HEADER_SIZE as u64 {
+                    if last_len >= 12 {
+                        let mut f = open_read_checked(last_path).map_err(storage_io)?;
+                        let mut prefix = [0u8; 12];
+                        read_exact_checked(&mut f, &mut prefix).map_err(storage_io)?;
+                        check_tlog_version_if_magic(&prefix)?;
+                    }
                     Some(TornTailReason::TruncatedWalFileHeader)
                 } else {
                     let mut f = open_read_checked(last_path).map_err(storage_io)?;
@@ -909,10 +972,16 @@ impl TcLog {
                     read_exact_checked(&mut f, &mut hdr).map_err(storage_io)?;
                     if hdr == [0u8; TLOG_HEADER_SIZE] {
                         Some(TornTailReason::ZeroFilledWalFileHeader)
-                    } else if decode_tlog_header(&hdr).is_err() {
-                        Some(TornTailReason::CorruptFrameHeader)
                     } else {
-                        None
+                        match decode_tlog_header(&hdr, last_path) {
+                            Ok(_) => None,
+                            Err(
+                                err @ TxError::Storage(ramdb::Error::UnsupportedVersion { .. }),
+                            ) => {
+                                return Err(err);
+                            }
+                            Err(_) => Some(TornTailReason::CorruptFrameHeader),
+                        }
                     }
                 };
                 if let Some(reason) = header_torn {
@@ -1024,11 +1093,12 @@ impl TcLog {
     /// and durably fsync the active segment + directory BEFORE any epoch is replayed to shards.
     pub(crate) fn finalize_after_fence(&mut self) -> Result<()> {
         if !self.meta_persisted {
+            let file_salt = generate_file_salt().map_err(storage_io)?;
             let seg_path = self.dir.join(tlog_filename(0));
             let mut opts = OpenOptions::new();
             opts.create(true).truncate(true).read(true).write(true);
             let mut f = open_opts_checked(&opts, &seg_path).map_err(storage_io)?;
-            write_all_checked(&mut f, &encode_tlog_header(0)).map_err(storage_io)?;
+            write_all_checked(&mut f, &encode_tlog_header(0, file_salt)).map_err(storage_io)?;
             sync_file_meta(&f, self.full_fsync).map_err(storage_io)?;
             sync_dir(&self.dir).map_err(storage_io)?;
             self.meta
@@ -1040,6 +1110,7 @@ impl TcLog {
                 begin_lsn: 0,
                 end_lsn: 0,
                 valid_bytes: TLOG_HEADER_SIZE as u64,
+                file_salt,
                 path: seg_path,
             });
             self.active_file = Some(f);
@@ -1122,7 +1193,12 @@ impl TcLog {
     pub(crate) fn append_epoch(&mut self, target_lsn: u64, ops: &[ShardWriteOp]) -> io::Result<()> {
         debug_assert!(self.meta_persisted);
         debug_assert_eq!(target_lsn, self.current_lsn + 1);
-        encode_epoch_frame(&mut self.encode_buf, target_lsn, ops)?;
+        let active_salt = self
+            .active_segment
+            .as_ref()
+            .expect("TC redo log must have active segment")
+            .file_salt;
+        encode_epoch_frame(&mut self.encode_buf, target_lsn, active_salt, ops)?;
 
         let file = self
             .active_file
@@ -1149,11 +1225,12 @@ impl TcLog {
     }
 
     fn roll_segment(&mut self, begin_lsn: u64) -> io::Result<()> {
+        let file_salt = generate_file_salt()?;
         let new_path = self.dir.join(tlog_filename(begin_lsn));
         let mut opts = OpenOptions::new();
         opts.create_new(true).read(true).write(true);
         let mut new_file = open_opts_checked(&opts, &new_path)?;
-        write_all_checked(&mut new_file, &encode_tlog_header(begin_lsn))?;
+        write_all_checked(&mut new_file, &encode_tlog_header(begin_lsn, file_salt))?;
         sync_file_meta(&new_file, self.full_fsync)?;
         sync_dir(&self.dir)?;
 
@@ -1166,6 +1243,7 @@ impl TcLog {
             begin_lsn,
             end_lsn: begin_lsn,
             valid_bytes: TLOG_HEADER_SIZE as u64,
+            file_salt,
             path: new_path,
         });
         Ok(())
@@ -1498,7 +1576,7 @@ mod tests {
 
         let res = TcLog::open(&dir, &cfg, 64 * 1024, false);
         assert!(
-            matches!(res, Err(TxError::Storage(ramdb::Error::Corruption(_)))),
+            matches!(res, Err(TxError::Storage(ramdb::Error::Corruption { .. }))),
             "expected fatal Corruption on interior damage"
         );
         // File length must remain untouched on disk.
@@ -1515,7 +1593,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // Simulate crash after writing empty 0.tlog header and before creating TC_META.
-        fs::write(dir.join("0.tlog"), encode_tlog_header(0)).unwrap();
+        fs::write(dir.join("0.tlog"), encode_tlog_header(0, 0x1234)).unwrap();
 
         let mut log = TcLog::open(&dir, &cfg, 4096, false).unwrap();
         assert_eq!(log.current_lsn(), 0);
@@ -1534,7 +1612,7 @@ mod tests {
         fs::remove_file(dir.join(TC_META_NAME)).unwrap();
         assert!(matches!(
             TcLog::open(&dir, &cfg, 4096, false),
-            Err(TxError::Storage(ramdb::Error::Corruption(_)))
+            Err(TxError::Storage(ramdb::Error::Corruption { .. }))
         ));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2101,5 +2179,109 @@ mod tests {
             err_id.contains("tc_id changed"),
             "unexpected error: {err_id}"
         );
+    }
+
+    #[test]
+    fn tc_log_forged_frame_in_value_does_not_block_torn_tail_recovery() {
+        let _io = io_test_lock();
+        let cfg = test_cluster_cfg();
+        let dir = TempDirGuard(temp_log_dir("forged-frame"));
+
+        let mut forged_val = Vec::new();
+        for guessed_salt in [0u64, 1, 0xCAFE_BABE_DEAD_BEEF] {
+            let mut f = Vec::new();
+            encode_epoch_frame(&mut f, u64::MAX, guessed_salt, &[]).unwrap();
+            forged_val.extend_from_slice(&f);
+        }
+
+        let lsn1_end;
+        {
+            let mut log = TcLog::open(&dir.0, &cfg, 1 << 20, false).unwrap();
+            log.finalize_after_fence().unwrap();
+            log.append_epoch(1, &epoch_ops(1)).unwrap();
+            lsn1_end = fs::metadata(dir.0.join("0.tlog")).unwrap().len() as usize;
+            let ops2 = vec![ShardWriteOp::Put {
+                key: b"attacker".to_vec(),
+                value: forged_val,
+            }];
+            log.append_epoch(2, &ops2).unwrap();
+        }
+
+        // Zero epoch 2's frame header (simulating a torn tail whose payload contains forged
+        // TCEP frames). Recovery must truncate back to LSN 1 instead of returning Corruption.
+        let tlog = dir.0.join("0.tlog");
+        let mut raw = fs::read(&tlog).unwrap();
+        assert!(raw.len() > lsn1_end + FRAME_HEADER_SIZE);
+        raw[lsn1_end..lsn1_end + FRAME_HEADER_SIZE].fill(0);
+        fs::write(&tlog, &raw).unwrap();
+
+        let mut reopened = TcLog::open(&dir.0, &cfg, 1 << 20, false).unwrap();
+        assert_eq!(reopened.current_lsn(), 1);
+        assert_eq!(
+            reopened.torn_tail_reason,
+            Some(TornTailReason::CorruptZeroHeaderTail)
+        );
+        reopened.finalize_after_fence().unwrap();
+        assert_eq!(fs::metadata(&tlog).unwrap().len() as usize, lsn1_end);
+    }
+
+    #[test]
+    fn tc_log_rejects_unsupported_v1_header_in_primary_and_rollover_segments() {
+        let _io = io_test_lock();
+        let cfg = test_cluster_cfg();
+
+        // 1. Primary 24-byte v1 `0.tlog` must fail with UnsupportedVersion { found: 1 }.
+        {
+            let dir = TempDirGuard(temp_log_dir("v1-primary"));
+            {
+                let mut log = TcLog::open(&dir.0, &cfg, 1 << 20, false).unwrap();
+                log.finalize_after_fence().unwrap();
+            }
+            let mut v1_hdr = [0u8; 24];
+            v1_hdr[0..8].copy_from_slice(&TLOG_MAGIC);
+            v1_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+            fs::write(dir.0.join("0.tlog"), v1_hdr).unwrap();
+
+            let err = TcLog::open(&dir.0, &cfg, 1 << 20, false)
+                .err()
+                .expect("v1 primary tlog must fail");
+            assert!(
+                matches!(
+                    err,
+                    TxError::Storage(ramdb::Error::UnsupportedVersion { found: 1 })
+                ),
+                "expected UnsupportedVersion(1), got {err:?}"
+            );
+        }
+
+        // 2. Trailing 24-byte v1 rollover `1.tlog` must NOT be treated as a torn rollover.
+        {
+            let dir = TempDirGuard(temp_log_dir("v1-rollover"));
+            {
+                let mut log = TcLog::open(&dir.0, &cfg, 1 << 20, false).unwrap();
+                log.finalize_after_fence().unwrap();
+                log.append_epoch(1, &epoch_ops(1)).unwrap();
+            }
+            let mut v1_hdr = [0u8; 24];
+            v1_hdr[0..8].copy_from_slice(&TLOG_MAGIC);
+            v1_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+            v1_hdr[12..20].copy_from_slice(&1u64.to_le_bytes());
+            fs::write(dir.0.join("1.tlog"), v1_hdr).unwrap();
+
+            let err = TcLog::open(&dir.0, &cfg, 1 << 20, false)
+                .err()
+                .expect("v1 trailing rollover tlog must fail");
+            assert!(
+                matches!(
+                    err,
+                    TxError::Storage(ramdb::Error::UnsupportedVersion { found: 1 })
+                ),
+                "expected UnsupportedVersion(1), got {err:?}"
+            );
+            assert!(
+                dir.0.join("1.tlog").exists(),
+                "unsupported-version rollover file must not be deleted"
+            );
+        }
     }
 }

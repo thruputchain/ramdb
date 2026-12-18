@@ -548,17 +548,23 @@ fn build_recovery_fixtures(
     let torn_tail = TempDirGuard(fresh_sim_dir("fault-sweep-torn-tail"));
     copy_dir_files(&clean.0, &torn_tail.0);
     {
-        let mut f = OpenOptions::new()
-            .append(true)
-            .open(torn_tail.0.join("4.log"))
-            .unwrap();
+        let wal_path = torn_tail.0.join("4.log");
+        let raw_wal = fs::read(&wal_path).unwrap();
+        let file_salt = FileHeader::decode(
+            raw_wal[..crate::format::FILE_HEADER_SIZE]
+                .try_into()
+                .unwrap(),
+        )
+        .unwrap()
+        .file_salt;
+        let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
         let payload = b"uncommitted-chunk-payload";
         let hdr = FrameHeader {
             kind: FrameKind::DataChunk,
             payload_len: payload.len() as u32,
             payload_crc: crate::crc32c::crc32c(payload),
         }
-        .encode();
+        .encode(file_salt);
         f.write_all(&hdr).unwrap();
         f.write_all(payload).unwrap();
         // Partial next Commit frame header (7 bytes, payload_len = COMMIT_PAYLOAD_SIZE).
@@ -598,6 +604,7 @@ fn build_recovery_fixtures(
     let rollover_hdr = FileHeader {
         kind: FileKind::Wal,
         begin_lsn: 5,
+        file_salt: 0x0102_0304_0506_0708,
     }
     .encode();
     fs::write(torn_rollover.0.join("5.log"), &rollover_hdr[..10]).unwrap();

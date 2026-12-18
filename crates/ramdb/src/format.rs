@@ -1,19 +1,20 @@
-//! Versioned on-disk binary format (v1) for WAL and Snapshot files.
+//! Versioned on-disk binary format (v2) for WAL and Snapshot files.
 //!
 //! ```text
-//! FileHeader (24 bytes):
-//!   [0..8]   magic = b"RAMDB\0\x01\0" (6-byte tag + u16 LE version 1)
+//! FileHeader (32 bytes):
+//!   [0..8]   magic = b"RAMDB\0\x02\0" (6-byte tag + u16 LE version 2)
 //!   [8]      file_kind (1 = WAL, 2 = Snapshot)
 //!   [9..12]  reserved ([0, 0, 0])
 //!   [12..20] begin_lsn (u64 LE; WAL: starting LSN == filename, Snapshot: 0)
-//!   [20..24] header_crc (u32 LE CRC32C of bytes 0..20)
+//!   [20..28] file_salt (u64 LE; per-file OS-random salt binding frame/commit CRCs)
+//!   [28..32] header_crc (u32 LE CRC32C of bytes 0..28)
 //!
 //! FrameHeader (16 bytes, repeated):
 //!   [0]      frame_kind (1 = DataChunk, 2 = Commit)
 //!   [1..4]   reserved ([0, 0, 0])
 //!   [4..8]   payload_len (u32 LE)
-//!   [8..12]  payload_crc (u32 LE CRC32C of payload)
-//!   [12..16] header_crc (u32 LE CRC32C of bytes 0..12)
+//!   [8..12]  payload_crc (u32 LE; DataChunk: CRC32C(payload), Commit: CRC32C_append(salt_hi, payload))
+//!   [12..16] header_crc (u32 LE CRC32C_append(salt_lo, bytes 0..12))
 //!
 //! DataChunk payload: exact sequence of packed records (no padding):
 //!   [0]      record_kind (1 = Put, 2 = Remove)
@@ -28,13 +29,17 @@
 //!   [12..16] chunks_crc (u32 LE CRC32C over LE u32 payload_crcs of all chunks in commit)
 //! ```
 
-use crate::crc32c::crc32c;
+use crate::crc32c::{crc32c, crc32c_append};
 use crate::error::{Error, Result};
 
-/// 8-byte file magic (`b"RAMDB\0"` + little-endian format version `1`).
-pub const FILE_MAGIC: [u8; 8] = *b"RAMDB\0\x01\0";
+/// 6-byte magic prefix shared across format versions (`b"RAMDB\0"`).
+pub const FILE_MAGIC_PREFIX: [u8; 6] = *b"RAMDB\0";
+/// Current on-disk WAL and snapshot format version.
+pub const FORMAT_VERSION: u16 = 2;
+/// 8-byte file magic (`b"RAMDB\0"` + little-endian [`FORMAT_VERSION`]).
+pub const FILE_MAGIC: [u8; 8] = *b"RAMDB\0\x02\0";
 /// Byte length of an encoded [`FileHeader`].
-pub const FILE_HEADER_SIZE: usize = 24;
+pub const FILE_HEADER_SIZE: usize = 32;
 /// Byte length of an encoded [`FrameHeader`].
 pub const FRAME_HEADER_SIZE: usize = 16;
 /// Byte length of a packed record header inside a data chunk.
@@ -109,16 +114,57 @@ impl RecordKind {
     }
 }
 
-/// 24-byte checksummed header at the start of every WAL and snapshot file.
+/// Generate a fresh OS-random per-file salt for [`FileHeader::file_salt`].
+pub fn random_file_salt() -> Result<u64> {
+    crate::os::random_u64()
+}
+
+/// Compute the salted CRC32C over bytes `0..12` of a [`FrameHeader`] using the low 32 bits
+/// of `file_salt`.
+#[inline]
+pub fn frame_header_crc(prefix: &[u8; 12], file_salt: u64) -> u32 {
+    crc32c_append(file_salt as u32, prefix)
+}
+
+/// Compute the salted CRC32C over a 16-byte [`CommitPayload`] using the high 32 bits of
+/// `file_salt`.
+///
+/// Mixing independent 32-bit halves of the per-file random `file_salt` into the Commit
+/// header CRC and payload CRC gives 64 bits of unforgeability against attacker-controlled
+/// `DataChunk` value bytes.
+#[inline]
+pub fn commit_payload_crc(payload: &[u8; COMMIT_PAYLOAD_SIZE], file_salt: u64) -> u32 {
+    crc32c_append((file_salt >> 32) as u32, payload)
+}
+
+/// 32-byte checksummed header at the start of every WAL and snapshot file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileHeader {
     /// File type (`Wal` or `Snapshot`).
     pub kind: FileKind,
     /// Starting LSN of a WAL file (matching its filename) or `0` for a snapshot.
     pub begin_lsn: u64,
+    /// Per-file OS-random salt mixed into frame header and commit payload CRCs.
+    pub file_salt: u64,
 }
 
 impl FileHeader {
+    /// Validate the 8-byte magic + format version prefix.
+    ///
+    /// Returns [`Error::UnsupportedVersion`] when the 6-byte magic tag matches `b"RAMDB\0"`
+    /// but the 16-bit version differs from [`FORMAT_VERSION`], and [`Error::Corruption`] when
+    /// the magic tag itself does not match.
+    pub fn check_magic_and_version(prefix: &[u8; 8]) -> Result<()> {
+        if prefix[0..6] != FILE_MAGIC_PREFIX {
+            return Err(Error::corruption("invalid file magic"));
+        }
+        let found = u16::from_le_bytes([prefix[6], prefix[7]]);
+        if found != FORMAT_VERSION {
+            return Err(Error::UnsupportedVersion { found });
+        }
+        Ok(())
+    }
+
     /// Encode this header with its trailing CRC32C checksum.
     pub fn encode(&self) -> [u8; FILE_HEADER_SIZE] {
         let mut buf = [0u8; FILE_HEADER_SIZE];
@@ -126,32 +172,34 @@ impl FileHeader {
         buf[8] = self.kind as u8;
         // bytes 9..12 stay 0 (reserved)
         buf[12..20].copy_from_slice(&self.begin_lsn.to_le_bytes());
-        let crc = crc32c(&buf[0..20]);
-        buf[20..24].copy_from_slice(&crc.to_le_bytes());
+        buf[20..28].copy_from_slice(&self.file_salt.to_le_bytes());
+        let crc = crc32c(&buf[0..28]);
+        buf[28..32].copy_from_slice(&crc.to_le_bytes());
         buf
     }
 
-    /// Decode and verify magic, reserved bytes, and header CRC32C.
+    /// Decode and verify magic, format version, reserved bytes, and header CRC32C.
     pub fn decode(buf: &[u8; FILE_HEADER_SIZE]) -> Result<Self> {
-        if buf[0..8] != FILE_MAGIC {
-            return Err(Error::corruption(
-                "invalid file magic or unsupported format version",
-            ));
-        }
+        Self::check_magic_and_version(buf[0..8].try_into().unwrap())?;
         let kind = FileKind::from_u8(buf[8])
             .ok_or_else(|| Error::corruption(format!("invalid file kind: {}", buf[8])))?;
         if buf[9..12] != [0, 0, 0] {
             return Err(Error::corruption("non-zero reserved bytes in file header"));
         }
-        let expected_crc = u32::from_le_bytes(buf[20..24].try_into().unwrap());
-        let actual_crc = crc32c(&buf[0..20]);
+        let expected_crc = u32::from_le_bytes(buf[28..32].try_into().unwrap());
+        let actual_crc = crc32c(&buf[0..28]);
         if expected_crc != actual_crc {
             return Err(Error::corruption(format!(
                 "file header CRC mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
             )));
         }
         let begin_lsn = u64::from_le_bytes(buf[12..20].try_into().unwrap());
-        Ok(Self { kind, begin_lsn })
+        let file_salt = u64::from_le_bytes(buf[20..28].try_into().unwrap());
+        Ok(Self {
+            kind,
+            begin_lsn,
+            file_salt,
+        })
     }
 }
 
@@ -162,27 +210,28 @@ pub struct FrameHeader {
     pub kind: FrameKind,
     /// Byte length of the payload immediately following this header.
     pub payload_len: u32,
-    /// CRC32C checksum of the payload bytes.
+    /// CRC32C checksum of the payload bytes (unsalted for `DataChunk`, salted with
+    /// `file_salt >> 32` via [`commit_payload_crc`] for `Commit`).
     pub payload_crc: u32,
 }
 
 impl FrameHeader {
-    /// Encode this frame header with its own CRC32C checksum over bytes `0..12`.
-    pub fn encode(&self) -> [u8; FRAME_HEADER_SIZE] {
+    /// Encode this frame header with its salted CRC32C checksum over bytes `0..12`.
+    pub fn encode(&self, file_salt: u64) -> [u8; FRAME_HEADER_SIZE] {
         let mut buf = [0u8; FRAME_HEADER_SIZE];
         buf[0] = self.kind as u8;
         // bytes 1..4 stay 0 (reserved)
         buf[4..8].copy_from_slice(&self.payload_len.to_le_bytes());
         buf[8..12].copy_from_slice(&self.payload_crc.to_le_bytes());
-        let hcrc = crc32c(&buf[0..12]);
+        let hcrc = frame_header_crc(buf[0..12].try_into().unwrap(), file_salt);
         buf[12..16].copy_from_slice(&hcrc.to_le_bytes());
         buf
     }
 
-    /// Decode and verify the header CRC32C, reserved bytes, and payload length bounds.
-    pub fn decode(buf: &[u8; FRAME_HEADER_SIZE]) -> Result<Self> {
+    /// Decode and verify the salted header CRC32C, reserved bytes, and payload length bounds.
+    pub fn decode(buf: &[u8; FRAME_HEADER_SIZE], file_salt: u64) -> Result<Self> {
         let expected_hcrc = u32::from_le_bytes(buf[12..16].try_into().unwrap());
-        let actual_hcrc = crc32c(&buf[0..12]);
+        let actual_hcrc = frame_header_crc(buf[0..12].try_into().unwrap(), file_salt);
         if expected_hcrc != actual_hcrc {
             return Err(Error::corruption(format!(
                 "frame header CRC mismatch: expected {expected_hcrc:#010x}, got {actual_hcrc:#010x}"
@@ -249,15 +298,15 @@ impl CommitPayload {
         }
     }
 
-    /// Encode a complete Commit frame (16-byte header + 16-byte payload = 32 bytes).
-    pub fn encode_frame(&self) -> [u8; FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE] {
+    /// Encode a complete Commit frame (16-byte salted header + 16-byte payload = 32 bytes).
+    pub fn encode_frame(&self, file_salt: u64) -> [u8; FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE] {
         let payload = self.encode();
         let hdr = FrameHeader {
             kind: FrameKind::Commit,
             payload_len: COMMIT_PAYLOAD_SIZE as u32,
-            payload_crc: crc32c(&payload),
+            payload_crc: commit_payload_crc(&payload, file_salt),
         }
-        .encode();
+        .encode(file_salt);
         let mut out = [0u8; FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE];
         out[..FRAME_HEADER_SIZE].copy_from_slice(&hdr);
         out[FRAME_HEADER_SIZE..].copy_from_slice(&payload);
@@ -507,6 +556,7 @@ mod tests {
         let hdr = FileHeader {
             kind: FileKind::Wal,
             begin_lsn: 42,
+            file_salt: 0x0123_4567_89AB_CDEF,
         };
         let mut raw = hdr.encode();
         assert_eq!(FileHeader::decode(&raw).unwrap(), hdr);
@@ -515,25 +565,53 @@ mod tests {
         raw[12] ^= 1;
         assert!(matches!(
             FileHeader::decode(&raw),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
+        ));
+
+        // Flip 1 bit in file_salt -> header CRC catches it.
+        let mut raw_salt = hdr.encode();
+        raw_salt[20] ^= 1;
+        assert!(matches!(
+            FileHeader::decode(&raw_salt),
+            Err(Error::Corruption { .. })
+        ));
+
+        // Valid magic prefix with unsupported version (v1 or v99) -> UnsupportedVersion.
+        let mut raw_v1 = hdr.encode();
+        raw_v1[6..8].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            FileHeader::decode(&raw_v1),
+            Err(Error::UnsupportedVersion { found: 1 })
+        ));
+        raw_v1[6..8].copy_from_slice(&99u16.to_le_bytes());
+        assert!(matches!(
+            FileHeader::decode(&raw_v1),
+            Err(Error::UnsupportedVersion { found: 99 })
         ));
     }
 
     #[test]
-    fn frame_header_catches_length_bitflip() {
+    fn frame_header_catches_length_bitflip_and_wrong_salt() {
+        let salt = 0xCAFE_BABE_1234_5678u64;
         let hdr = FrameHeader {
             kind: FrameKind::DataChunk,
             payload_len: 128,
             payload_crc: 0xDEAD_BEEF,
         };
-        let mut raw = hdr.encode();
-        assert_eq!(FrameHeader::decode(&raw).unwrap(), hdr);
+        let mut raw = hdr.encode(salt);
+        assert_eq!(FrameHeader::decode(&raw, salt).unwrap(), hdr);
+
+        // Wrong salt -> header CRC rejects immediately.
+        assert!(matches!(
+            FrameHeader::decode(&raw, salt ^ 1),
+            Err(Error::Corruption { .. })
+        ));
 
         // Flip 1 bit in payload_len -> header CRC rejects immediately.
         raw[5] ^= 1;
         assert!(matches!(
-            FrameHeader::decode(&raw),
-            Err(Error::Corruption(_))
+            FrameHeader::decode(&raw, salt),
+            Err(Error::Corruption { .. })
         ));
     }
 
@@ -583,7 +661,7 @@ mod tests {
         // Snapshot chunks reject removes.
         assert!(matches!(
             decode_chunk_records(&buf, DEFAULT_MAX_ITEM_BYTES, false, |_| Ok(())),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
 
         // Empty key fails item_fits and decode.
@@ -592,7 +670,7 @@ mod tests {
         bad.extend_from_slice(&[RecordKind::Put as u8, 0, 0, 0, 0, 0, 0, 0]);
         assert!(matches!(
             decode_chunk_records(&bad, DEFAULT_MAX_ITEM_BYTES, true, |_| Ok(())),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 
@@ -607,9 +685,11 @@ mod tests {
             z ^ (z >> 31)
         };
 
+        let salt = 0xF00D_FACE_9876_5432u64;
         let valid_fhdr = FileHeader {
             kind: FileKind::Wal,
             begin_lsn: 7,
+            file_salt: salt,
         }
         .encode();
         let valid_frame = FrameHeader {
@@ -617,13 +697,13 @@ mod tests {
             payload_len: 32,
             payload_crc: 0x1234_5678,
         }
-        .encode();
+        .encode(salt);
         let valid_commit = CommitPayload {
             lsn: 9,
             chunk_count: 2,
             chunks_crc: 0xAABB_CCDD,
         }
-        .encode_frame();
+        .encode_frame(salt);
         let mut valid_chunk = Vec::new();
         encode_put(&mut valid_chunk, 1, b"alpha", b"beta");
         encode_remove(&mut valid_chunk, b"gamma");
@@ -664,7 +744,7 @@ mod tests {
             }
             if buf.len() >= FRAME_HEADER_SIZE {
                 let raw: [u8; FRAME_HEADER_SIZE] = buf[..FRAME_HEADER_SIZE].try_into().unwrap();
-                let _ = FrameHeader::decode(&raw);
+                let _ = FrameHeader::decode(&raw, salt);
             }
             if buf.len() >= COMMIT_PAYLOAD_SIZE {
                 let raw: [u8; COMMIT_PAYLOAD_SIZE] = buf[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();

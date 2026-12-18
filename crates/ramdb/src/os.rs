@@ -366,12 +366,10 @@ fn write_all_vectored_limited(
     Ok(())
 }
 
-/// Returns two OS-random `u64` words for keying SipHash.
-pub fn random_u64_pair() -> Result<(u64, u64)> {
-    let mut bytes = [0u8; 16];
+fn fill_random_bytes(bytes: &mut [u8]) -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
     {
-        // SAFETY: `bytes` is a valid writable 16-byte buffer.
+        // SAFETY: `bytes` is a valid writable byte buffer of length `bytes.len()`.
         unsafe {
             libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len());
         }
@@ -407,11 +405,25 @@ pub fn random_u64_pair() -> Result<(u64, u64)> {
     {
         let mut f = File::open("/dev/urandom")?;
         use std::io::Read;
-        f.read_exact(&mut bytes)?;
+        f.read_exact(bytes)?;
     }
+    Ok(())
+}
+
+/// Returns two OS-random `u64` words for keying SipHash.
+pub fn random_u64_pair() -> Result<(u64, u64)> {
+    let mut bytes = [0u8; 16];
+    fill_random_bytes(&mut bytes)?;
     let k0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
     let k1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
     Ok((k0, k1))
+}
+
+/// Returns one OS-random `u64` for per-file WAL/snapshot header salting.
+pub fn random_u64() -> Result<u64> {
+    let mut bytes = [0u8; 8];
+    fill_random_bytes(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 #[cfg(test)]

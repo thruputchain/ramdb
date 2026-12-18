@@ -59,6 +59,7 @@ pub struct SnapshotWriter {
     tmp_path: PathBuf,
     final_path: PathBuf,
     file: fs::File,
+    file_salt: u64,
     end_lsn: u64,
     max_item_bytes: usize,
     full_fsync: bool,
@@ -143,6 +144,7 @@ impl SnapshotWriter {
         exclusive_tmp: bool,
         lock: Option<DirLock>,
     ) -> Result<Self> {
+        let file_salt = crate::os::random_u64()?;
         let tmp_path = dir.join(DbFileName::snapshot_tmp_name(end_lsn));
         let final_path = dir.join(DbFileName::snapshot_name(end_lsn));
 
@@ -162,6 +164,7 @@ impl SnapshotWriter {
         let hdr = FileHeader {
             kind: FileKind::Snapshot,
             begin_lsn: 0,
+            file_salt,
         }
         .encode();
         if let Err(e) = write_all_vectored(&file, &[&hdr]) {
@@ -175,6 +178,7 @@ impl SnapshotWriter {
             tmp_path,
             final_path,
             file,
+            file_salt,
             end_lsn,
             max_item_bytes,
             full_fsync,
@@ -299,7 +303,7 @@ impl SnapshotWriter {
             chunk_count,
             chunks_crc: crc32c(&crc_bytes),
         }
-        .encode_frame();
+        .encode_frame(self.file_salt);
 
         if let Err(e) = write_all_vectored(&self.file, &[&commit_frame]) {
             self.poisoned = true;
@@ -335,7 +339,7 @@ impl SnapshotWriter {
             payload_len: self.chunk_buf.len() as u32,
             payload_crc,
         }
-        .encode();
+        .encode(self.file_salt);
         if let Err(e) = write_all_vectored(&self.file, &[&fhdr, &self.chunk_buf]) {
             self.poisoned = true;
             return Err(Error::Io(e));

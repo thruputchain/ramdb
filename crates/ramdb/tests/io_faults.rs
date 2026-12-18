@@ -236,11 +236,12 @@ fn torn_wal_frame_headers_and_rollover_file_header_recover_at_every_byte() {
         );
     }
 
-    // 2. Exhaustively truncate a freshly rolled `1.log` FileHeader at every byte 1..23
+    // 2. Exhaustively truncate a freshly rolled `1.log` FileHeader at every byte 1..31
     //    and verify clean recovery to LSN 1.
     let valid_rollover_hdr = FileHeader {
         kind: FileKind::Wal,
         begin_lsn: 1,
+        file_salt: 0x1234_5678_9ABC_DEF0,
     }
     .encode();
     for cut in 1..FILE_HEADER_SIZE {
@@ -271,7 +272,7 @@ fn torn_wal_frame_headers_and_rollover_file_header_recover_at_every_byte() {
     fs::write(bad_dir.path().join("1.log"), b"NOTRAMDB").unwrap();
     assert!(matches!(
         Database::open(bad_dir.path(), fault_cfg()),
-        Err(Error::Corruption(_))
+        Err(Error::Corruption { .. })
     ));
 
     // 4. A 5-byte Commit header with an impossible payload_len low byte (0xFF != 16) past
@@ -282,7 +283,7 @@ fn torn_wal_frame_headers_and_rollover_file_header_recover_at_every_byte() {
     fs::write(bad_commit_dir.path().join("0.log"), &bad_wal).unwrap();
     assert!(matches!(
         Database::verify(bad_commit_dir.path()),
-        Err(Error::Corruption(_))
+        Err(Error::Corruption { .. })
     ));
     let recovered = Database::open(bad_commit_dir.path(), fault_cfg()).unwrap();
     assert_eq!(recovered.stats().current_lsn, 1);

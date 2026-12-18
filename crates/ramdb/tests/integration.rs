@@ -273,7 +273,7 @@ fn recovery_zero_tail_vs_interior_zeros_vs_garbage_vs_length_bitflip() {
         drop(f);
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         let db = Database::open(dir.path(), test_cfg()).unwrap();
         assert_eq!(db.stats().current_lsn, 2);
@@ -290,7 +290,7 @@ fn recovery_zero_tail_vs_interior_zeros_vs_garbage_vs_length_bitflip() {
         drop(f);
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         let db = Database::open(dir.path(), test_cfg()).unwrap();
         assert_eq!(db.stats().current_lsn, 2);
@@ -308,7 +308,7 @@ fn recovery_zero_tail_vs_interior_zeros_vs_garbage_vs_length_bitflip() {
         fs::write(&log, &bytes).unwrap();
         assert!(matches!(
             Database::open(dir.path(), test_cfg()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 
@@ -317,12 +317,13 @@ fn recovery_zero_tail_vs_interior_zeros_vs_garbage_vs_length_bitflip() {
         let dir = make_db("partial_chunk");
         let log = dir.path().join("0.log");
         let orig_len = fs::metadata(&log).unwrap().len();
+        let salt = read_file_salt(&log);
         let hdr = FrameHeader {
             kind: FrameKind::DataChunk,
             payload_len: 100,
             payload_crc: 0x1234_5678,
         }
-        .encode();
+        .encode(salt);
         let mut f = OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(&hdr).unwrap();
         f.write_all(&[0x11u8; 40]).unwrap(); // cut off mid-payload
@@ -332,6 +333,13 @@ fn recovery_zero_tail_vs_interior_zeros_vs_garbage_vs_length_bitflip() {
         assert_eq!(db.stats().current_lsn, 2);
         assert_eq!(fs::metadata(&log).unwrap().len(), orig_len);
     }
+}
+
+fn read_file_salt(path: &std::path::Path) -> u64 {
+    let raw = fs::read(path).unwrap();
+    FileHeader::decode(raw[..FILE_HEADER_SIZE].try_into().unwrap())
+        .unwrap()
+        .file_salt
 }
 
 #[test]
@@ -357,10 +365,12 @@ fn recovery_rejects_bad_snapshot_commit_and_non_canonical_aliases() {
         .truncate(true)
         .open(&zero_snap)
         .unwrap();
+    let zero_salt = 0x1122_3344_5566_7788u64;
     f.write_all(
         &FileHeader {
             kind: FileKind::Snapshot,
             begin_lsn: 0,
+            file_salt: zero_salt,
         }
         .encode(),
     )
@@ -371,20 +381,23 @@ fn recovery_rejects_bad_snapshot_commit_and_non_canonical_aliases() {
             chunk_count: 0,
             chunks_crc: 0,
         }
-        .encode_frame(),
+        .encode_frame(zero_salt),
     )
     .unwrap();
     drop(f);
     // Open at LSN 0 selects 0.snap and must reject it.
     assert!(matches!(
         Database::open_at_lsn(dir.path(), 0, test_cfg()),
-        Err(Error::Corruption(_))
+        Err(Error::Corruption { .. })
     ));
     fs::remove_file(&zero_snap).unwrap();
 
     // Corrupt commit LSN inside 1.snap (rewrite commit frame with lsn=99, valid CRCs).
     let snap_path = dir.path().join("1.snap");
     let mut data = fs::read(&snap_path).unwrap();
+    let snap_salt = FileHeader::decode(data[..FILE_HEADER_SIZE].try_into().unwrap())
+        .unwrap()
+        .file_salt;
     let commit_off = data.len() - (FRAME_HEADER_SIZE + 16);
     let orig_commit =
         CommitPayload::decode(data[commit_off + FRAME_HEADER_SIZE..].try_into().unwrap());
@@ -393,13 +406,13 @@ fn recovery_rejects_bad_snapshot_commit_and_non_canonical_aliases() {
         chunk_count: orig_commit.chunk_count,
         chunks_crc: orig_commit.chunks_crc,
     }
-    .encode_frame();
+    .encode_frame(snap_salt);
     data[commit_off..].copy_from_slice(&bad_commit);
     fs::write(&snap_path, &data).unwrap();
 
     assert!(matches!(
         Database::verify(dir.path()),
-        Err(Error::Corruption(_))
+        Err(Error::Corruption { .. })
     ));
 }
 
@@ -615,11 +628,11 @@ fn recovery_rejects_missing_middle_wal_and_duplicate_commit() {
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::open(dir.path(), cfg),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 
@@ -633,6 +646,7 @@ fn recovery_rejects_missing_middle_wal_and_duplicate_commit() {
 
         // Append a second Commit frame with lsn = 0 (duplicate!).
         let log = dir.path().join("0.log");
+        let salt = read_file_salt(&log);
         let mut f = OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(
             &CommitPayload {
@@ -640,18 +654,18 @@ fn recovery_rejects_missing_middle_wal_and_duplicate_commit() {
                 chunk_count: 0,
                 chunks_crc: 0,
             }
-            .encode_frame(),
+            .encode_frame(salt),
         )
         .unwrap();
         drop(f);
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::open(dir.path(), test_cfg()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 }
@@ -1425,11 +1439,11 @@ fn parallel_recovery_preserves_exact_key_order_and_rejects_mid_wave_corruption()
     fs::write(&wal_path, &bytes).unwrap();
     assert!(matches!(
         Database::verify_with_config(dir.path(), &cfg),
-        Err(Error::Corruption(_))
+        Err(Error::Corruption { .. })
     ));
     assert!(matches!(
         Database::open(dir.path(), cfg),
-        Err(Error::Corruption(_))
+        Err(Error::Corruption { .. })
     ));
 }
 
@@ -1447,12 +1461,13 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
         let log = dir.path().join("0.log");
         let orig_len = fs::metadata(&log).unwrap().len();
+        let salt = read_file_salt(&log);
         let hdr = FrameHeader {
             kind: FrameKind::DataChunk,
             payload_len: 128,
             payload_crc: 0xDEAD_BEEF, // CRC of real unsynced payload, but pages landed as zeros!
         }
-        .encode();
+        .encode(salt);
         let mut f = OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(&hdr).unwrap();
         f.write_all(&[0u8; 128]).unwrap();
@@ -1462,7 +1477,7 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         // open() recovers LSN 2, truncates torn write-ahead chunk, and surfaces stats().
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         let rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
         assert_eq!(
@@ -1521,12 +1536,13 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         drop(db);
 
         let log = dir.path().join("0.log");
+        let salt = read_file_salt(&log);
         let mut commit_frame = CommitPayload {
             lsn: 2,
             chunk_count: 0,
             chunks_crc: 0,
         }
-        .encode_frame();
+        .encode_frame(salt);
         // Flip a byte inside the commit payload so payload_crc fails (sector-split commit).
         commit_frame[FRAME_HEADER_SIZE + 3] ^= 0xFF;
         let mut f = OpenOptions::new().append(true).open(&log).unwrap();
@@ -1535,7 +1551,7 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         // open_truncate(1) must stop at LSN 0 (lsn == target - 1) and succeed cleanly!
         let db = Database::open_truncate(dir.path(), 1, test_cfg()).unwrap();
@@ -1569,7 +1585,7 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         let rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
         assert_eq!(
@@ -1626,11 +1642,11 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::verify_recoverable(dir.path(), &cfg),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 
@@ -1658,17 +1674,17 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::verify_recoverable(dir.path(), &cfg),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         // Database::open must ALSO reject snapshot-covered corruption rather than silently
         // truncating 0.log below 2.snap and leaving a permanent WAL gap.
         assert!(matches!(
             Database::open(dir.path(), cfg.clone()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 
@@ -1691,17 +1707,18 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         let hdr = FileHeader {
             kind: FileKind::Wal,
             begin_lsn: 1,
+            file_salt: 0xAAAA_BBBB_CCCC_DDDD,
         }
         .encode();
         fs::write(dir.path().join("1.log"), hdr).unwrap();
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::verify_recoverable(dir.path(), &cfg),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 
@@ -1729,19 +1746,19 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::verify_recoverable(dir.path(), &cfg),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::open_at_lsn(dir.path(), 2, cfg.clone()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::open_truncate(dir.path(), 2, cfg.clone()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 
@@ -1826,11 +1843,11 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         fs::write(&s1_path, &corrupt_s1).unwrap();
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::verify_recoverable(dir.path(), &cfg),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         {
             let open_with_corrupt_s1 = Database::open(dir.path(), cfg.clone()).unwrap();
@@ -1889,7 +1906,7 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         let rep = Database::verify_recoverable(dir.path(), &cfg).unwrap();
         assert_eq!(rep.loaded_lsn, 1);
@@ -1935,11 +1952,11 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
         assert!(matches!(
             Database::verify_recoverable(dir.path(), &cfg),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
         assert!(matches!(
             Database::open(dir.path(), cfg),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 }
@@ -1997,7 +2014,7 @@ fn verify_accepts_large_custom_max_item_bytes_cleans_tmp_and_catches_below_snap_
         fs::remove_file(dir.path().join("2.log")).unwrap();
         assert!(matches!(
             Database::verify(dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 }
@@ -2292,7 +2309,7 @@ fn tagged_point_reads_writes_visibility_boundaries_and_bitflip_verify() {
 
         // Flip the 1-byte record tag inside the WAL (`0.log`) -> strict verify() rejects.
         // Record layout inside first DataChunk:
-        //   FileHeader (24) + FrameHeader (16) + record_kind (1) + tag (1) -> byte offset 41.
+        //   FileHeader (32) + FrameHeader (16) + record_kind (1) + tag (1) -> byte offset 49.
         let wal_flip_dir = TempDir::new("tagged-wal-bitflip");
         let mut wal_bytes = wal_orig_bytes;
         let tag_off = FILE_HEADER_SIZE + FRAME_HEADER_SIZE + 1;
@@ -2301,7 +2318,7 @@ fn tagged_point_reads_writes_visibility_boundaries_and_bitflip_verify() {
         fs::write(wal_flip_dir.path().join("0.log"), &wal_bytes).unwrap();
         assert!(matches!(
             Database::verify(wal_flip_dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
 
         // Flip the 1-byte record tag inside the snapshot (`2.snap`) -> strict verify() rejects.
@@ -2312,7 +2329,7 @@ fn tagged_point_reads_writes_visibility_boundaries_and_bitflip_verify() {
         fs::write(snap_flip_dir.path().join("2.snap"), &snap_bytes).unwrap();
         assert!(matches!(
             Database::verify(snap_flip_dir.path()),
-            Err(Error::Corruption(_))
+            Err(Error::Corruption { .. })
         ));
     }
 }
@@ -3334,4 +3351,313 @@ fn latest_reader_is_instance_bound_across_poison_and_reopen() {
     );
     drop(old_latest);
     drop(committed);
+}
+
+#[test]
+fn forged_commit_frame_in_value_does_not_block_torn_tail_recovery() {
+    // Regression test: an untrusted value embeds valid-looking 32-byte Commit frames
+    // (for salt 0 and several guessed salts, with lsn = u64::MAX and lsn = 2). When the
+    // final epoch's frame header is torn (zeroed or corrupted), open() and
+    // verify_recoverable() MUST truncate cleanly instead of misclassifying the forged
+    // payload bytes as a later committed epoch.
+    let mut forged_val = Vec::new();
+    for guessed_salt in [0u64, 1, 0xDEAD_BEEF_CAFE_BABE] {
+        for forged_lsn in [2u64, 3, u64::MAX] {
+            forged_val.extend_from_slice(
+                &CommitPayload {
+                    lsn: forged_lsn,
+                    chunk_count: 0,
+                    chunks_crc: 0,
+                }
+                .encode_frame(guessed_salt),
+            );
+        }
+    }
+
+    for tear_zero in [true, false] {
+        let dir = TempDir::new(if tear_zero {
+            "forged-commit-zero-hdr"
+        } else {
+            "forged-commit-corrupt-hdr"
+        });
+        let cfg = test_cfg();
+        let lsn1_len;
+        {
+            let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+            db.put(b"safe", b"v1").unwrap();
+            assert_eq!(db.sync().unwrap(), 1);
+            lsn1_len = fs::metadata(dir.path().join("0.log")).unwrap().len() as usize;
+
+            // Write epoch 1 containing the forged Commit frames inside the value.
+            db.put(b"attacker", &forged_val).unwrap();
+            assert_eq!(db.sync().unwrap(), 2);
+        }
+
+        // Tear epoch 1's DataChunk header (either zero-filled or corrupted) and drop its real
+        // Commit frame so only the torn DataChunk (containing the forged Commit frames) remains.
+        let log = dir.path().join("0.log");
+        let mut raw = fs::read(&log).unwrap();
+        let real_commit_len = FRAME_HEADER_SIZE + 16;
+        raw.truncate(raw.len() - real_commit_len);
+        assert!(raw.len() > lsn1_len + FRAME_HEADER_SIZE);
+        if tear_zero {
+            raw[lsn1_len..lsn1_len + FRAME_HEADER_SIZE].fill(0);
+        } else {
+            raw[lsn1_len] ^= 0xFF;
+            raw[lsn1_len + 12] ^= 0xAA;
+        }
+        fs::write(&log, &raw).unwrap();
+
+        let expected_reason = if tear_zero {
+            TornTailReason::CorruptZeroHeaderTail
+        } else {
+            TornTailReason::CorruptFrameHeader
+        };
+        let expected_torn = (raw.len() - lsn1_len) as u64;
+
+        let rep = Database::verify_recoverable(dir.path(), &cfg).unwrap();
+        assert_eq!(
+            rep,
+            VerifyReport {
+                loaded_lsn: 1,
+                torn_tail_bytes: expected_torn,
+                torn_tail_reason: Some(expected_reason),
+            }
+        );
+
+        let db = Database::open(dir.path(), cfg.clone()).unwrap();
+        assert_eq!(db.stats().current_lsn, 1);
+        assert_eq!(db.stats().torn_tail_bytes_truncated, expected_torn);
+        assert_eq!(db.stats().torn_tail_reason, Some(expected_reason));
+        assert_eq!(db.get(b"safe").as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(db.get(b"attacker"), None);
+    }
+}
+
+#[test]
+fn interior_corruption_reports_recoverable_lsn_matching_open_truncate() {
+    let dir = TempDir::new("interior-corrupt-recoverable-lsn");
+    let cfg = test_cfg();
+    let lsn1_len;
+    let lsn2_len;
+    {
+        let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        lsn1_len = fs::metadata(dir.path().join("0.log")).unwrap().len() as usize;
+
+        db.put(b"k2", b"v2").unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        lsn2_len = fs::metadata(dir.path().join("0.log")).unwrap().len() as usize;
+
+        db.put(b"k3", b"v3").unwrap();
+        assert_eq!(db.sync().unwrap(), 3);
+    }
+
+    // Zero epoch 1's DataChunk header while real salted Commit(2) follows -> interior corruption!
+    let log = dir.path().join("0.log");
+    let mut raw = fs::read(&log).unwrap();
+    assert!(lsn2_len > lsn1_len + FRAME_HEADER_SIZE);
+    raw[lsn1_len..lsn1_len + FRAME_HEADER_SIZE].fill(0);
+    fs::write(&log, &raw).unwrap();
+
+    let err_verify = Database::verify_recoverable(dir.path(), &cfg).unwrap_err();
+    assert_eq!(
+        err_verify.recoverable_lsn(),
+        Some(1),
+        "expected recoverable_lsn=Some(1), got {err_verify:?}"
+    );
+    assert!(
+        err_verify.to_string().contains("up to LSN 1"),
+        "expected Display to mention LSN 1: {err_verify}"
+    );
+
+    let err_open = Database::open(dir.path(), cfg.clone())
+        .err()
+        .expect("interior corruption must fail open");
+    assert_eq!(err_open.recoverable_lsn(), Some(1));
+
+    // Recover using the reported LSN with open_truncate().
+    let target = err_verify.recoverable_lsn().unwrap();
+    let db = Database::open_truncate(dir.path(), target, cfg).unwrap();
+    assert_eq!(db.stats().current_lsn, 1);
+    assert_eq!(db.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(db.get(b"k2"), None);
+    assert_eq!(db.get(b"k3"), None);
+}
+
+#[test]
+fn unsupported_format_version_returns_distinct_error() {
+    let cfg = test_cfg();
+
+    // 1. Short 24-byte v1 WAL header (exact old v1 header length < v2 FILE_HEADER_SIZE).
+    {
+        let dir = TempDir::new("v1-short-wal");
+        let mut v1_hdr = [0u8; 24];
+        v1_hdr[0..8].copy_from_slice(b"RAMDB\0\x01\0");
+        v1_hdr[8] = FileKind::Wal as u8;
+        fs::write(dir.path().join("0.log"), v1_hdr).unwrap();
+
+        assert!(matches!(
+            Database::open(dir.path(), cfg.clone()),
+            Err(Error::UnsupportedVersion { found: 1 })
+        ));
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::UnsupportedVersion { found: 1 })
+        ));
+        assert!(matches!(
+            Database::verify_recoverable(dir.path(), &cfg),
+            Err(Error::UnsupportedVersion { found: 1 })
+        ));
+    }
+
+    // 2. Full-length WAL and Snapshot files carrying an unknown future version (v99).
+    {
+        let dir = TempDir::new("v99-wal");
+        let mut hdr = FileHeader {
+            kind: FileKind::Wal,
+            begin_lsn: 0,
+            file_salt: 42,
+        }
+        .encode();
+        hdr[6..8].copy_from_slice(&99u16.to_le_bytes());
+        fs::write(dir.path().join("0.log"), hdr).unwrap();
+
+        assert!(matches!(
+            Database::open(dir.path(), cfg.clone()),
+            Err(Error::UnsupportedVersion { found: 99 })
+        ));
+    }
+    {
+        let dir = TempDir::new("v99-snap");
+        let mut hdr = FileHeader {
+            kind: FileKind::Snapshot,
+            begin_lsn: 0,
+            file_salt: 42,
+        }
+        .encode();
+        hdr[6..8].copy_from_slice(&99u16.to_le_bytes());
+        fs::write(dir.path().join("1.snap"), hdr).unwrap();
+
+        assert!(matches!(
+            Database::open(dir.path(), cfg.clone()),
+            Err(Error::UnsupportedVersion { found: 99 })
+        ));
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::UnsupportedVersion { found: 99 })
+        ));
+    }
+
+    // 3. Short 24-byte v1 snapshot header must also return UnsupportedVersion { found: 1 }.
+    {
+        let dir = TempDir::new("v1-short-snap");
+        let mut v1_hdr = [0u8; 24];
+        v1_hdr[0..8].copy_from_slice(b"RAMDB\0\x01\0");
+        v1_hdr[8] = FileKind::Snapshot as u8;
+        fs::write(dir.path().join("1.snap"), v1_hdr).unwrap();
+
+        assert!(matches!(
+            Database::open(dir.path(), cfg.clone()),
+            Err(Error::UnsupportedVersion { found: 1 })
+        ));
+        assert!(matches!(
+            Database::verify(dir.path()),
+            Err(Error::UnsupportedVersion { found: 1 })
+        ));
+    }
+}
+
+#[test]
+fn recoverable_lsn_handles_mid_wave_corruption_and_below_oldest_floor() {
+    // 1. Mid-wave payload CRC corruption in commit 1 (commits 0..3 buffered in one wave):
+    //    both verify() and open() must report recoverable_lsn == Some(1) (the exact failing
+    //    commit boundary, NOT 3), and open_truncate(1) must recover commit 0 cleanly.
+    {
+        let dir = TempDir::new("mid-wave-recoverable-lsn");
+        let cfg = test_cfg();
+        let lsn1_len;
+        let lsn2_len;
+        {
+            let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+            db.put(b"k0", b"val-zero").unwrap();
+            assert_eq!(db.sync().unwrap(), 1);
+            lsn1_len = fs::metadata(dir.path().join("0.log")).unwrap().len() as usize;
+
+            db.put(b"k1", b"val-one-payload").unwrap();
+            assert_eq!(db.sync().unwrap(), 2);
+            lsn2_len = fs::metadata(dir.path().join("0.log")).unwrap().len() as usize;
+
+            db.put(b"k2", b"val-two").unwrap();
+            assert_eq!(db.sync().unwrap(), 3);
+        }
+
+        // Flip a byte inside commit 1's DataChunk payload (valid FrameHeader + valid Commit(1)
+        // + valid Commit(2) after it). Strict verify() hits this in process_wave; open() hits
+        // it in verify_recovery_wave -> contains_valid_commit_after(Commit(2)).
+        let log = dir.path().join("0.log");
+        let mut raw = fs::read(&log).unwrap();
+        let payload_byte = lsn1_len + FRAME_HEADER_SIZE + 8;
+        assert!(payload_byte < lsn2_len);
+        raw[payload_byte] ^= 0x55;
+        fs::write(&log, &raw).unwrap();
+
+        let err_verify = Database::verify(dir.path()).unwrap_err();
+        assert_eq!(err_verify.recoverable_lsn(), Some(1));
+        let err_vr = Database::verify_recoverable(dir.path(), &cfg).unwrap_err();
+        assert_eq!(err_vr.recoverable_lsn(), Some(1));
+        let err_open = Database::open(dir.path(), cfg.clone())
+            .err()
+            .expect("mid-wave corruption must fail open");
+        assert_eq!(err_open.recoverable_lsn(), Some(1));
+
+        let db = Database::open_truncate(dir.path(), 1, cfg).unwrap();
+        assert_eq!(db.stats().current_lsn, 1);
+        assert_eq!(db.get(b"k0").as_deref(), Some(b"val-zero".as_slice()));
+        assert_eq!(db.get(b"k1"), None);
+        assert_eq!(db.get(b"k2"), None);
+    }
+
+    // 2. Corruption below oldest_recoverable_lsn (e.g. straddling WAL corrupted below the sole
+    //    surviving snapshot, with no 0.log) must report recoverable_lsn == None because
+    //    open_truncate cannot roll back below oldest_recoverable_lsn.
+    {
+        let dir2 = TempDir::new("straddling-below-snap-corrupt");
+        let mut cfg2 = test_cfg();
+        cfg2.wal_file_threshold = 1 << 20;
+        {
+            let mut db = Database::open(dir2.path(), cfg2.clone()).unwrap();
+            db.put(b"k0", b"v0").unwrap();
+            assert_eq!(db.sync().unwrap(), 1);
+            db.put(b"k1", b"v1").unwrap();
+            assert_eq!(db.sync().unwrap(), 2);
+            db.put(b"k2", b"v2").unwrap();
+            let (lsn3, snap) = db.sync_and_snapshot().unwrap();
+            assert_eq!(lsn3, 3);
+            snap.wait().unwrap();
+        }
+        // Remove 0.log and place a corrupt 1.log (straddling 3.snap, with no 0.log ->
+        // oldest_recoverable_lsn == 3).
+        fs::remove_file(dir2.path().join("0.log")).unwrap();
+        let mut bad_hdr = FileHeader {
+            kind: FileKind::Wal,
+            begin_lsn: 1,
+            file_salt: 77,
+        }
+        .encode();
+        bad_hdr[FILE_HEADER_SIZE - 1] ^= 0xFF; // corrupt header CRC
+        fs::write(dir2.path().join("1.log"), bad_hdr).unwrap();
+
+        let err_vr = Database::verify_recoverable(dir2.path(), &cfg2).unwrap_err();
+        assert_eq!(
+            err_vr.recoverable_lsn(),
+            None,
+            "corruption below oldest_recoverable_lsn must not claim a recoverable LSN: {err_vr:?}"
+        );
+        let err_open = Database::open(dir2.path(), cfg2)
+            .err()
+            .expect("corrupt straddling WAL must fail open");
+        assert_eq!(err_open.recoverable_lsn(), None);
+    }
 }

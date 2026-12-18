@@ -1078,7 +1078,7 @@ impl Database {
         )?;
 
         // Recovery already computed the exact uncovered on-disk WAL bytes across the recovery
-        // chain (excluding frames `< max_snapshot_end_lsn` in a straddling WAL). Add the 24-byte
+        // chain (excluding frames `< max_snapshot_end_lsn` in a straddling WAL). Add the 32-byte
         // FileHeader of the newly opened `{loaded_lsn}.log` active WAL file.
         let wal_bytes_at_open = info
             .uncovered_wal_bytes
