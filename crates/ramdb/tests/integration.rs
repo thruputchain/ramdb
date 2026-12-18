@@ -3710,9 +3710,14 @@ fn recoverable_lsn_handles_mid_wave_corruption_and_below_oldest_floor() {
             .expect("interior corruption in 2.log must fail open");
         assert_eq!(err_open.recoverable_lsn(), None);
 
-        // verify_recoverable() scans from 0.log and reports LSN 0 (before corrupt 0.log).
+        // verify_recoverable() scans from 0.log and reports LSN 0 (before corrupt 0.log),
+        // and open_truncate() must accept that hint cleanly.
         let err_vr = Database::verify_recoverable(dir3.path(), &cfg3).unwrap_err();
-        assert_eq!(err_vr.recoverable_lsn(), Some(0));
+        let target = err_vr.recoverable_lsn();
+        assert_eq!(target, Some(0));
+        let db = Database::open_truncate(dir3.path(), target.unwrap(), cfg3).unwrap();
+        assert_eq!(db.stats().current_lsn, 0);
+        assert_eq!(db.stats().items, 0);
     }
 }
 
