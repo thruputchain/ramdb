@@ -1,55 +1,65 @@
 # ramdb-tx
 
-Deuteronomy-style strictly serializable transaction layer built on [RamDB](https://github.com/thruputchain/ramdb) (`ramdb`) and [`ramdb-shard`](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-shard/README.md).
-
-`ramdb-tx` separates transaction concurrency control (TC) from the underlying RAM-resident record store (DC), stays 100% safe Rust (`#![forbid(unsafe_code)]`), and adds zero third-party dependencies beyond the workspace's `libc`-only core.
-
-## Two Deployment Modes, One API
-
-- **Fused in-process (`TxEngine::open_local`):** Embeds a local `ramdb::Database` directly and reuses `ramdb`'s WAL as the sole commit log (one `fdatasync` per group-commit batch) and `ReadView` snapshots.
-- **Disaggregated sharded (`TxEngine::open_sharded`):** Runs across a `ramdb-shard` cluster with zero two-phase commit (`2PC`), backed by a local durable TC redo log (`TcLog`) and a fenced cross-shard `ShardReadPool`:
-  - **Synchronous shard-fenced mode (`max_inflight_epochs = 0`, default):** Every group-commit batch persists to `TcLog`, ships synchronously to all shards via `Coordinator::commit_block`, and serves non-write-set reads via `GetAtFenced`.
-  - **Opt-in pipelined async mode (`max_inflight_epochs > 0`, e.g. `DEFAULT_MAX_INFLIGHT_EPOCHS = 64`):** Commits acknowledge once durable in `TcLog`, in-flight epochs `(dc_base, read_ts]` are served from an atomically pinned short-horizon MVCC overlay (`TcOverlay`), and a background `ramdb-tx-ship` thread ships epochs to all shards in LSN order with bounded backpressure.
+Two customers try to reserve the last box of bolts. Both see it on the shelf.
+With `ramdb-tx`, only one reservation commits. The other transaction retries
+and sees that the box is taken.
 
 ## Quick Start
+
+Use Rust 1.96 or later on Unix. Add both crates because the local engine uses `ramdb::Config`.
+
+```sh
+cargo add ramdb ramdb-tx
+```
+
+`transact` can run the closure more than once. Send a confirmation only after it returns `Ok(true)`.
 
 ```rust
 use ramdb::Config;
 use ramdb_tx::{TxConfig, TxEngine};
+
+fn reserve(engine: &TxEngine, customer: &[u8]) -> ramdb_tx::Result<bool> {
+    engine.transact(|tx| {
+        if tx.get(b"last-box:owner")?.is_some() {
+            return Ok(false);
+        }
+        tx.put(b"last-box:owner", customer)?;
+        Ok(true)
+    })
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("ramdb-tx-quick-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let engine = TxEngine::open_local(&dir, Config::default(), TxConfig::default())?;
 
-    engine.transact(|tx| {
-        tx.put(b"alice", &100u64.to_le_bytes())?;
-        tx.put(b"bob", &100u64.to_le_bytes())
-    })?;
+    assert!(reserve(&engine, b"alice")?);
+    assert!(!reserve(&engine, b"bob")?);
 
-    // The engine can retry this closure. Keep external side effects outside it.
-    engine.transact(|tx| {
-        let a = u64::from_le_bytes(tx.get(b"alice")?.unwrap().try_into().unwrap());
-        let b = u64::from_le_bytes(tx.get(b"bob")?.unwrap().try_into().unwrap());
-        tx.put(b"alice", &(a - 25).to_le_bytes())?;
-        tx.put(b"bob", &(b + 25).to_le_bytes())
-    })?;
-
-    // Read both balances from one snapshot. Read-only commits skip validation and disk sync.
-    let mut ro = engine.begin()?;
-    let vals = ro.get_many(&[b"alice", b"bob"])?;
-    ro.commit()?;
-    assert_eq!(vals[0].as_deref(), Some(75u64.to_le_bytes().as_slice()));
-    assert_eq!(vals[1].as_deref(), Some(125u64.to_le_bytes().as_slice()));
     drop(engine);
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 ```
 
-For a concurrent example, run `cargo run -p ramdb-tx --example transactions` from the repository root.
-[Two customers try to reserve the last box](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-tx/examples/transactions.rs).
-One succeeds and the other retries on a fresh snapshot.
+Here Alice goes first. To [race both customers](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-tx/examples/transactions.rs)
+from the same starting stock count, run this from the repository root.
+
+```sh
+cargo run -p ramdb-tx --example transactions
+```
+
+## Two Deployment Modes, One API
+
+`ramdb-tx` provides strictly serializable transactions over [RamDB](https://github.com/thruputchain/ramdb).
+Following Deuteronomy, it separates the transaction component (TC), which detects
+conflicts and orders commits, from the data component (DC), which stores records.
+The transaction layer uses safe Rust and adds no third-party dependencies.
+
+- **Fused in-process (`TxEngine::open_local`):** Embeds a local `ramdb::Database` directly and reuses `ramdb`'s WAL as the sole commit log (one `fdatasync` per group-commit batch) and `ReadView` snapshots.
+- **Disaggregated sharded (`TxEngine::open_sharded`):** Runs across a [`ramdb-shard`](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-shard/README.md) cluster with zero two-phase commit (`2PC`), backed by a local durable TC redo log (`TcLog`) and a fenced cross-shard `ShardReadPool`:
+  - **Synchronous shard-fenced mode (`max_inflight_epochs = 0`, default):** Every group-commit batch persists to `TcLog`, ships synchronously to all shards via `Coordinator::commit_block`, and serves non-write-set reads via `GetAtFenced`.
+  - **Opt-in pipelined async mode (`max_inflight_epochs > 0`, e.g. `DEFAULT_MAX_INFLIGHT_EPOCHS = 64`):** Commits acknowledge once durable in `TcLog`, in-flight epochs `(dc_base, read_ts]` are served from an atomically pinned short-horizon MVCC overlay (`TcOverlay`), and a background `ramdb-tx-ship` thread ships epochs to all shards in LSN order with bounded backpressure.
 
 ## Concurrency & Durability Contract
 
@@ -67,7 +77,8 @@ One succeeds and the other retries on a fresh snapshot.
 - **Disaggregated TC redo log (`TcLog`) & crash recovery:**
   - `tc_wal_dir` holds an exclusive `TC_LOCK`, atomic topology/GC metadata (`TC_META`), and CRC32C-framed `.tlog` segments.
   - `TxEngine::open_sharded` uses `Coordinator::connect_and_recover_with_hooks` to verify `ShardedTxConfig::max_item_bytes <= min(shard max_item_bytes)`, probed shard heights (`probe_max_lsn <= tc_wal_lsn`, `probe_common_lsn + 1 >= tc_gc_base`), and last-writer continuity (`shard.last_writer_id` is `None` or `Some(TC_META.tc_id)`) on read-only `Probe` *before* sending `Hello`, then fences all shards with `tc_id` and re-verifies exact post-`Hello` bounds and `last_writer_id` *before* any ahead shard is truncated and before any deferred TC-log mutation is applied to disk.
-  - **Safe operator actions on a `ramdb-tx` cluster:** Read-only `Probe`, `ShardReadPool` reads, and a read-only `Coordinator::connect_and_recover` (when all shards are already aligned so no `Truncate` or `ApplyBlock` executes) do not modify `SHARD_META.last_writer_id` and do not lock out the TC; a misconfigured fresh TC also fails on `Probe` without fencing the live TC. Any foreign `ApplyBlock` or `Truncate` (including an operator `Coordinator::connect_and_recover` that rolls back an ahead shard) stamps `last_writer_id` and intentionally causes the original TC's reopen to fail closed rather than silently dropping or replaying conflicting history.
+  - **Inspect a running cluster.** Use [`Request::Probe`](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-shard/README.md#what-your-application-owns) for shard status. Use `ShardReadPool` for reads at a confirmed shard LSN. Calling `Coordinator::connect_and_recover` takes over as writer and fences the live TC at the shards even when every shard is at the same LSN.
+  - **Writer identity.** A takeover alone leaves `last_writer_id` unchanged, so the original TC can reopen. A foreign `ApplyBlock` or `Truncate` changes it and blocks that reopen. This includes a rollback during recovery. A fresh TC whose empty log trails the shards fails its initial `Probe` checks before fencing.
   - Any epochs durable in `TcLog` beyond `common_shard_lsn` replay deterministically to all shards before new transactions are accepted.
   - `TcLog` garbage collection only reclaims closed segments up to `dc_confirmed_lsn` (never past unshipped epochs).
   - **No online resharding:** A `ramdb-tx` cluster cannot be resharded today because `TC_META` binds `topology_gen` and `num_shards` to the `TcLog` history.

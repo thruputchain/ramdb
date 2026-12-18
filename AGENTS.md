@@ -21,11 +21,11 @@ See the [quick start](README.md#quick-start) and the public API in [crates/ramdb
 | Apply transfers and audit balances while writes continue | [ledger.rs](crates/ramdb/examples/ledger.rs) |
 | Batch independent client writes and acknowledge them after commit | [group_commit.rs](crates/ramdb/examples/group_commit.rs) |
 | Coordinate several embedded databases in one process | [sharded.rs](crates/ramdb/examples/sharded.rs) |
-| Partition state across processes or hosts | [ramdb-shard](crates/ramdb-shard/README.md) |
+| Read a stock report across two TCP shards | [shard_client.rs](crates/ramdb-shard/examples/shard_client.rs) |
 | Run strictly serializable key-value transactions (local or sharded) | [ramdb-tx](crates/ramdb-tx/README.md) |
 
 Run `cargo run -p ramdb --example inventory` from the repository root.
-See [the examples guide](examples/README.md) for all six commands.
+See [the examples guide](examples/README.md) for all commands.
 
 ### Read consistent state and commit a batch
 
@@ -72,7 +72,8 @@ suspected. See the [recovery rules](docs/storage-format.md#recovery-and-torn-tai
   later commits. Use it only for an intentional rollback.
 - With `ramdb-shard`, persist each deterministic block in an external log
   before `commit_block`. After an uncertain commit, discard the coordinator,
-  call `connect_and_recover` and replay from `confirmed_lsn()`. The application
+  call `connect_and_recover`, skip the first `confirmed_lsn()` blocks in the log
+  and replay the rest before serving reads. The application
   owns the log, replay and replication. See the [shard protocol](crates/ramdb-shard/README.md#protocol--safety-invariants).
 
 ## Contributing to RamDB

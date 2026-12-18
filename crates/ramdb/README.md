@@ -12,8 +12,15 @@ Thruput uses RamDB to batch state updates by block. An inventory service could b
 
 ## Quick Start
 
+RamDB runs on Unix and requires Rust 1.96 or later. We test on Linux (x86-64 and ARM64) and macOS (ARM64).
+
+```sh
+cargo add ramdb
+```
+
+A shipment updates two stock counts. `sync()` makes both changes durable and publishes them together.
+
 ```rust
-use std::thread;
 use ramdb::{Config, Database};
 
 fn main() -> ramdb::Result<()> {
@@ -22,38 +29,28 @@ fn main() -> ramdb::Result<()> {
     let mut db = Database::open(&dir, Config::default())?;
     let reader = db.reader();
 
-    // Write in parallel across worker threads inside one scoped epoch.
-    let epoch = db.begin_epoch();
-    thread::scope(|s| {
-        for shard in 0..4u64 {
-            let mut writer = epoch.writer();
-            s.spawn(move || {
-                for i in 0..1000u64 {
-                    let k = (shard * 1000 + i).to_le_bytes();
-                    writer.put(&k, b"value").unwrap();
-                }
-            });
-        }
-    });
+    let shipment = db.begin_epoch();
+    shipment.put(b"bolts", b"15")?;
+    shipment.put(b"nuts", b"28")?;
+    assert_eq!(reader.get(b"bolts"), None);
+    let lsn = shipment.sync()?;
 
-    // Uncommitted writes are invisible to `reader` until `sync()` completes.
-    assert_eq!(reader.get(&0u64.to_le_bytes()), None);
+    let report = reader.snapshot();
+    assert_eq!(report.lsn(), lsn);
+    assert_eq!(report.get(b"bolts").unwrap(), b"15");
+    assert_eq!(report.get(b"nuts").unwrap(), b"28");
 
-    let (lsn, snap) = epoch.sync_and_snapshot()?;
-    assert_eq!(lsn, 1);
-
-    // Pin a view of the committed batch.
-    let view = reader.snapshot();
-    assert_eq!(view.lsn(), 1);
-    assert_eq!(view.get(&0u64.to_le_bytes()).as_deref(), Some(b"value".as_slice()));
-
-    let stats = snap.wait()?;
-    println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
     drop(db);
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 ```
+
+- **Epochs and transactions.** Use an epoch when one coordinator decides what to write. If two customers race to reserve the last box, use [`ramdb-tx`](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-tx/README.md) to detect conflicts and retry.
+- **Log sequence number (LSN).** A new database starts at LSN 0. The first `sync()` commits epoch 0 and returns LSN 1. A view at LSN N sees epochs below N.
+- **Snapshots.** `reader.snapshot()` pins a committed view in memory. Drop it when the report is done so RamDB can reclaim old versions. `epoch.sync_and_snapshot()` commits the batch and starts a full snapshot on disk for faster recovery.
+
+See [inventory](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb/examples/inventory.rs) for a report that spans a commit and [game server](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb/examples/game_server.rs) for parallel writes in one tick.
 
 ## Companion Crates & Documentation
 
