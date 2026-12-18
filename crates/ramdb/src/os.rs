@@ -433,6 +433,7 @@ fn write_prefix_raw(file: &File, slices: &[&[u8]], mut limit: usize) -> io::Resu
 
 #[cfg(test)]
 pub(crate) mod fault {
+    use std::cell::Cell;
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
@@ -440,6 +441,29 @@ pub(crate) mod fault {
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
     static FAULT_ACTIVE: AtomicBool = AtomicBool::new(false);
     static ACTIVE: Mutex<FaultState> = Mutex::new(FaultState::empty());
+
+    thread_local! {
+        /// Marks the two audited best-effort background cleanup paths (`cleanup_and_refresh_oldest`
+        /// and `background_loop`'s `total_wal_bytes` check) whose I/O errors are intentionally
+        /// absorbed rather than surfaced to foreground writers.
+        static IN_BEST_EFFORT_CLEANUP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) struct BestEffortCleanupGuard {
+        prev: bool,
+    }
+
+    impl Drop for BestEffortCleanupGuard {
+        fn drop(&mut self) {
+            IN_BEST_EFFORT_CLEANUP.with(|c| c.set(self.prev));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn enter_best_effort_cleanup() -> BestEffortCleanupGuard {
+        let prev = IN_BEST_EFFORT_CLEANUP.with(|c| c.replace(true));
+        BestEffortCleanupGuard { prev }
+    }
 
     #[repr(u8)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,6 +490,8 @@ pub(crate) mod fault {
         ops_seen: usize,
         fired_count: usize,
         first_fired_op: Option<FaultOpKind>,
+        foreground_fault_fired: bool,
+        best_effort_op_mask: u16,
     }
 
     impl FaultState {
@@ -475,6 +501,8 @@ pub(crate) mod fault {
                 ops_seen: 0,
                 fired_count: 0,
                 first_fired_op: None,
+                foreground_fault_fired: false,
+                best_effort_op_mask: 0,
             }
         }
 
@@ -483,6 +511,8 @@ pub(crate) mod fault {
             self.ops_seen = 0;
             self.fired_count = 0;
             self.first_fired_op = None;
+            self.foreground_fault_fired = false;
+            self.best_effort_op_mask = 0;
             FAULT_ACTIVE.store(spec.is_some(), Ordering::Release);
         }
 
@@ -494,6 +524,11 @@ pub(crate) mod fault {
             self.fired_count += 1;
             if self.first_fired_op.is_none() {
                 self.first_fired_op = Some(kind);
+            }
+            if IN_BEST_EFFORT_CLEANUP.with(Cell::get) {
+                self.best_effort_op_mask |= kind.bit();
+            } else {
+                self.foreground_fault_fired = true;
             }
         }
     }
@@ -581,6 +616,20 @@ pub(crate) mod fault {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .first_fired_op
+        }
+
+        pub(crate) fn foreground_fault_fired(&self) -> bool {
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .foreground_fault_fired
+        }
+
+        pub(crate) fn best_effort_op_mask(&self) -> u16 {
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .best_effort_op_mask
         }
     }
 

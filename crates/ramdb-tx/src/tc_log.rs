@@ -1211,6 +1211,7 @@ impl TcLog {
     }
 }
 
+// Mirrors `ramdb::os::fault`; test-only modules cannot be shared across crates without a feature flag.
 #[cfg(test)]
 mod tc_fault {
     use std::io;

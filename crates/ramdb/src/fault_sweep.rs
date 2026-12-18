@@ -382,6 +382,8 @@ fn fault_sweep_write_snapshot_cleanup_one_shot_and_persistent() {
 
             let fired = guard.fired_count();
             let first_op = guard.first_fired_op();
+            let foreground_fault_fired = guard.foreground_fault_fired();
+            let best_effort_mask = guard.best_effort_op_mask();
             let seen_ops = guard.ops_seen();
             if let Some(op) = first_op {
                 profile_fired_mask |= op.bit();
@@ -389,9 +391,26 @@ fn fault_sweep_write_snapshot_cleanup_one_shot_and_persistent() {
             guard.set(None);
 
             let ctx = format!(
-                "profile={} skip={skip} fired={fired} first_op={first_op:?} ops_seen={seen_ops} failed_op_seen={failed_op_seen}",
+                "profile={} skip={skip} fired={fired} first_op={first_op:?} fg_fired={foreground_fault_fired} be_mask=0x{best_effort_mask:x} ops_seen={seen_ops} failed_op_seen={failed_op_seen}",
                 profile.name
             );
+            // Every fault outside the two audited best-effort background cleanup paths
+            // (`Inner::cleanup_and_refresh_oldest` after a durable snapshot and
+            // `background_loop`'s `total_wal_bytes` size check) MUST surface as `Error::Io`.
+            const ALLOWED_BEST_EFFORT_OPS: u16 = FaultOpKind::ReadDir.bit()
+                | FaultOpKind::RemoveFile.bit()
+                | FaultOpKind::SyncDir.bit();
+            assert_eq!(
+                best_effort_mask & !ALLOWED_BEST_EFFORT_OPS,
+                0,
+                "{ctx}: unexpected op marked as best-effort cleanup"
+            );
+            if foreground_fault_fired {
+                assert!(
+                    failed_op_seen,
+                    "{ctx}: foreground fault on {first_op:?} fired without surfacing Error::Io"
+                );
+            }
             verify_recovered_db(&dir.0, &cfg, &valid_states, &ctx)
                 .unwrap_or_else(|e| panic!("{e}"));
 
