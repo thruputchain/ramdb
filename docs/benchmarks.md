@@ -79,7 +79,7 @@ Epoch sweep, sync time per commit, measured / estimated, with early writeback on
 | PLP NVMe | off | 0.27 / 0.20 ms | 0.83 / 1.96 ms | 13.9 / 15.1 ms | 48.8 / 60.1 ms |
 | tmpfs | on | 0.07 ms | 0.30 ms | 0.56 ms | 0.52 ms |
 
-The "on" rows come from a later probe run (`md0`: 5.31 ms flush, 4,206 MB/s; PLP NVMe: 81 µs, 485 MB/s). At 8 MiB and 32 MiB the puts take 30–128 ms, long enough to submit almost every byte before `sync()`. The PLP NVMe sync drops from 14–49 ms to about 1.5 ms, and `md0` syncs at the flush cost plus 1–2 ms. A 64 KiB or 1 MiB commit stays below the 1 MiB threshold and makes no writeback call. Below threshold the estimate is flush + transfer, and the PLP NVMe at 1 MiB shows it can over-predict when the kernel overlaps part of the transfer by itself. The model is a first-order estimate: read it to within a millisecond or so, not as a precise prediction.
+The "on" rows come from a later probe run (`md0`: 5.31 ms flush, 4,206 MB/s; PLP NVMe: 81 µs, 485 MB/s). At 8 MiB and 32 MiB the puts take 30–128 ms, long enough to submit almost every byte before `sync()`. The PLP NVMe sync drops from 14–49 ms to about 1.5 ms, and `md0` syncs at the flush cost plus 1–2 ms. In this run the 64 KiB and 1 MiB commits submitted nothing for writeback: their pending bytes stayed below the 1 MiB threshold. Below threshold the estimate is flush + transfer, and the PLP NVMe at 1 MiB shows it can over-predict when the kernel overlaps part of the transfer by itself. The model is a first-order estimate: read it to within a millisecond or so, not as a precise prediction.
 
 ### Workloads across the three mounts
 
@@ -120,7 +120,7 @@ The spread was under 20% of the median for every row except local `rw-disjoint` 
 
 ### Early writeback
 
-Off (`wal_writeback_bytes = 0`) → on (default 1 MiB), same build and host, 2026-12-18. Each cell is the median of 5 runs (6 for `qualify` on the PLP NVMe), off and on interleaved. Epoch = put + sync. Host load average 2–9 on 128 threads.
+Off (`wal_writeback_bytes = 0`) → on (default 1 MiB), same build and host, 2026-12-18. Each cell is the median of 5 runs (6 for `qualify` on the PLP NVMe), off and on interleaved. Epoch = put + sync. These runs did not apply the co-tenant CPU filter from [Noise](#noise). The host load average was 2–9 on 128 threads, including the benchmark itself, and an earlier set of runs taken during heavy compile load on the host is not used.
 
 | Benchmark | Mount | Epoch p50 | Epoch p95 | Epoch p99 | Put p50 | Total |
 | --- | --- | --- | --- | --- | --- | --- |

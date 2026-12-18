@@ -542,10 +542,12 @@ fn fault_sweep_early_writeback_one_shot_and_persistent() {
                             valid_states = vec![(lsn, after)];
                         }
                         Err(Error::Io(_)) => {
-                            // A one-shot `fdatasync` fault truncates the commit back, so it must
-                            // not survive recovery. Other faults may leave it replayable.
-                            if !profile.persistent
-                                && guard.first_fired_op() == Some(FaultOpKind::SyncFile)
+                            // A writeback fault stops the WAL thread before the commit frame, and a
+                            // one-shot `fdatasync` fault truncates it back: neither commit may
+                            // survive recovery. Other faults may leave it replayable.
+                            let first = guard.first_fired_op();
+                            if first == Some(FaultOpKind::Writeback)
+                                || (!profile.persistent && first == Some(FaultOpKind::SyncFile))
                             {
                                 valid_states = vec![(lsn - 1, before)];
                             }

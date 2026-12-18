@@ -49,9 +49,10 @@ pub struct SyncStats {
     /// Time spent in `fdatasync` / `fsync` / `F_FULLFSYNC`.
     pub fdatasync: Duration,
     /// Time the WAL thread spent starting early writeback
-    /// ([`crate::Config::wal_writeback_bytes`]) during this epoch.
+    /// ([`crate::Config::wal_writeback_bytes`]) since the previous commit.
     pub writeback: Duration,
-    /// WAL bytes of this epoch submitted for early writeback before `sync()` began.
+    /// WAL file bytes of this epoch (frame headers included) submitted for early writeback
+    /// before `sync()` began.
     pub writeback_bytes: usize,
     /// End-to-end wall-clock duration of `sync()`.
     pub total: Duration,
@@ -986,14 +987,18 @@ mod tests {
             below as usize * 4096
         );
         assert_eq!(stats.writeback_bytes, 0);
-        // Epoch 2 crosses it: writeback covers at least two whole pages of this epoch only.
+        // Epoch 2 crosses it. Writeback counts only this epoch's bytes, from where epoch 1's
+        // commit ended up to the last whole page submitted, which is less than one threshold
+        // short of the last whole page written.
+        let epoch_start = fs::metadata(dir.join("0.log")).unwrap().len();
         let above = chunks_for_pages(5);
         let epoch = db.begin_epoch();
         put_chunks(&epoch, 1000, above).unwrap();
         assert_eq!(epoch.sync().unwrap(), 2);
         let wb = db.last_sync_stats().unwrap().writeback_bytes as u64;
-        assert!(wb >= 2 * page, "writeback_bytes={wb}");
-        assert!(wb <= above * CHUNK_WIRE_BYTES, "writeback_bytes={wb}");
+        let max = ((epoch_start + above * CHUNK_WIRE_BYTES) & !(page - 1)) - epoch_start;
+        assert!(wb <= max, "writeback_bytes={wb} max={max}");
+        assert!(wb > max - 3 * page, "writeback_bytes={wb} max={max}");
         drop(db);
         drop(guard);
         let _ = fs::remove_dir_all(&dir);

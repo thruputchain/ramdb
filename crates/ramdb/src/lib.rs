@@ -126,7 +126,9 @@ pub struct Config {
     /// pending (`sync_file_range(SYNC_FILE_RANGE_WRITE)`), so the device transfer overlaps the
     /// put phase. Applies to every chunk the WAL thread writes before the commit frame, including
     /// the 256 KiB chunks sealed when `wal_write_ahead_bytes` is 0. Durability still comes from
-    /// the commit's `fdatasync`. No effect on other platforms. 0 disables.
+    /// the commit's `fdatasync`. The call can block the WAL thread while the device queue is
+    /// full, which slows producers once write-ahead backpressure applies. No effect on other
+    /// platforms. 0 disables.
     pub wal_writeback_bytes: usize,
     /// Collect detailed per-phase timing breakdown in `SyncStats`.
     pub collect_sync_stats: bool,
