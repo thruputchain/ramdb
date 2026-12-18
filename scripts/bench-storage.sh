@@ -308,27 +308,29 @@ run_bench() {
 	esac
 	local base=$raw/$bench
 	[[ $bench == probe ]] || base=$raw/$bench.r$rep
-	printf '%s\n' "${cmd[*]}" >"$base.cmd"
+	printf '%s\n' "${cmd[*]}" >"$base.cmd" || warn "cannot write $base.cmd"
 
 	RUN_DIR=$sub
 	local rc=0 b0 b1 t0 t1
-	scan_procs >"$TMP/procs0"
+	scan_procs >"$TMP/procs0" || true
 	host_busy_jiffies
 	b0=$BUSY
-	times >"$TMP/times0"
+	times >"$TMP/times0" || true
 	t0=$EPOCHREALTIME
 	"${cmd[@]}" </dev/null >"$base.out" 2>"$base.err" || rc=$?
 	t1=$EPOCHREALTIME
-	times >"$TMP/times1"
+	times >"$TMP/times1" || true
 	host_busy_jiffies
 	b1=$BUSY
-	scan_procs >"$TMP/procs1"
+	scan_procs >"$TMP/procs1" || true
 	rm -rf -- "$sub" || warn "cannot remove $sub"
 	RUN_DIR=
 
 	local wall cot top
-	IFS=$'\t' read -r wall cot top < <(cpu_report "$b0" "$b1" "$t0" "$t1")
-	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dir" "$bench" "$rep" "$rc" "$wall" "$cot" "$top" >>"$RUNS"
+	IFS=$'\t' read -r wall cot top < <(cpu_report "$b0" "$b1" "$t0" "$t1") ||
+		wall=NA cot=NA top=-
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dir" "$bench" "$rep" "$rc" "$wall" "$cot" "$top" >>"$RUNS" ||
+		warn "cannot append to $RUNS"
 
 	if ((rc == 0)); then
 		local parser=parse_${bench%%-*}
@@ -468,7 +470,7 @@ write_summary() {
 				'rw-disjoint_tx_s|rw-disjoint tx/s|%.0f' 'rw-disjoint_p50_us|rw-disjoint p50 µs|%.0f' \
 				'rw-hot-64_tx_s|rw-hot-64 tx/s|%.0f' 'rw-hot-64_p50_us|rw-hot-64 p50 µs|%.0f'
 		done
-	} >"$SUMMARY.tmp"
+	} >"$SUMMARY.tmp" || return
 	mv -- "$SUMMARY.tmp" "$SUMMARY"
 }
 
@@ -481,7 +483,7 @@ warn "output: $OUT_DIR"
 for i in "${!DIRS[@]}"; do
 	run_bench "$i" probe 1
 done
-write_summary
+write_summary || warn "cannot write $SUMMARY"
 
 for ((rep = 1; rep <= REPS; rep++)); do
 	for i in "${!DIRS[@]}"; do
@@ -489,7 +491,7 @@ for ((rep = 1; rep <= REPS; rep++)); do
 			run_bench "$i" "$bench" "$rep"
 		done
 	done
-	write_summary
+	write_summary || warn "cannot write $SUMMARY"
 done
 
 warn "summary: $SUMMARY"
