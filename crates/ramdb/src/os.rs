@@ -1007,4 +1007,82 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn trace_ignores_replaced_rename_target_and_keeps_moved_file() {
+        use trace::TraceEvent;
+
+        let root =
+            std::env::temp_dir().join(format!("ramdb-os-trace-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let guard = trace::TraceGuard::start(&root.join("db"));
+
+        let create = |name: &str| {
+            let path = root.join("db").join(name);
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            trace_file_created(&path, &f);
+            write_all_vectored(&f, &[name.as_bytes()]).unwrap();
+            (path, f)
+        };
+        let (dst, dst_file) = create("7.snap");
+        drop(dst_file);
+        let (src, src_file) = create("__7.snap.tmp");
+
+        // The hard link keeps the replaced target's `(st_dev, st_ino)` alive outside the trace dir.
+        let foreign = root.join("foreign.snap");
+        fs::hard_link(&dst, &foreign).unwrap();
+        rename(&src, &dst).unwrap();
+
+        let g = OpenOptions::new().write(true).open(&foreign).unwrap();
+        write_all_vectored(&g, &[b"foreign"]).unwrap();
+        sync_file(&g, false).unwrap();
+        drop(g);
+        write_all_vectored(&src_file, &[b"moved"]).unwrap();
+        sync_file(&src_file, false).unwrap();
+        drop(src_file);
+
+        let events = guard.finish();
+        let ino_of = |want: &str| {
+            events
+                .iter()
+                .find_map(|e| match e {
+                    TraceEvent::Create { file, name } if name == want => Some(*file),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (dst_ino, src_ino) = (ino_of("7.snap"), ino_of("__7.snap.tmp"));
+        let rename_at = events
+            .iter()
+            .position(|e| matches!(e, TraceEvent::Rename { .. }))
+            .expect("rename recorded");
+        let after: Vec<&TraceEvent> = events[rename_at..].iter().collect();
+        assert!(
+            !after.iter().any(|e| matches!(
+                e,
+                TraceEvent::Write { file, .. } | TraceEvent::SyncFile { file } if *file == dst_ino
+            )),
+            "I/O on an untracked file was recorded against a replaced rename target: {after:?}"
+        );
+        assert!(
+            after.iter().any(|e| matches!(
+                e,
+                TraceEvent::Write { file, bytes, .. } if *file == src_ino && bytes == b"moved"
+            )),
+            "write to the renamed file was not recorded: {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|e| matches!(e, TraceEvent::SyncFile { file } if *file == src_ino)),
+            "sync of the renamed file was not recorded: {after:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }
