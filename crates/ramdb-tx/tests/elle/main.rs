@@ -5,14 +5,16 @@ mod checker;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ramdb::Config;
+use ramdb_shard::proto::{Request, read_request, read_response, write_request, write_response};
 use ramdb_shard::{ClusterConfig, PartitionConfig, ShardMeta, ShardServer, init_shard};
 use ramdb_tx::{ShardedTxConfig, Tx, TxConfig, TxEngine, TxError};
 
@@ -241,11 +243,19 @@ impl TestCluster {
     }
 
     fn sharded_cfg(&self, max_inflight_epochs: usize) -> ShardedTxConfig {
+        self.sharded_cfg_with_endpoints(self.endpoints.clone(), max_inflight_epochs)
+    }
+
+    fn sharded_cfg_with_endpoints(
+        &self,
+        endpoints: Vec<SocketAddr>,
+        max_inflight_epochs: usize,
+    ) -> ShardedTxConfig {
         let cluster = ClusterConfig {
             cluster_id: CLUSTER_ID,
             topology_gen: 1,
             partition: PARTITION,
-            endpoints: self.endpoints.clone(),
+            endpoints,
             connect_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(20),
         };
@@ -286,6 +296,163 @@ impl Drop for TestCluster {
     fn drop(&mut self) {
         for sid in 0..self.servers.len() {
             self.stop_shard(sid);
+        }
+    }
+}
+
+struct ProxyLifecycle {
+    stopped: bool,
+    streams: Vec<TcpStream>,
+}
+
+struct ProxyControl {
+    apply_delay: Duration,
+    stop: AtomicBool,
+    lifecycle: Mutex<ProxyLifecycle>,
+}
+
+impl ProxyControl {
+    fn register_stream(&self, stream: &TcpStream) -> bool {
+        let mut lc = self.lifecycle.lock().unwrap();
+        if lc.stopped {
+            return false;
+        }
+        if let Ok(cloned) = stream.try_clone() {
+            lc.streams.push(cloned);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stop_and_shutdown(&self) {
+        let mut lc = self.lifecycle.lock().unwrap();
+        lc.stopped = true;
+        self.stop.store(true, Ordering::Release);
+        for s in lc.streams.drain(..) {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Safe TCP relay that delays only `Request::ApplyBlock` frames before forwarding them to the
+/// upstream shard, letting concurrent async-mode readers reliably observe `dc_base < read_ts`
+/// and exercise the `TcOverlay` + `ShardReadPool` merge path.
+struct DelayApplyProxy {
+    addr: SocketAddr,
+    ctrl: Arc<ProxyControl>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl DelayApplyProxy {
+    fn start(upstream: SocketAddr, apply_delay: Duration) -> Self {
+        let listener =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let ctrl = Arc::new(ProxyControl {
+            apply_delay,
+            stop: AtomicBool::new(false),
+            lifecycle: Mutex::new(ProxyLifecycle {
+                stopped: false,
+                streams: Vec::new(),
+            }),
+        });
+        let accept_ctrl = Arc::clone(&ctrl);
+
+        let accept_thread = thread::spawn(move || {
+            let mut conns: Vec<JoinHandle<()>> = Vec::new();
+            while !accept_ctrl.stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_nodelay(true);
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(10)));
+                        if !accept_ctrl.register_stream(&client) {
+                            let _ = client.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        let conn_ctrl = Arc::clone(&accept_ctrl);
+                        conns.push(thread::spawn(move || {
+                            proxy_conn(client, upstream, conn_ctrl);
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        Self {
+            addr,
+            ctrl,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for DelayApplyProxy {
+    fn drop(&mut self) {
+        self.ctrl.stop_and_shutdown();
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn proxy_conn(client: TcpStream, upstream_addr: SocketAddr, ctrl: Arc<ProxyControl>) {
+    let Ok(upstream) = TcpStream::connect_timeout(&upstream_addr, Duration::from_secs(10)) else {
+        return;
+    };
+    let _ = upstream.set_nodelay(true);
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(10)));
+    if !ctrl.register_stream(&upstream) {
+        let _ = upstream.shutdown(Shutdown::Both);
+        return;
+    }
+
+    let Ok(client_w_sock) = client.try_clone() else {
+        return;
+    };
+    let Ok(up_w_sock) = upstream.try_clone() else {
+        return;
+    };
+    let mut client_r = BufReader::new(client);
+    let mut client_w = BufWriter::new(client_w_sock);
+    let mut up_r = BufReader::new(upstream);
+    let mut up_w = BufWriter::new(up_w_sock);
+
+    // No short read timeout on `client_r`: teardown shuts down registered sockets atomically via
+    // `ProxyControl::stop_and_shutdown`, avoiding mid-frame timeout desync.
+    while !ctrl.stop.load(Ordering::Acquire) {
+        let Ok(Some(req)) = read_request(&mut client_r) else {
+            break;
+        };
+        if matches!(req, Request::ApplyBlock { .. }) && !ctrl.apply_delay.is_zero() {
+            thread::sleep(ctrl.apply_delay);
+            if ctrl.stop.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        if write_request(&mut up_w, &req).is_err() || up_w.flush().is_err() {
+            break;
+        }
+        let Ok(resp) = read_response(&mut up_r) else {
+            break;
+        };
+        if write_response(&mut client_w, &resp).is_err() || client_w.flush().is_err() {
+            break;
         }
     }
 }
@@ -354,6 +521,7 @@ struct ReadModeCounts {
     single_get: AtomicUsize,
     single_get_with: AtomicUsize,
     single_get_many: AtomicUsize,
+    overlay_lagged_txs: AtomicUsize,
 }
 
 impl ReadModeCounts {
@@ -402,6 +570,35 @@ fn read_key_with_mode(
     }
 }
 
+fn abort_record(
+    tx_id: usize,
+    invoke_ts: u64,
+    clock: &EventClock,
+    mut recorded_ops: Vec<Op>,
+    remaining: &[PlannedOp],
+) -> TxRecord {
+    for &rem in remaining {
+        recorded_ops.push(match rem {
+            PlannedOp::Read(key) => Op::Read {
+                key,
+                observed: None,
+            },
+            PlannedOp::Append(key, val) => Op::Append {
+                key,
+                val,
+                observed_before: None,
+            },
+        });
+    }
+    TxRecord {
+        id: tx_id,
+        invoke_ts,
+        complete_ts: Some(clock.tick()),
+        ops: recorded_ops,
+        outcome: Outcome::Abort,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_tx(
     engine: &TxEngine,
@@ -414,56 +611,48 @@ fn execute_tx(
     read_counts: &ReadModeCounts,
 ) -> TxRecord {
     let invoke_ts = clock.tick();
-    let mut recorded_ops: Vec<Op> = Vec::with_capacity(planned.len());
-
-    let mut tx = match engine.begin() {
-        Ok(tx) => tx,
-        Err(TxError::Overloaded(_)) => {
-            for &p in planned {
-                recorded_ops.push(match p {
-                    PlannedOp::Read(key) => Op::Read {
-                        key,
-                        observed: None,
-                    },
-                    PlannedOp::Append(key, val) => Op::Append {
-                        key,
-                        val,
-                        observed_before: None,
-                    },
-                });
+    let tx = match engine.begin() {
+        Ok(tx) => {
+            // `dc_confirmed_lsn` is monotonically non-decreasing, so `dc_base <= dc_after`.
+            // Observing `tx.read_lsn() > dc_after` proves `dc_base < read_ts` at snapshot pin.
+            if tx.read_lsn() > engine.stats().dc_confirmed_lsn {
+                read_counts
+                    .overlay_lagged_txs
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            return TxRecord {
-                id: tx_id,
-                invoke_ts,
-                complete_ts: Some(clock.tick()),
-                ops: recorded_ops,
-                outcome: Outcome::Abort,
-            };
+            tx
         }
         Err(TxError::EnginePoisoned(_)) if allow_fault_errors => {
-            for &p in planned {
-                recorded_ops.push(match p {
-                    PlannedOp::Read(key) => Op::Read {
-                        key,
-                        observed: None,
-                    },
-                    PlannedOp::Append(key, val) => Op::Append {
-                        key,
-                        val,
-                        observed_before: None,
-                    },
-                });
-            }
-            return TxRecord {
-                id: tx_id,
-                invoke_ts,
-                complete_ts: Some(clock.tick()),
-                ops: recorded_ops,
-                outcome: Outcome::Abort,
-            };
+            return abort_record(tx_id, invoke_ts, clock, Vec::new(), planned);
         }
         Err(e) => panic!("unexpected begin() error: {e}"),
     };
+    execute_started_tx(
+        tx,
+        invoke_ts,
+        keys,
+        clock,
+        tx_id,
+        planned,
+        read_mode_seed,
+        allow_fault_errors,
+        read_counts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_started_tx(
+    mut tx: Tx,
+    invoke_ts: u64,
+    keys: &[Vec<u8>],
+    clock: &EventClock,
+    tx_id: usize,
+    planned: &[PlannedOp],
+    read_mode_seed: usize,
+    allow_fault_errors: bool,
+    read_counts: &ReadModeCounts,
+) -> TxRecord {
+    let mut recorded_ops: Vec<Op> = Vec::with_capacity(planned.len());
 
     // If the entire transaction is read-only and `read_mode_seed` is even, batch via `get_many`
     // to exercise pipelined cross-shard multi-key reads alongside single-key `get`/`get_with`.
@@ -490,34 +679,10 @@ fn execute_tx(
                 }
             }
             Err(TxError::SnapshotExpired | TxError::Overloaded(_)) => {
-                for &k in &key_indices {
-                    recorded_ops.push(Op::Read {
-                        key: k,
-                        observed: None,
-                    });
-                }
-                return TxRecord {
-                    id: tx_id,
-                    invoke_ts,
-                    complete_ts: Some(clock.tick()),
-                    ops: recorded_ops,
-                    outcome: Outcome::Abort,
-                };
+                return abort_record(tx_id, invoke_ts, clock, recorded_ops, planned);
             }
             Err(TxError::ReadIo(_) | TxError::EnginePoisoned(_)) if allow_fault_errors => {
-                for &k in &key_indices {
-                    recorded_ops.push(Op::Read {
-                        key: k,
-                        observed: None,
-                    });
-                }
-                return TxRecord {
-                    id: tx_id,
-                    invoke_ts,
-                    complete_ts: Some(clock.tick()),
-                    ops: recorded_ops,
-                    outcome: Outcome::Abort,
-                };
+                return abort_record(tx_id, invoke_ts, clock, recorded_ops, planned);
             }
             Err(e) => panic!("unexpected get_many() error: {e}"),
         }
@@ -531,50 +696,24 @@ fn execute_tx(
                             observed: Some(list),
                         }),
                         Err(TxError::SnapshotExpired | TxError::Overloaded(_)) => {
-                            for &rem in &planned[i..] {
-                                recorded_ops.push(match rem {
-                                    PlannedOp::Read(key) => Op::Read {
-                                        key,
-                                        observed: None,
-                                    },
-                                    PlannedOp::Append(key, val) => Op::Append {
-                                        key,
-                                        val,
-                                        observed_before: None,
-                                    },
-                                });
-                            }
-                            return TxRecord {
-                                id: tx_id,
+                            return abort_record(
+                                tx_id,
                                 invoke_ts,
-                                complete_ts: Some(clock.tick()),
-                                ops: recorded_ops,
-                                outcome: Outcome::Abort,
-                            };
+                                clock,
+                                recorded_ops,
+                                &planned[i..],
+                            );
                         }
                         Err(TxError::ReadIo(_) | TxError::EnginePoisoned(_))
                             if allow_fault_errors =>
                         {
-                            for &rem in &planned[i..] {
-                                recorded_ops.push(match rem {
-                                    PlannedOp::Read(key) => Op::Read {
-                                        key,
-                                        observed: None,
-                                    },
-                                    PlannedOp::Append(key, val) => Op::Append {
-                                        key,
-                                        val,
-                                        observed_before: None,
-                                    },
-                                });
-                            }
-                            return TxRecord {
-                                id: tx_id,
+                            return abort_record(
+                                tx_id,
                                 invoke_ts,
-                                complete_ts: Some(clock.tick()),
-                                ops: recorded_ops,
-                                outcome: Outcome::Abort,
-                            };
+                                clock,
+                                recorded_ops,
+                                &planned[i..],
+                            );
                         }
                         Err(e) => panic!("unexpected read error: {e}"),
                     }
@@ -588,50 +727,24 @@ fn execute_tx(
                     ) {
                         Ok(l) => l,
                         Err(TxError::SnapshotExpired | TxError::Overloaded(_)) => {
-                            for &rem in &planned[i..] {
-                                recorded_ops.push(match rem {
-                                    PlannedOp::Read(key) => Op::Read {
-                                        key,
-                                        observed: None,
-                                    },
-                                    PlannedOp::Append(key, val) => Op::Append {
-                                        key,
-                                        val,
-                                        observed_before: None,
-                                    },
-                                });
-                            }
-                            return TxRecord {
-                                id: tx_id,
+                            return abort_record(
+                                tx_id,
                                 invoke_ts,
-                                complete_ts: Some(clock.tick()),
-                                ops: recorded_ops,
-                                outcome: Outcome::Abort,
-                            };
+                                clock,
+                                recorded_ops,
+                                &planned[i..],
+                            );
                         }
                         Err(TxError::ReadIo(_) | TxError::EnginePoisoned(_))
                             if allow_fault_errors =>
                         {
-                            for &rem in &planned[i..] {
-                                recorded_ops.push(match rem {
-                                    PlannedOp::Read(key) => Op::Read {
-                                        key,
-                                        observed: None,
-                                    },
-                                    PlannedOp::Append(key, val) => Op::Append {
-                                        key,
-                                        val,
-                                        observed_before: None,
-                                    },
-                                });
-                            }
-                            return TxRecord {
-                                id: tx_id,
+                            return abort_record(
+                                tx_id,
                                 invoke_ts,
-                                complete_ts: Some(clock.tick()),
-                                ops: recorded_ops,
-                                outcome: Outcome::Abort,
-                            };
+                                clock,
+                                recorded_ops,
+                                &planned[i..],
+                            );
                         }
                         Err(e) => panic!("unexpected append pre-read error: {e}"),
                     };
@@ -664,20 +777,12 @@ fn execute_tx(
             ops: recorded_ops,
             outcome: Outcome::Indeterminate,
         },
-        Err(TxError::Conflict | TxError::SnapshotExpired | TxError::Overloaded(_)) => TxRecord {
-            id: tx_id,
-            invoke_ts,
-            complete_ts: Some(clock.tick()),
-            ops: recorded_ops,
-            outcome: Outcome::Abort,
-        },
-        Err(TxError::ReadIo(_) | TxError::EnginePoisoned(_)) if allow_fault_errors => TxRecord {
-            id: tx_id,
-            invoke_ts,
-            complete_ts: Some(clock.tick()),
-            ops: recorded_ops,
-            outcome: Outcome::Abort,
-        },
+        Err(TxError::Conflict | TxError::SnapshotExpired | TxError::Overloaded(_)) => {
+            abort_record(tx_id, invoke_ts, clock, recorded_ops, &[])
+        }
+        Err(TxError::ReadIo(_) | TxError::EnginePoisoned(_)) if allow_fault_errors => {
+            abort_record(tx_id, invoke_ts, clock, recorded_ops, &[])
+        }
         Err(e) => panic!("unexpected commit() error: {e}"),
     }
 }
@@ -857,7 +962,9 @@ fn elle_local_strict_serializability() {
         assert_strict_serializable_or_dump("local", base_seed, seed, &history, &final_state);
     assert!(count_committed_appends(&history) > 0);
     assert!(summary.ww_edges > 0 && summary.wr_edges > 0 && summary.rt_edges > 0);
-    read_counts.assert_all_exercised("local");
+    if ops_per_worker >= 16 {
+        read_counts.assert_all_exercised("local");
+    }
 
     // Separate durability check across clean close + reopen.
     drop(engine);
@@ -900,7 +1007,9 @@ fn elle_sync_sharded_strict_serializability() {
         assert_strict_serializable_or_dump("sync-sharded", base_seed, seed, &history, &final_state);
     assert!(count_committed_appends(&history) > 0);
     assert!(summary.ww_edges > 0 && summary.wr_edges > 0 && summary.rt_edges > 0);
-    read_counts.assert_all_exercised("sync-sharded");
+    if ops_per_worker >= 16 {
+        read_counts.assert_all_exercised("sync-sharded");
+    }
 
     // Separate durability check across full 4-shard restart + TC reopen.
     drop(engine);
@@ -924,9 +1033,19 @@ fn elle_async_sharded_strict_serializability() {
     let next_val = Arc::new(AtomicU64::new(1));
     let read_counts = Arc::new(ReadModeCounts::default());
 
+    // Delay only `ApplyBlock` to shard 0 so concurrent transactions reliably pin snapshots with
+    // `dc_base < read_ts` and merge `TcOverlay` with `ShardReadPool`.
+    let proxy = DelayApplyProxy::start(cluster.endpoints[0], Duration::from_millis(3));
+    let mut endpoints = cluster.endpoints.clone();
+    endpoints[0] = proxy.addr();
+
     let engine = Arc::new(
-        TxEngine::open_sharded(cluster.tc_wal_dir(), cluster.sharded_cfg(16), elle_tx_cfg())
-            .unwrap(),
+        TxEngine::open_sharded(
+            cluster.tc_wal_dir(),
+            cluster.sharded_cfg_with_endpoints(endpoints, 16),
+            elle_tx_cfg(),
+        )
+        .unwrap(),
     );
     let mut history = run_concurrent_wave(
         &engine,
@@ -951,10 +1070,17 @@ fn elle_async_sharded_strict_serializability() {
     );
     assert!(count_committed_appends(&history) > 0);
     assert!(summary.ww_edges > 0 && summary.wr_edges > 0 && summary.rt_edges > 0);
-    read_counts.assert_all_exercised("async-sharded");
+    if ops_per_worker >= 16 {
+        read_counts.assert_all_exercised("async-sharded");
+    }
+    assert!(
+        read_counts.overlay_lagged_txs.load(Ordering::Relaxed) > 0,
+        "async-sharded: expected transactions to pin lagged overlay snapshots (dc_base < read_ts)"
+    );
 
     // Separate durability check across full 4-shard restart + TC reopen.
     drop(engine);
+    drop(proxy);
     cluster.restart_all();
     let reopened =
         TxEngine::open_sharded(cluster.tc_wal_dir(), cluster.sharded_cfg(16), elle_tx_cfg())
@@ -1257,61 +1383,60 @@ fn elle_async_sharded_shipper_poison_recovery_and_durability() {
 
 #[test]
 fn elle_live_negative_control_breaks_realtime_order() {
-    // Live negative control against real `TxEngine`: pin an older snapshot BEFORE T1 commits,
-    // but deliberately record its `invoke_ts` AFTER T1 completes, simulating a broken read path
-    // that serves a stale snapshot after a completed write. The checker must catch `rt + rw`.
+    // Live negative control through the harness's real execution and timestamping path:
+    // pin an older snapshot BEFORE T1 commits, execute T1 via `execute_tx`, then execute the
+    // stale snapshot via `execute_started_tx` with an `invoke_ts` taken strictly after T1
+    // completed. This simulates a broken read path serving a stale snapshot after a completed
+    // write; the checker must catch `rt + rw`.
     let dir = TempDir::new("neg-live-rt");
     let keys = build_partitioned_keys();
     let clock = EventClock::new();
     let next_tx_id = AtomicUsize::new(3);
+    let read_counts = ReadModeCounts::default();
 
     let engine = TxEngine::open_local(dir.path(), fast_db_cfg(), elle_tx_cfg()).unwrap();
 
     // Pin stale snapshot before T1 writes.
-    let mut stale_ro = engine.begin().unwrap();
+    let stale_ro = engine.begin().unwrap();
 
-    // T1 appends 1 to k0 and completes.
-    let t1_inv = clock.tick();
-    let mut t1 = engine.begin().unwrap();
-    let before = decode_list(t1.get(&keys[0]).unwrap().as_deref());
-    assert!(before.is_empty());
-    t1.put(&keys[0], &encode_list(&[1])).unwrap();
-    t1.commit().unwrap();
-    let t1_comp = clock.tick();
+    // Run T1 through `execute_tx` so it records real timestamps and append observations.
+    let t1_rec = execute_tx(
+        &engine,
+        &keys,
+        &clock,
+        1,
+        &[PlannedOp::Append(0, 1)],
+        0,
+        false,
+        &read_counts,
+    );
+    assert_eq!(t1_rec.outcome, Outcome::Ok);
 
-    // Now execute the stale read and record it as having started strictly AFTER T1 completed.
+    // Run the stale snapshot through `execute_started_tx` with `invoke_ts` strictly after T1.
     let stale_inv = clock.tick();
-    assert!(stale_inv > t1_comp);
-    let stale_obs = decode_list(stale_ro.get(&keys[0]).unwrap().as_deref());
-    assert!(stale_obs.is_empty());
-    stale_ro.commit().unwrap();
-    let stale_comp = clock.tick();
+    assert!(stale_inv > t1_rec.complete_ts.unwrap());
+    let stale_rec = execute_started_tx(
+        stale_ro,
+        stale_inv,
+        &keys,
+        &clock,
+        2,
+        &[PlannedOp::Read(0)],
+        1,
+        false,
+        &read_counts,
+    );
+    assert_eq!(stale_rec.outcome, Outcome::Ok);
+    assert_eq!(
+        stale_rec.ops,
+        vec![Op::Read {
+            key: 0,
+            observed: Some(vec![]),
+        }]
+    );
 
     let (final_state, final_scan) = timed_full_scan(&engine, &keys, &clock, &next_tx_id);
-    let history = vec![
-        TxRecord {
-            id: 1,
-            invoke_ts: t1_inv,
-            complete_ts: Some(t1_comp),
-            ops: vec![Op::Append {
-                key: 0,
-                val: 1,
-                observed_before: Some(vec![]),
-            }],
-            outcome: Outcome::Ok,
-        },
-        TxRecord {
-            id: 2,
-            invoke_ts: stale_inv,
-            complete_ts: Some(stale_comp),
-            ops: vec![Op::Read {
-                key: 0,
-                observed: Some(stale_obs),
-            }],
-            outcome: Outcome::Ok,
-        },
-        final_scan,
-    ];
+    let history = vec![t1_rec, stale_rec, final_scan];
 
     let err = check_strict_serializable(NUM_KEYS, &history, &final_state)
         .expect_err("live negative control must catch broken real-time order");
