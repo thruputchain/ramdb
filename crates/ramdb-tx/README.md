@@ -1,6 +1,6 @@
 # ramdb-tx
 
-Deuteronomy-style strictly serializable transaction layer built on [`ramdb`](../README.md) and [`ramdb-shard`](../sharded/README.md).
+Deuteronomy-style strictly serializable transaction layer built on [RamDB](https://github.com/thruputchain/ramdb) (`ramdb`) and [`ramdb-shard`](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-shard/README.md).
 
 `ramdb-tx` separates transaction concurrency control (TC) from the underlying RAM-resident record store (DC), stays 100% safe Rust (`#![forbid(unsafe_code)]`), and adds zero third-party dependencies beyond the workspace's `libc`-only core.
 
@@ -66,7 +66,7 @@ fn main() -> ramdb_tx::Result<()> {
 
 ## Tests & Benchmarks
 
-See [`../docs/benchmarks.md`](../docs/benchmarks.md) for Linux EPYC 9554 and macOS M4 Max `tx_bench` results.
+See [`docs/benchmarks.md`](https://github.com/thruputchain/ramdb/blob/main/docs/benchmarks.md) for Linux EPYC 9554 and macOS M4 Max `tx_bench` results.
 
 ```bash
 # Unit, local serializability, and sharded integration tests (debug and release)

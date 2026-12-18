@@ -1,0 +1,17 @@
+[package]
+name = "ramdb-tx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Deuteronomy-style strictly serializable transaction layer built on RamDB."
+readme = "README.md"
+keywords = ["database", "kv", "transactions", "serializable", "ramdb"]
+categories = ["database-implementations", "concurrency"]
+
+[dependencies]
+ramdb = { version = "0.1.0", path = "../ramdb" }
+ramdb-shard = { version = "0.1.0", path = "../ramdb-shard" }

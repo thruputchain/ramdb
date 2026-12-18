@@ -1,26 +1,27 @@
-# Working with ramdb
+# Working with RamDB
 
-If you're building an application, start with [Using ramdb](#using-ramdb).
+If you're building an application, start with [Using RamDB](#using-ramdb).
 If you're changing or reviewing the engine, start with
-[Contributing to ramdb](#contributing-to-ramdb).
+[Contributing to RamDB](#contributing-to-ramdb).
 
-## Using ramdb
+## Using RamDB
 
-Choose `ramdb` for point lookups, updates, deletes and full scans when the live
+Choose RamDB (`ramdb`) for point lookups, updates, deletes and full scans when the live
 state fits in RAM. Budget extra memory for old versions pinned by `ReadView` and
 for snapshot staging. There are no ordered range scans or secondary indexes.
-See the [quick start](README.md#quick-start) and the public API in [src/lib.rs](src/lib.rs).
+See the [quick start](README.md#quick-start) and the public API in [crates/ramdb/src/lib.rs](crates/ramdb/src/lib.rs).
 
 ### Pick an example
 
 | If you need to… | Start here |
 | --- | --- |
-| Apply transfers and audit balances while writes continue | [ledger.rs](examples/ledger.rs) |
-| Batch independent client writes and acknowledge them after commit | [group_commit.rs](examples/group_commit.rs) |
-| Coordinate several embedded databases in one process | [sharded.rs](examples/sharded.rs) |
-| Partition state across processes or hosts | [ramdb-shard](sharded/README.md) |
+| Apply transfers and audit balances while writes continue | [ledger.rs](crates/ramdb/examples/ledger.rs) |
+| Batch independent client writes and acknowledge them after commit | [group_commit.rs](crates/ramdb/examples/group_commit.rs) |
+| Coordinate several embedded databases in one process | [sharded.rs](crates/ramdb/examples/sharded.rs) |
+| Partition state across processes or hosts | [ramdb-shard](crates/ramdb-shard/README.md) |
+| Run strictly serializable key-value transactions (local or sharded) | [ramdb-tx](crates/ramdb-tx/README.md) |
 
-Run an example from the repository root with `cargo run --example ledger`.
+Run an example from the repository root with `cargo run -p ramdb --example ledger`.
 Use `group_commit` or `sharded` for the other examples.
 
 ### Read consistent state and commit a batch
@@ -69,9 +70,9 @@ suspected. See the [recovery rules](docs/storage-format.md#recovery-and-torn-tai
 - With `ramdb-shard`, persist each deterministic block in an external log
   before `commit_block`. After an uncertain commit, discard the coordinator,
   call `connect_and_recover` and replay from `confirmed_lsn()`. The application
-  owns the log, replay and replication. See the [shard protocol](sharded/README.md#protocol--safety-invariants).
+  owns the log, replay and replication. See the [shard protocol](crates/ramdb-shard/README.md#protocol--safety-invariants).
 
-## Contributing to ramdb
+## Contributing to RamDB
 
 Trace the public operation through its callers and tests before editing.
 Identify the invariant the change must preserve. For a bug fix, add a
@@ -79,19 +80,19 @@ regression test that reproduces the failure.
 
 | Area | Where to look | What to preserve |
 | --- | --- | --- |
-| Epochs, live APIs & readers | `src/lib.rs`, `src/live.rs`, `src/version.rs`, `src/map.rs` | Publish only durable commits to `Reader`/`ReadView`. A view at LSN N sees versions with LSN < N. Retain every version a pinned view can see. |
-| Memory arena & cleaner | `src/arena.rs`, `src/map.rs` | Keep `src/map.rs` 100% safe Rust and `Option<Entry>` at 32 bytes. Never hold `SegmentPool.state` across `mmap`/`madvise`/`munmap`. Keep RSS bounded under mixed-size churn. |
-| Write path | `src/wal.rs`, `src/map.rs` | Preserve same-key order across WAL append, map mutation and replay. Keep the write-head to shard lock order. |
-| Snapshots and cleanup | `src/lib.rs`, `src/snapshot.rs`, `src/recovery.rs` | Release shard locks before disk I/O. Wait for [directory sync after rename](docs/storage-format.md#online-full-snapshot-sync_and_snapshot) and respect `min_retained_lsn` before reclaiming history. |
-| Storage format | `src/format.rs`, `src/recovery.rs`, `src/os.rs` | Check compatibility with existing files. Keep verification read-only and distinguish interior corruption from a torn final tail. |
-| Distributed shards | `sharded/src/` | Preserve partition routing, coordinator fencing and rollback to the last common LSN after a partial commit. |
-| Transactions | `tx/src/` | Preserve strict serializability, fail-closed `Tx` poisoning on error, and zero-`unsafe` / `libc`-only footprint. |
+| Epochs, live APIs & readers | `crates/ramdb/src/lib.rs`, `live.rs`, `version.rs`, `map.rs` | Publish only durable commits to `Reader`/`ReadView`. A view at LSN N sees versions with LSN < N. Retain every version a pinned view can see. |
+| Memory arena & cleaner | `crates/ramdb/src/arena.rs`, `map.rs` | Keep `map.rs` 100% safe Rust and `Option<Entry>` at 32 bytes. Never hold `SegmentPool.state` across `mmap`/`madvise`/`munmap`. Keep RSS bounded under mixed-size churn. |
+| Write path | `crates/ramdb/src/wal.rs`, `map.rs` | Preserve same-key order across WAL append, map mutation and replay. Keep the write-head to shard lock order. |
+| Snapshots and cleanup | `crates/ramdb/src/lib.rs`, `snapshot.rs`, `recovery.rs` | Release shard locks before disk I/O. Wait for [directory sync after rename](docs/storage-format.md#online-full-snapshot-sync_and_snapshot) and respect `min_retained_lsn` before reclaiming history. |
+| Storage format | `crates/ramdb/src/format.rs`, `recovery.rs`, `os.rs` | Check compatibility with existing files. Keep verification read-only and distinguish interior corruption from a torn final tail. |
+| Distributed shards | `crates/ramdb-shard/src/` | Preserve partition routing, coordinator fencing and rollback to the last common LSN after a partial commit. |
+| Transactions | `crates/ramdb-tx/src/` | Preserve strict serializability, fail-closed `Tx` poisoning on error, and zero-`unsafe` / `libc`-only footprint. |
 
 ### Code and comments
 
 - Prefer self-documenting code over comments that can drift from the implementation.
 - Comment non-obvious invariants, lock ordering, atomic memory ordering, wire/on-disk layouts, and `SAFETY:` preconditions. Avoid line-by-line narration, redundant formulas, and commit-history commentary.
-- Keep `ramdb` core, `ramdb-shard`, and `ramdb-tx` strictly `libc`-only with `src/map.rs` and `tx/src/` 100% safe Rust.
+- Keep `ramdb` core, `ramdb-shard`, and `ramdb-tx` strictly `libc`-only with `crates/ramdb/src/map.rs` and `crates/ramdb-tx/src/` 100% safe Rust.
 
 Read [religion.md](docs/religion.md) for core systems beliefs and engineering
 invariants, [architecture.md](docs/architecture.md) for the lock order,

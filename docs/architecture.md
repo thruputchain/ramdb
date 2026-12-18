@@ -1,6 +1,6 @@
-# ramdb Architecture
+# RamDB Architecture
 
-This document describes the architecture, lock hierarchy, durability and failure contract, segment pool & memory layout, MVCC visibility and garbage collection invariants, online snapshots, opt-in live batch APIs, and `unsafe` boundaries of `ramdb`. See [docs/religion.md](religion.md) for the systems beliefs and tradeoffs behind these choices, [docs/storage-format.md](storage-format.md) for the on-disk format, and [docs/testing.md](testing.md) for fault and crash verification.
+This document describes the architecture, lock hierarchy, durability and failure contract, segment pool & memory layout, MVCC visibility and garbage collection invariants, online snapshots, opt-in live batch APIs, and `unsafe` boundaries of RamDB (`ramdb`). See [docs/religion.md](religion.md) for the systems beliefs and tradeoffs behind these choices, [docs/storage-format.md](storage-format.md) for the on-disk format, and [docs/testing.md](testing.md) for fault and crash verification.
 
 ## System Overview
 
@@ -45,7 +45,7 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 5. **Callback rule:** `get_with`, `get_tagged_with`, `for_each`, `for_each_tagged`, and `live::LatestReader::scan_partition_tagged` invoke user callbacks while holding a shard read lock; callbacks must not re-enter the database.
 6. **Fail-stop lock poisoning:** `ramdb` intentionally uses standard lock poisoning (`.lock().unwrap()` / `.write().unwrap()`) rather than silently recovering poisoned locks. If a thread panics while holding a mutex or shard write lock (for example while mutating a shard, write head, or version tracker), subsequent calls fail-stop via poison panic instead of risking partial or divergent in-memory state being committed to the WAL. (In Rust `std::sync::RwLock`, panics while holding a read lock — such as inside a `get_with`/`for_each` callback — unwind without poisoning the lock; `SnapshotFinishGuard` also recovers `SnapshotResultSlot::result` on panic so `SnapshotHandle::wait()` never hangs.) Callers that need recovery after a worker panic must restart/reopen the `Database` from its durable WAL and snapshots.
 
-## Durability & Failure Contract (`src/lib.rs`, `src/wal.rs`, `src/recovery.rs`)
+## Durability & Failure Contract (`crates/ramdb/src/lib.rs`, `wal.rs`, `recovery.rs`)
 
 - **LSN numbering & visibility:** Exclusive committed LSN starts at `0` on an empty database and increments by `1` on each successful `sync()`. `Database::get*`/`for_each` observe uncommitted writes (read-your-own-writes), `Reader::get*` observes strictly committed state without a global lock, and `ReadView` pins an exact committed LSN for multi-key atomic reads and scans.
 - **Same-key concurrent writers:** If two concurrent `Writer` handles mutate the same key inside one `Epoch`, the winning value is nondeterministic (though in-memory state and WAL replay always agree). Deterministic state machines should partition keys across writers or serialize conflicting keys before applying.
@@ -58,7 +58,7 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 - **macOS sync mode:** `Config::full_fsync` defaults to `true` (`fcntl(F_FULLFSYNC)`) on macOS for power-loss durability. Set `full_fsync: false` for plain `fsync(2)` when benchmarking. Ignored on Linux (`fdatasync(2)`).
 - **Empty keys:** Rejected on write and during recovery (`Error::InvalidArgument` / `Error::Corruption`).
 
-## In-Memory Table (`src/map.rs`, `src/arena.rs`)
+## In-Memory Table (`crates/ramdb/src/map.rs`, `arena.rs`)
 
 - **Single-hash routing:** Each key is hashed once with keyed SipHash-2-4 (random 128-bit OS entropy key generated on open). Low bits select the shard; middle bits index the open-addressed table; top 7 bits form a 1-byte `ctrl` fingerprint (`0x80..=0xFF`, 64 tags per cache line; `0x00` = empty, `0x01` = deleted slot).
 - **Compact 32-byte `Option<Entry>` slots:** Each `Entry` uses a `NonZeroU32` segment handle niche so `Option<Entry>` stays 32 bytes (two entries per cache line). Aligned records up to 32 KiB (12-byte self-describing header `owner`/`key_len`/`val_len` + key + value, max `32,756 B` live `key + value`) live in shard-owned 64 KiB `Segment`s. Larger records (`> 32 KiB`, up to the 4 MiB format limit) use dedicated fallback allocations.
@@ -68,22 +68,22 @@ To prevent deadlocks, locks are always acquired in the following strict partial 
 - **Flat slab drop:** Because `OldVersion` chains are indexed into a flat `Vec<OldVersion>`, dropping an arbitrarily long version chain on a small thread stack never recurses.
 - **Bimodal cost-benefit segment cleaning (`fresh_head` vs `survivor_head`):** Variable-size writes bump-allocate from `fresh_head`. When a closed segment reaches `live_bytes == 0` (or `survivor_head` empties), it returns to the shared `SegmentPool` immediately with zero copying. Otherwise, incremental cost-benefit cleaning (`(dead_bytes * age_weight * 1024) / (live_bytes + 4096)`) rescues live records from fragmented closed segments (`< 50%` live on foreground rollover, `< 65%` live during background GC) into `survivor_head`, separating long-lived cold survivors from short-lived fresh writes and returning empty 64 KiB segments to the pool under the shard write lock (safe without EBR or hazard pointers because readers only borrow under `ShardSlot.lock.read()`).
 
-### Shared `mmap` Segment Pool & Memory Behavior (`src/arena.rs`)
+### Shared `mmap` Segment Pool & Memory Behavior (`crates/ramdb/src/arena.rs`)
 
 `ramdb` does not set a `#[global_allocator]` and stays strictly `libc`-only so host applications retain full control over their allocator and dependency tree.
 
-All KV records and `> 32 B` MVCC history up to 32 KiB aligned record size are served from a shared `SegmentPool` (`src/arena.rs`) carved from 4 MiB anonymous `mmap` chunks (`64 × 64 KiB` segments per chunk, keeping VMA counts well below Linux's `vm.max_map_count`):
+All KV records and `> 32 B` MVCC history up to 32 KiB aligned record size are served from a shared `SegmentPool` (`crates/ramdb/src/arena.rs`) carved from 4 MiB anonymous `mmap` chunks (`64 × 64 KiB` segments per chunk, keeping VMA counts well below Linux's `vm.max_map_count`):
 - **Demand-paged small-DB RSS:** On Linux, 4 MiB chunks set `MADV_NOHUGEPAGE` so small shards fault only the 4 KiB pages they write rather than triggering 2 MiB Transparent Huge Page amplification.
 - **Fungible OS reclamation:** Up to 128 segments (8 MiB) stay warm for zero-syscall reuse. Excess returned segments release physical pages outside the pool mutex (`MADV_DONTNEED` on Linux, `MADV_FREE` on macOS), and fully cold 4 MiB chunks above `MIN_RETAINED_CHUNKS` unmap in O(1) time via `u64` bitmasks (`cold_chunks`).
 - **No external allocator required:** Bypassing `glibc` `malloc` for KV records and history avoids both `glibc` `mmap_lock` contention and multi-cycle size-class arena bloat (RSS stays bounded across mixed `16 B <-> 1 KiB <-> 16 KiB` size-class shifts without linking `jemalloc`). Applications may still configure `jemalloc` or `mimalloc` for their own host allocations if desired.
 
-## Opt-In Live & Parallel Batch APIs (`src/live.rs`, `src/lib.rs`)
+## Opt-In Live & Parallel Batch APIs (`crates/ramdb/src/live.rs`, `lib.rs`)
 
 For host engines (such as block executors with their own thread pool) that need uncommitted read visibility or parallel batch application without spawning new threads per batch:
 - **`live::LatestReader` (`Database::latest_reader`):** Lock-free handle (`Clone + Send + Sync`) that reads the latest head version under `ShardSlot.lock.read()`, including uncommitted writes in the active epoch, and supports partition-level scans (`scan_partition_tagged`). Because it reads raw in-memory state, it does not check `Database` poison status; the coordinator owns epoch/poison lifecycles.
 - **`Database::apply_parallel` & `Database::apply_partitions` (`live::ParallelWriter`):** Apply a batch of mutations into the active epoch using either a caller-owned thread pool (`apply_parallel`, passing a `Send + Sync` `ParallelWriter` scoped to the closure) or `ramdb`-scoped worker threads (`apply_partitions`). Callers using `apply_parallel` must join all worker threads before the closure returns; if the closure returns `Err` or unwinds after applying a mutation, the `Database` is poisoned.
 
-## MVCC Visibility and Garbage Collection (`src/version.rs`, `src/map.rs`)
+## MVCC Visibility and Garbage Collection (`crates/ramdb/src/version.rs`, `map.rs`)
 
 ### Version Invariants
 - Every committed mutation in epoch `E` is stamped with `lsn = E` (`0`-based). After `sync()` completes, `committed_lsn` advances atomically to `E + 1` (exclusive upper bound).
@@ -103,7 +103,7 @@ Let `gc_committed` be `committed_lsn` and `active_views` be the sorted list of a
 - **Fast inline path:** `VersionTracker` maintains `fast_gc_safe_lsn = min(committed_lsn, oldest_active_view_lsn)`. When `entry.lsn < fast_gc_safe_lsn`, no active or future reader can see `entry.prev`, allowing writers to reuse `entry.prev` in place and piggyback-prune committed dirty entries in the same shard.
 - **Non-oldest pin reclamation:** When a middle `ReadView` drops (or all views drop), `VersionTracker` wakes `ramdb-bg`, which acquires `gc_sweep_mu` and sweeps only shards set in the `dirty_shards` bitset using the exact interval check above.
 
-## Unified Snapshots (`src/snapshot.rs`)
+## Unified Snapshots (`crates/ramdb/src/snapshot.rs`)
 
 Snapshotting requires no write hooks, no writer mutex, and no drain barrier:
 1. `sync_and_snapshot()` commits `end_lsn`, advances `committed_lsn`, and pins a `ReadView` at `end_lsn` while `&mut self` prevents newer epochs from committing in between.
@@ -116,7 +116,7 @@ Snapshotting requires no write hooks, no writer mutex, and no drain barrier:
 `ramdb` provides the single-database retention and rollback primitives (`Config::min_retained_lsn`, `Database::set_min_retained_lsn`, and `Database::open_truncate`) that allow multi-shard clusters with an external deterministic block log to commit without distributed two-phase commit:
 - Each shard commits block `H - 1` (reaching exclusive LSN `H`) with a single local `sync()`, and only advances `set_min_retained_lsn(Some(H))` once every shard confirms `H`.
 - Post-snapshot and background cleanup are bounded by `min(max_snapshot_end_lsn, min_retained_lsn)`, preserving the history needed to roll an ahead shard back via `open_truncate(dir, common_lsn, cfg)` after a partial crash.
-- See [`sharded/README.md`](../sharded/README.md#protocol--safety-invariants) for the full multi-process `ramdb-shard` fencing, recovery, and offline resharding protocol.
+- See [`crates/ramdb-shard/README.md`](../crates/ramdb-shard/README.md#protocol--safety-invariants) for the full multi-process `ramdb-shard` fencing, recovery, and offline resharding protocol.
 
 ## Dependency Footprint & `unsafe` Audit
 
@@ -126,11 +126,11 @@ ramdb v0.1.0
 └── libc v0.2.191
 ```
 
-Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with pure-safe fallback), framing, and threading use `std` only. The sibling workspace crates [`ramdb-shard`](../sharded/README.md) (`ramdb` + `libc`) and [`ramdb-tx`](../tx/README.md) (`ramdb` + `ramdb-shard`, `#![forbid(unsafe_code)]`) share the same `libc`-only dependency boundary. All `unsafe` code in the `ramdb` library crate is isolated to three leaf modules:
+Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with pure-safe fallback), framing, and threading use `std` only. The sibling workspace crates [`ramdb-shard`](../crates/ramdb-shard/README.md) (`ramdb` + `libc`) and [`ramdb-tx`](../crates/ramdb-tx/README.md) (`ramdb` + `ramdb-shard`, `#![forbid(unsafe_code)]`) share the same `libc`-only dependency boundary. All `unsafe` code in the `ramdb` library crate is isolated to three leaf modules:
 
 | Module | Scope | Justification |
 | --- | --- | --- |
-| `src/os.rs` | Unix/OS syscalls (`fdatasync`, `fsync`, `fcntl(F_FULLFSYNC)`, `flock`, `writev`, `arc4random_buf`/`getrandom`) | Direct libc FFI wrappers over valid borrowed descriptors/buffers with checked return values (except `void` `arc4random_buf` and best-effort `flock(LOCK_UN)` on drop). |
-| `src/crc32c.rs` | ARMv8 (`__crc32c*`) and x86_64 SSE4.2 (`_mm_crc32_*`) intrinsics plus aligned `*const u64` loads | Guarded by runtime feature detection (`is_aarch64_feature_detected!` / `is_x86_feature_detected!`) with alignment and length bounds checks; pure-safe fallback otherwise. |
-| `src/arena.rs` | Anonymous `mmap` / `munmap` / `madvise` (`MADV_NOHUGEPAGE`, `MADV_DONTNEED`/`MADV_FREE`) and exclusive `Segment` slice views | Isolated 64 KiB segment pool carved from 4 MiB chunks; chunks stay pinned while any `Segment` is checked out and `madvise` runs only on exclusively owned slots. |
+| `crates/ramdb/src/os.rs` | Unix/OS syscalls (`fdatasync`, `fsync`, `fcntl(F_FULLFSYNC)`, `flock`, `writev`, `arc4random_buf`/`getrandom`) | Direct libc FFI wrappers over valid borrowed descriptors/buffers with checked return values (except `void` `arc4random_buf` and best-effort `flock(LOCK_UN)` on drop). |
+| `crates/ramdb/src/crc32c.rs` | ARMv8 (`__crc32c*`) and x86_64 SSE4.2 (`_mm_crc32_*`) intrinsics plus aligned `*const u64` loads | Guarded by runtime feature detection (`is_aarch64_feature_detected!` / `is_x86_feature_detected!`) with alignment and length bounds checks; pure-safe fallback otherwise. |
+| `crates/ramdb/src/arena.rs` | Anonymous `mmap` / `munmap` / `madvise` (`MADV_NOHUGEPAGE`, `MADV_DONTNEED`/`MADV_FREE`) and exclusive `Segment` slice views | Isolated 64 KiB segment pool carved from 4 MiB chunks; chunks stay pinned while any `Segment` is checked out and `madvise` runs only on exclusively owned slots. |
 | All other modules (`lib.rs`, `live.rs`, `map.rs`, `version.rs`, `wal.rs`, `snapshot.rs`, `recovery.rs`, `format.rs`, `siphash.rs`, `error.rs`) | **0 lines of `unsafe`** | 100% safe Rust. |

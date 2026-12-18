@@ -26,7 +26,7 @@ This repository contains:
   (`shardd`, `Coordinator`, `ShardReadPool`, offline resharding). Note that
   `shardd` speaks an unauthenticated binary TCP protocol intended only for
   trusted private cluster networks or authenticating tunnels (see
-  [sharded/README.md](sharded/README.md)).
+  [crates/ramdb-shard/README.md](crates/ramdb-shard/README.md)).
 - `ramdb-tx`: the Deuteronomy-style strictly serializable transaction layer
   (`TxEngine`, `TcLog`, `TcOverlay`).
 

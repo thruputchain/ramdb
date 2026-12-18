@@ -1,6 +1,6 @@
 # ramdb-shard
 
-Zero-2PC multi-process / multi-host sharded state layer built on `ramdb` (`ramdb` + `libc` only, zero extra dependencies).
+Zero-2PC multi-process / multi-host sharded state layer built on [RamDB](https://github.com/thruputchain/ramdb) (`ramdb` + `libc` only, zero extra dependencies).
 
 `ramdb-shard` scales deterministic RAM-resident state horizontally across machines when dataset size exceeds one host's memory, without distributed two-phase commit (`2PC`) or per-shard Raft. Each shard owns an independent `ramdb::Database` (WAL, snapshot stream, and lock domain), and the coordinator aligns shard heights on crash recovery by rolling ahead shards back to `min(shard_lsns)` and replaying from an external deterministic block log.
 
@@ -65,15 +65,15 @@ Defaults: `PREFIX_LEN = 0` (full-key hash), `WAL_THRESHOLD_BYTES = 128 MiB`, `RI
 
 ## Sizing & Custom Multi-Shard Coordinators
 
-`ramdb` has low per-instance overhead (two background threads per open `Database`: `ramdb-wal` and `ramdb-bg`). When running many independent shards in one process (see [`../examples/sharded.rs`](../examples/sharded.rs)) or tuning custom `ShardServer` instances:
+`ramdb` has low per-instance overhead (two background threads per open `Database`: `ramdb-wal` and `ramdb-bg`). When running many independent shards in one process (see [`sharded.rs`](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb/examples/sharded.rs)) or tuning custom `ShardServer` instances:
 
 - **Scale per-shard tables and write heads down:** lower `Config::lock_shards` (for example `64` or `128`) and `Config::write_heads` (for example `2` or `4`) so shard tables and write-head buffers scale cleanly with shard count (`shardd` defaults to `lock_shards: 64` and `write_heads: 4`).
 - **Commit and recover in parallel:** each shard owns an independent WAL, snapshot stream, and lock domain, so block commits and crash recovery parallelize across threads or hosts.
-- **Zero-2PC `min_retained_lsn` contract:** follow the single-DB retention contract in [`../docs/architecture.md#zero-2pc-multi-shard-rollback-min_retained_lsn`](../docs/architecture.md#zero-2pc-multi-shard-rollback-min_retained_lsn) and [Protocol & Safety Invariants](#protocol--safety-invariants) above (see also [`../docs/storage-format.md`](../docs/storage-format.md) for the underlying WAL/snapshot format).
+- **Zero-2PC `min_retained_lsn` contract:** follow the single-DB retention contract in [`docs/architecture.md`](https://github.com/thruputchain/ramdb/blob/main/docs/architecture.md#zero-2pc-multi-shard-rollback-min_retained_lsn) and [Protocol & Safety Invariants](#protocol--safety-invariants) above (see also [`docs/storage-format.md`](https://github.com/thruputchain/ramdb/blob/main/docs/storage-format.md) for the underlying WAL/snapshot format).
 
 ## Binaries, Tests & Benchmarks
 
-See [`../docs/benchmarks.md`](../docs/benchmarks.md) for Linux EPYC 9554 `shard_bench` and offline resharding measurements.
+See [`docs/benchmarks.md`](https://github.com/thruputchain/ramdb/blob/main/docs/benchmarks.md) for Linux EPYC 9554 `shard_bench` and offline resharding measurements.
 
 ```bash
 # Integration tests (fencing, wiped-db rejection, worker distribution, partial-commit

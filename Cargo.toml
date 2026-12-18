@@ -1,24 +1,26 @@
 [workspace]
-members = [".", "sharded", "tx", "tools"]
-default-members = [".", "sharded", "tx", "tools"]
+members = [
+  "crates/ramdb",
+  "crates/ramdb-shard",
+  "crates/ramdb-tx",
+  "crates/ramdb-tools",
+]
+default-members = [
+  "crates/ramdb",
+  "crates/ramdb-shard",
+  "crates/ramdb-tx",
+  "crates/ramdb-tools",
+]
 resolver = "3"
 
-[package]
-name = "ramdb"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
-description = "Embedded, persistent, RAM-resident hash key-value store with batched durable WAL, MVCC read views, and online full snapshots."
-readme = "README.md"
-homepage = "https://github.com/thruputchain/ramdb"
+homepage = "https://thruput.network"
 repository = "https://github.com/thruputchain/ramdb"
-keywords = ["database", "kv", "wal", "mvcc", "embedded"]
-categories = ["database-implementations", "data-structures"]
-exclude = [".github/"]
-
-[dependencies]
-libc = "0.2"
+publish = ["crates-io"]
 
 [profile.release]
 lto = "thin"

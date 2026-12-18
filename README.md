@@ -1,14 +1,14 @@
-# ramdb
+# RamDB
 
 Embedded, persistent, RAM-resident hash key-value store in Rust with batched durable WAL writes, consistent committed-version reads, and online full snapshots.
 
-**Think of `ramdb` as a sharded `HashMap` committed in durable epochs, with MVCC snapshots and crash recovery.** It is embedded like SQLite or `redb`, RAM-resident like Redis, `libc`-only (zero transitive dependencies, 100% safe map/MVCC/WAL/recovery backend), and built for millions of batched durable writes per second without LSM compaction stalls.
+**Think of RamDB as a sharded `HashMap` committed in durable epochs, with MVCC snapshots and crash recovery.** It is embedded like SQLite or `redb`, RAM-resident like Redis, `libc`-only (zero transitive dependencies, 100% safe map/MVCC/WAL/recovery backend), and built for millions of batched durable writes per second without LSM compaction stalls.
 
 ## What It's For
 
-`ramdb` is built around a four-part workload contract:
+RamDB is built around a four-part workload contract:
 
-- **Live state fits in RAM:** on one host, or partitioned across hosts with [`ramdb-shard`](sharded/README.md).
+- **Live state fits in RAM:** on one host, or partitioned across hosts with [`ramdb-shard`](crates/ramdb-shard/README.md).
 - **Key-value hash access:** point lookups, overwrites, deletes, and full scans (no ordered range scans).
 - **Single-coordinator batched epochs:** one coordinator opens an `Epoch`, worker threads apply mutations in parallel, and `sync()` commits the batch with one `fdatasync`.
 - **Concurrent committed reads:** `Reader` and pinned multi-key `ReadView`s read consistent committed state without blocking commits.
@@ -16,11 +16,11 @@ Embedded, persistent, RAM-resident hash key-value store in Rust with batched dur
 Typical workloads:
 
 - **Deterministic state machines and consensus / blockchain execution:** apply a block of mutations in parallel, commit with one `fdatasync`, serve concurrent committed reads to RPC/indexers, and roll back cleanly on reorgs or partial shard crashes via `open_truncate`.
-- **Ledgers, clearing, and accounting engines:** millions of batched durable balance updates per second, with `ReadView` providing atomic multi-key reads while new batches commit ([`examples/ledger.rs`](examples/ledger.rs)).
+- **Ledgers, clearing, and accounting engines:** millions of batched durable balance updates per second, with `ReadView` providing atomic multi-key reads while new batches commit ([`ledger.rs`](crates/ramdb/examples/ledger.rs)).
 - **Order books, matching engines, and risk / position state:** sub-microsecond in-memory lookups with batched WAL durability and fast snapshot recovery on restart.
-- **Custom stateful servers, sharded daemons, and serializable KV transactions:** use raw `ramdb` with a custom group-commit loop ([`examples/group_commit.rs`](examples/group_commit.rs)), scale horizontally with [`ramdb-shard`](sharded/README.md), or use [`ramdb-tx`](tx/README.md) for strictly serializable OCC transactions (fused in-process or disaggregated across shards with zero 2PC).
+- **Custom stateful servers, sharded daemons, and serializable KV transactions:** use core `ramdb` with a custom group-commit loop ([`group_commit.rs`](crates/ramdb/examples/group_commit.rs)), scale horizontally with [`ramdb-shard`](crates/ramdb-shard/README.md), or use [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable OCC transactions (fused in-process or disaggregated across shards with zero 2PC).
 
-| Compared to… | How `ramdb` differs |
+| Compared to… | How RamDB differs |
 | --- | --- |
 | **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and online snapshots that drop shard locks before disk I/O. If you only need a volatile in-memory map without durability or consistent snapshots, use a plain map directly. |
 | **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing — single-node, with no built-in replication. |
@@ -30,7 +30,7 @@ Typical workloads:
 **Tradeoffs & non-goals:**
 
 - **Dataset fits in RAM, hash-indexed only:** no ordered range/prefix scans, secondary indexes, or empty keys.
-- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](sharded/README.md) for zero-2PC sharding, or [`ramdb-tx`](tx/README.md) for strictly serializable key-value transactions.
+- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](crates/ramdb-shard/README.md) for zero-2PC sharding, or [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable key-value transactions.
 - **Recovery and full snapshots scale with live state size:** startup streams the latest snapshot plus WALs into RAM, and long-lived `ReadView`s retain overwritten versions until dropped.
 
 Pick RocksDB, SQLite, `redb`, or Postgres if your working set exceeds RAM or you need ordered range queries or multi-statement SQL transactions.
@@ -80,7 +80,7 @@ fn main() -> ramdb::Result<()> {
 
 ## Origin & Lineage
 
-`ramdb` builds on the RAM-resident persistent storage engine originally created in C++ by the [Thruput (`hogd`)](https://github.com/thruputchain/hogd) team — initially co-authored by [Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah), with major contributions from Stutsman, [Geoffrey Ramseyer](https://www.scs.stanford.edu/~geoff/), and the broader Thruput engineering team.
+RamDB builds on the RAM-resident persistent storage engine originally created in C++ by the [Thruput (`hogd`)](https://github.com/thruputchain/hogd) team — initially co-authored by [Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah), with major contributions from Stutsman, [Geoffrey Ramseyer](https://www.scs.stanford.edu/~geoff/), and the broader Thruput engineering team.
 
 Its design draws on a decade of systems and database research:
 
@@ -98,14 +98,15 @@ Its design draws on a decade of systems and database research:
 | [docs/storage-format.md](docs/storage-format.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites (`ramdb`, `ramdb-shard`, `ramdb-tx`) and aged-churn measurements |
 | [docs/testing.md](docs/testing.md) | CI matrix, deterministic I/O fault injection, parser/recovery fuzzers, `SIGKILL` crash oracles, and full dev commands |
-| [sharded/README.md](sharded/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, `ShardReadPool`, sizing guide, and offline resharding |
-| [tx/README.md](tx/README.md) | `ramdb-tx` Deuteronomy-style strictly serializable OCC transaction layer (`open_local` fused and `open_sharded` disaggregated with opt-in async redo shipping) |
-| [`examples/`](examples/) | Runnable examples: [`ledger.rs`](examples/ledger.rs), [`sharded.rs`](examples/sharded.rs), [`group_commit.rs`](examples/group_commit.rs) |
+| [crates/ramdb/](crates/ramdb/) | Core `ramdb` storage engine library, integration & I/O fault tests, and runnable examples ([`ledger.rs`](crates/ramdb/examples/ledger.rs), [`sharded.rs`](crates/ramdb/examples/sharded.rs), [`group_commit.rs`](crates/ramdb/examples/group_commit.rs)) |
+| [crates/ramdb-shard/README.md](crates/ramdb-shard/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, `ShardReadPool`, sizing guide, and offline resharding |
+| [crates/ramdb-tx/README.md](crates/ramdb-tx/README.md) | `ramdb-tx` Deuteronomy-style strictly serializable OCC transaction layer (`open_local` fused and `open_sharded` disaggregated with opt-in async redo shipping) |
+| [crates/ramdb-tools/](crates/ramdb-tools/) | Internal benchmark (`qualify`, `churn`, `hotread`) and `SIGKILL` crash-oracle (`crash_test`) binaries |
 
 ```bash
 cargo test --workspace
-cargo run --example ledger
-cargo run --example sharded
+cargo run -p ramdb --example ledger
+cargo run -p ramdb --example sharded
 ```
 
 See [docs/testing.md](docs/testing.md) for lints, rustdoc, crash tests, and release checks.

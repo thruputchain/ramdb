@@ -31,6 +31,8 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# ramdb-tools is publish = false and depends on ramdb via path only.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
