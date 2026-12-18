@@ -96,6 +96,8 @@ impl SnapshotWriter {
         };
         let lock = DirLock::acquire(&dir)?;
         // Verify no other process populated `dir` between directory creation and lock acquisition.
+        #[cfg(test)]
+        crate::os::fault::check_read_dir()?;
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             if entry.file_name().as_os_str() != "LOCK" {
@@ -152,6 +154,8 @@ impl SnapshotWriter {
         } else {
             opts.create(true).truncate(true);
         }
+        #[cfg(test)]
+        crate::os::fault::check_open()?;
         let file = opts.open(&tmp_path)?;
         trace_file_created(&tmp_path, &file);
 

@@ -1,0 +1,104 @@
+# Scheduled Miri, AddressSanitizer, and ThreadSanitizer checks on Linux x86_64.
+# Miri swaps anonymous mmap for heap allocations in `crates/ramdb/src/arena.rs`;
+# native mmap/madvise/munmap reclamation remains covered by `ci.yml` and the ASan/TSan jobs.
+name: Sanitizers
+
+on:
+  schedule:
+    - cron: '17 6 * * *' # daily at 06:17 UTC
+  workflow_dispatch: {}
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  miri:
+    name: Miri
+    runs-on: ${{ github.repository != 'thruputchain/ramdb' && 'ubuntu-24.04' || 'namespace-profile-hogd-linux-2604' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust nightly with Miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+          rustup default nightly
+
+      - name: Run Miri on in-memory and unsafe-bearing unit tests
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check
+        run: |
+          cargo miri test --locked -p ramdb --lib arena::tests
+          cargo miri test --locked -p ramdb --lib crc32c::tests
+          cargo miri test --locked -p ramdb --lib siphash::tests
+          cargo miri test --locked -p ramdb --lib version::tests
+          cargo miri test --locked -p ramdb --lib format::tests -- --skip fuzz_decoders_never_panic
+          cargo miri test --locked -p ramdb --lib map::tests -- \
+            --skip empty_shards_release_arena_segments_after_wal_replay_and_same_epoch_delete \
+            --skip drop_deep_old_version_chain_on_small_stack \
+            --skip background_cleaner_handles_many_fragmented_segments_in_single_pass \
+            --skip dense_bulk_load_short_circuits_victim_selection_without_missing_boundary_victims \
+            --skip background_gc_cleans_more_than_eight_fragmented_segments_in_one_sweep
+          cargo miri test --locked -p ramdb-shard --lib proto::tests -- --skip fuzz_wire_decoders_never_panic
+          cargo miri test --locked -p ramdb-tx --lib conflict::tests
+          cargo miri test --locked -p ramdb-tx --lib overlay::tests
+          cargo miri test --locked -p ramdb-tx --lib commit::tests
+          cargo miri test --locked -p ramdb-tx --lib sharded::tests
+
+  asan:
+    name: AddressSanitizer
+    runs-on: ${{ github.repository != 'thruputchain/ramdb' && 'ubuntu-24.04' || 'namespace-profile-hogd-linux-2604' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust nightly
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustup default nightly
+
+      - name: Run workspace unit and integration tests under ASan
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: cargo test --locked --target x86_64-unknown-linux-gnu --workspace --lib --tests
+
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ${{ github.repository != 'thruputchain/ramdb' && 'ubuntu-24.04' || 'namespace-profile-hogd-linux-2604' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust nightly with rust-src
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src --no-self-update
+          rustup default nightly
+
+      - name: Run concurrent unit and integration tests under TSan
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb --lib arena::tests
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb --lib sched_fuzz
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb --test integration
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb-shard --lib --tests
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb-tx --lib --tests

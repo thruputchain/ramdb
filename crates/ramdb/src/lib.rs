@@ -62,6 +62,8 @@ pub(crate) mod arena;
 mod crash_sim;
 pub mod crc32c;
 pub mod error;
+#[cfg(test)]
+mod fault_sweep;
 pub mod format;
 pub mod live;
 pub(crate) mod map;
@@ -333,6 +335,8 @@ impl Inner {
     }
 
     fn cleanup_and_refresh_oldest(&self) {
+        #[cfg(test)]
+        let _best_effort = os::fault::enter_best_effort_cleanup();
         let _guard = self.cleanup_mu.lock().unwrap();
         if self.cleanup_dir_sync_dirty.load(Ordering::Acquire) {
             if os::sync_dir(&self.dir, self.cfg.full_fsync).is_err() {
@@ -1887,7 +1891,11 @@ fn background_loop(inner: Arc<Inner>) {
         if force_cleanup {
             inner.cleanup_and_refresh_oldest();
         } else if should_cleanup {
-            let log_bytes = recovery::total_wal_bytes(&inner.dir);
+            let log_bytes = {
+                #[cfg(test)]
+                let _best_effort = os::fault::enter_best_effort_cleanup();
+                recovery::total_wal_bytes(&inner.dir)
+            };
             if log_bytes >= WAL_CLEANUP_RATIO.saturating_mul(inner.wal.file_size_threshold()) {
                 inner.cleanup_and_refresh_oldest();
             }

@@ -43,7 +43,83 @@ const FRAME_MAGIC: [u8; 4] = *b"TCEP";
 const FRAME_HEADER_SIZE: usize = 24;
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::SyncDir)?;
     File::open(dir)?.sync_all()
+}
+
+#[inline]
+fn write_all_checked(file: &mut File, buf: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some((partial_bytes, err)) = tc_fault::take_write_fault() {
+        if let Some(limit) = partial_bytes
+            && limit > 0
+        {
+            let n = limit.min(buf.len());
+            let _ = file.write_all(&buf[..n]);
+        }
+        return Err(err);
+    }
+    file.write_all(buf)
+}
+
+#[inline]
+fn read_exact_checked(file: &mut File, buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::Read)?;
+    file.read_exact(buf)
+}
+
+#[inline]
+fn read_file_checked(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    {
+        tc_fault::check_op(tc_fault::TcFaultOp::Open)?;
+        tc_fault::check_op(tc_fault::TcFaultOp::Read)?;
+    }
+    fs::read(path)
+}
+
+#[inline]
+fn open_read_checked(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::Open)?;
+    File::open(path)
+}
+
+#[inline]
+fn open_opts_checked(opts: &OpenOptions, path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::Open)?;
+    opts.open(path)
+}
+
+#[inline]
+fn read_dir_checked(dir: &Path) -> io::Result<fs::ReadDir> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::ReadDir)?;
+    fs::read_dir(dir)
+}
+
+#[inline]
+fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::Rename)?;
+    fs::rename(from, to)
+}
+
+#[inline]
+fn remove_file_checked(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::RemoveFile)?;
+    fs::remove_file(path)
+}
+
+#[inline]
+fn set_len_checked(file: &File, len: u64) -> io::Result<()> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::SetLen)?;
+    file.set_len(len)
 }
 
 /// Create `dir` and any missing ancestors, syncing each newly created directory and the
@@ -83,10 +159,14 @@ fn create_dir_all_durable(dir: &Path) -> io::Result<PathBuf> {
 }
 
 fn sync_file_data(file: &File, full_fsync: bool) -> io::Result<()> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::SyncFile)?;
     ramdb_shard::meta::sync_file(file, full_fsync)
 }
 
 fn sync_file_meta(file: &File, full_fsync: bool) -> io::Result<()> {
+    #[cfg(test)]
+    tc_fault::check_op(tc_fault::TcFaultOp::SyncFile)?;
     if cfg!(target_os = "macos") {
         ramdb_shard::meta::sync_file(file, full_fsync)
     } else {
@@ -215,15 +295,13 @@ impl TcMeta {
         let tmp_path = dir.join(TC_META_TMP_NAME);
         let final_path = dir.join(TC_META_NAME);
         let bytes = self.encode();
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_path)?;
-        f.write_all(&bytes)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        let mut f = open_opts_checked(&opts, &tmp_path)?;
+        write_all_checked(&mut f, &bytes)?;
         sync_file_meta(&f, full_fsync)?;
         drop(f);
-        fs::rename(&tmp_path, &final_path)?;
+        rename_checked(&tmp_path, &final_path)?;
         sync_dir(dir)?;
         Ok(())
     }
@@ -406,7 +484,7 @@ fn rest_is_zero(file: &mut File, from_off: u64, file_len: u64) -> io::Result<boo
     let mut rem = file_len - from_off;
     while rem > 0 {
         let to_read = (rem as usize).min(buf.len());
-        file.read_exact(&mut buf[..to_read])?;
+        read_exact_checked(file, &mut buf[..to_read])?;
         if buf[..to_read].iter().any(|&b| b != 0) {
             return Ok(false);
         }
@@ -435,7 +513,7 @@ fn contains_valid_frame_after(
 
     while pos < file_len {
         let to_read = ((file_len - pos) as usize).min(window.len() - carry_len);
-        file.read_exact(&mut window[carry_len..carry_len + to_read])?;
+        read_exact_checked(file, &mut window[carry_len..carry_len + to_read])?;
         let chunk_len = carry_len + to_read;
         let base_off = pos - carry_len as u64;
 
@@ -463,7 +541,7 @@ fn contains_valid_frame_after(
             let plen = payload_len as usize;
             tail.resize(plen, 0);
             file.seek(SeekFrom::Start(payload_start))?;
-            file.read_exact(&mut tail)?;
+            read_exact_checked(file, &mut tail)?;
             let stored_payload_crc = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
             if stored_payload_crc == crc32c(&tail) && decode_epoch_payload(&tail).is_ok() {
                 return Ok(true);
@@ -502,7 +580,7 @@ fn scan_segment(
     is_final: bool,
     gc_base_lsn: u64,
 ) -> std::result::Result<(SegmentInfo, Option<(u64, TornTailReason)>), TxError> {
-    let mut file = File::open(path).map_err(storage_io)?;
+    let mut file = open_read_checked(path).map_err(storage_io)?;
     let file_len = file.metadata().map_err(storage_io)?.len();
     if file_len < TLOG_HEADER_SIZE as u64 {
         return Err(corruption(format!(
@@ -511,7 +589,7 @@ fn scan_segment(
         )));
     }
     let mut hdr = [0u8; TLOG_HEADER_SIZE];
-    file.read_exact(&mut hdr).map_err(storage_io)?;
+    read_exact_checked(&mut file, &mut hdr).map_err(storage_io)?;
     let begin_lsn = decode_tlog_header(&hdr)
         .map_err(|msg| corruption(format!("{msg} in {}", path.display())))?;
     if begin_lsn != expected_begin_lsn {
@@ -535,7 +613,7 @@ fn scan_segment(
                 check_later_frames: false,
             })
         } else {
-            file.read_exact(&mut frame_hdr).map_err(storage_io)?;
+            read_exact_checked(&mut file, &mut frame_hdr).map_err(storage_io)?;
             if frame_hdr == [0u8; FRAME_HEADER_SIZE] {
                 if rest_is_zero(&mut file, off + FRAME_HEADER_SIZE as u64, file_len)
                     .map_err(storage_io)?
@@ -582,7 +660,7 @@ fn scan_segment(
                     } else {
                         let plen = payload_len as usize;
                         payload_buf.resize(plen, 0);
-                        file.read_exact(&mut payload_buf).map_err(storage_io)?;
+                        read_exact_checked(&mut file, &mut payload_buf).map_err(storage_io)?;
                         let stored_payload_crc =
                             u32::from_le_bytes(frame_hdr[16..20].try_into().unwrap());
                         if stored_payload_crc != crc32c(&payload_buf) {
@@ -651,7 +729,7 @@ fn read_segment_epochs_after(
     if seg.end_lsn <= from_lsn {
         return Ok(());
     }
-    let mut file = File::open(&seg.path).map_err(storage_io)?;
+    let mut file = open_read_checked(&seg.path).map_err(storage_io)?;
     file.seek(SeekFrom::Start(TLOG_HEADER_SIZE as u64))
         .map_err(storage_io)?;
     let mut off = TLOG_HEADER_SIZE as u64;
@@ -659,7 +737,7 @@ fn read_segment_epochs_after(
     let mut payload_buf = Vec::new();
 
     while off < seg.valid_bytes {
-        file.read_exact(&mut frame_hdr).map_err(storage_io)?;
+        read_exact_checked(&mut file, &mut frame_hdr).map_err(storage_io)?;
         let payload_len = u32::from_le_bytes(frame_hdr[4..8].try_into().unwrap()) as usize;
         let frame_lsn = u64::from_le_bytes(frame_hdr[8..16].try_into().unwrap());
         let stored_payload_crc = u32::from_le_bytes(frame_hdr[16..20].try_into().unwrap());
@@ -669,7 +747,7 @@ fn read_segment_epochs_after(
             continue;
         }
         payload_buf.resize(payload_len, 0);
-        file.read_exact(&mut payload_buf).map_err(storage_io)?;
+        read_exact_checked(&mut file, &mut payload_buf).map_err(storage_io)?;
         if stored_payload_crc != crc32c(&payload_buf) {
             return Err(corruption(format!(
                 "TC log {} payload CRC mismatch during replay at LSN {frame_lsn}",
@@ -726,13 +804,13 @@ impl TcLog {
         let canon_dir = create_dir_all_durable(dir).map_err(storage_io)?;
 
         let lock_path = canon_dir.join(TC_LOCK_NAME);
-        let lock_file = OpenOptions::new()
+        let mut lock_opts = OpenOptions::new();
+        lock_opts
             .create(true)
             .read(true)
             .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(storage_io)?;
+            .truncate(false);
+        let lock_file = open_opts_checked(&lock_opts, &lock_path).map_err(storage_io)?;
         match lock_file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -744,12 +822,12 @@ impl TcLog {
         // Remove any leftover atomic-rename temp file from an interrupted TC_META update.
         let tmp_meta = canon_dir.join(TC_META_TMP_NAME);
         if tmp_meta.exists() {
-            fs::remove_file(&tmp_meta).map_err(storage_io)?;
+            remove_file_checked(&tmp_meta).map_err(storage_io)?;
             sync_dir(&canon_dir).map_err(storage_io)?;
         }
 
         let mut tlog_files: Vec<(u64, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(&canon_dir).map_err(storage_io)? {
+        for entry in read_dir_checked(&canon_dir).map_err(storage_io)? {
             let entry = entry.map_err(storage_io)?;
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
@@ -795,7 +873,7 @@ impl TcLog {
             });
         }
 
-        let raw_meta = fs::read(&meta_path).map_err(storage_io)?;
+        let raw_meta = read_file_checked(&meta_path).map_err(storage_io)?;
         let meta = TcMeta::decode(&raw_meta)?;
         if !meta.matches_topology(&expected_meta) {
             return Err(corruption(format!(
@@ -826,9 +904,9 @@ impl TcLog {
                 let header_torn = if last_len < TLOG_HEADER_SIZE as u64 {
                     Some(TornTailReason::TruncatedWalFileHeader)
                 } else {
-                    let mut f = File::open(last_path).map_err(storage_io)?;
+                    let mut f = open_read_checked(last_path).map_err(storage_io)?;
                     let mut hdr = [0u8; TLOG_HEADER_SIZE];
-                    f.read_exact(&mut hdr).map_err(storage_io)?;
+                    read_exact_checked(&mut f, &mut hdr).map_err(storage_io)?;
                     if hdr == [0u8; TLOG_HEADER_SIZE] {
                         Some(TornTailReason::ZeroFilledWalFileHeader)
                     } else if decode_tlog_header(&hdr).is_err() {
@@ -947,14 +1025,10 @@ impl TcLog {
     pub(crate) fn finalize_after_fence(&mut self) -> Result<()> {
         if !self.meta_persisted {
             let seg_path = self.dir.join(tlog_filename(0));
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&seg_path)
-                .map_err(storage_io)?;
-            f.write_all(&encode_tlog_header(0)).map_err(storage_io)?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).truncate(true).read(true).write(true);
+            let mut f = open_opts_checked(&opts, &seg_path).map_err(storage_io)?;
+            write_all_checked(&mut f, &encode_tlog_header(0)).map_err(storage_io)?;
             sync_file_meta(&f, self.full_fsync).map_err(storage_io)?;
             sync_dir(&self.dir).map_err(storage_io)?;
             self.meta
@@ -973,7 +1047,7 @@ impl TcLog {
         }
 
         if let Some(rollover_path) = self.pending_remove_rollover.take() {
-            match fs::remove_file(&rollover_path) {
+            match remove_file_checked(&rollover_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(storage_io(e)),
@@ -982,11 +1056,10 @@ impl TcLog {
         }
 
         if let Some((trunc_path, valid_bytes)) = self.pending_truncate.take() {
-            let f = OpenOptions::new()
-                .write(true)
-                .open(&trunc_path)
-                .map_err(storage_io)?;
-            f.set_len(valid_bytes).map_err(storage_io)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            let f = open_opts_checked(&opts, &trunc_path).map_err(storage_io)?;
+            set_len_checked(&f, valid_bytes).map_err(storage_io)?;
             sync_file_meta(&f, self.full_fsync).map_err(storage_io)?;
         }
 
@@ -994,11 +1067,10 @@ impl TcLog {
             .active_segment
             .as_ref()
             .expect("initialized TC log must have active segment");
-        let mut active_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&last_seg.path)
-            .map_err(storage_io)?;
+        let mut active_opts = OpenOptions::new();
+        active_opts.read(true).write(true);
+        let mut active_file =
+            open_opts_checked(&active_opts, &last_seg.path).map_err(storage_io)?;
         // Always sync the recovered final segment and directory BEFORE replaying epochs to
         // shards so page-cache-only frames cannot disappear on power loss after shards apply them.
         sync_file_meta(&active_file, self.full_fsync).map_err(storage_io)?;
@@ -1056,7 +1128,7 @@ impl TcLog {
             .active_file
             .as_mut()
             .expect("TC redo log must be finalized before append");
-        file.write_all(&self.encode_buf)?;
+        write_all_checked(file, &self.encode_buf)?;
         sync_file_data(file, self.full_fsync)?;
 
         self.current_lsn = target_lsn;
@@ -1078,12 +1150,10 @@ impl TcLog {
 
     fn roll_segment(&mut self, begin_lsn: u64) -> io::Result<()> {
         let new_path = self.dir.join(tlog_filename(begin_lsn));
-        let mut new_file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&new_path)?;
-        new_file.write_all(&encode_tlog_header(begin_lsn))?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).read(true).write(true);
+        let mut new_file = open_opts_checked(&opts, &new_path)?;
+        write_all_checked(&mut new_file, &encode_tlog_header(begin_lsn))?;
         sync_file_meta(&new_file, self.full_fsync)?;
         sync_dir(&self.dir)?;
 
@@ -1129,7 +1199,7 @@ impl TcLog {
         // sync_dir succeeds so a failed sync_dir retries on index 0 before touching index 1.
         for _ in 0..reclaimable {
             let path = self.closed_segments[0].path.clone();
-            match fs::remove_file(&path) {
+            match remove_file_checked(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -1141,8 +1211,158 @@ impl TcLog {
     }
 }
 
+// Mirrors `ramdb::os::fault`; test-only modules cannot be shared across crates without a feature flag.
+#[cfg(test)]
+mod tc_fault {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    static FAULT_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: Mutex<FaultState> = Mutex::new(FaultState::empty());
+
+    #[repr(u8)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum TcFaultOp {
+        Write = 0,
+        SyncFile = 1,
+        SyncDir = 2,
+        RemoveFile = 3,
+        SetLen = 4,
+        Rename = 5,
+        Open = 6,
+        ReadDir = 7,
+        Read = 8,
+    }
+
+    impl TcFaultOp {
+        pub(super) const fn bit(self) -> u16 {
+            1u16 << (self as u8)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct FailNth {
+        pub(super) skip: usize,
+        pub(super) persistent: bool,
+        pub(super) partial_write_bytes: Option<usize>,
+        pub(super) kind: io::ErrorKind,
+    }
+
+    struct FaultState {
+        spec: Option<FailNth>,
+        fired_count: usize,
+        first_fired_op: Option<TcFaultOp>,
+    }
+
+    impl FaultState {
+        const fn empty() -> Self {
+            Self {
+                spec: None,
+                fired_count: 0,
+                first_fired_op: None,
+            }
+        }
+
+        fn reset(&mut self, spec: Option<FailNth>) {
+            self.spec = spec;
+            self.fired_count = 0;
+            self.first_fired_op = None;
+            FAULT_ACTIVE.store(spec.is_some(), Ordering::Release);
+        }
+    }
+
+    pub(super) fn io_test_lock() -> MutexGuard<'static, ()> {
+        TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) struct FaultGuard {
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl FaultGuard {
+        pub(super) fn disarmed() -> Self {
+            let serial = io_test_lock();
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset(None);
+            Self { _serial: serial }
+        }
+
+        pub(super) fn set(&self, spec: Option<FailNth>) {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset(spec);
+        }
+
+        pub(super) fn fired_count(&self) -> usize {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).fired_count
+        }
+
+        pub(super) fn first_fired_op(&self) -> Option<TcFaultOp> {
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .first_fired_op
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).reset(None);
+        }
+    }
+
+    pub(super) fn take_write_fault() -> Option<(Option<usize>, io::Error)> {
+        if !FAULT_ACTIVE.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut st = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let spec = st.spec.as_mut()?;
+        if spec.skip > 0 {
+            spec.skip -= 1;
+            return None;
+        }
+        let partial = spec.partial_write_bytes;
+        let err = io::Error::new(spec.kind, "injected tc_log write fault");
+        let persistent = spec.persistent;
+        st.fired_count += 1;
+        if st.first_fired_op.is_none() {
+            st.first_fired_op = Some(TcFaultOp::Write);
+        }
+        if !persistent {
+            st.spec = None;
+            FAULT_ACTIVE.store(false, Ordering::Release);
+        }
+        Some((partial, err))
+    }
+
+    pub(super) fn check_op(op: TcFaultOp) -> io::Result<()> {
+        if !FAULT_ACTIVE.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut st = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(spec) = st.spec.as_mut() else {
+            return Ok(());
+        };
+        if spec.skip > 0 {
+            spec.skip -= 1;
+            return Ok(());
+        }
+        let err = io::Error::new(spec.kind, "injected tc_log fault");
+        let persistent = spec.persistent;
+        st.fired_count += 1;
+        if st.first_fired_op.is_none() {
+            st.first_fired_op = Some(op);
+        }
+        if !persistent {
+            st.spec = None;
+            FAULT_ACTIVE.store(false, Ordering::Release);
+        }
+        Err(err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::tc_fault::{FailNth, FaultGuard, TcFaultOp, io_test_lock};
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1179,6 +1399,7 @@ mod tests {
 
     #[test]
     fn tc_log_append_roll_gc_torn_tail_and_replay() {
+        let _io = io_test_lock();
         let dir = temp_log_dir("lifecycle");
         let cfg = test_cluster_cfg();
 
@@ -1245,6 +1466,7 @@ mod tests {
 
     #[test]
     fn tc_log_rejects_interior_corruption_without_truncating() {
+        let _io = io_test_lock();
         let dir = temp_log_dir("interior-corrupt");
         let cfg = test_cluster_cfg();
 
@@ -1287,6 +1509,7 @@ mod tests {
 
     #[test]
     fn tc_log_recovers_interrupted_empty_genesis_but_rejects_missing_meta_with_epochs() {
+        let _io = io_test_lock();
         let dir = temp_log_dir("genesis-resume");
         let cfg = test_cluster_cfg();
         fs::create_dir_all(&dir).unwrap();
@@ -1315,5 +1538,568 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn copy_dir_files(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == TC_LOCK_NAME {
+                continue;
+            }
+            if entry.file_type().unwrap().is_file() {
+                fs::copy(entry.path(), dst.join(name)).unwrap();
+            }
+        }
+    }
+
+    fn epoch_ops(lsn: u64) -> Vec<ShardWriteOp> {
+        vec![
+            ShardWriteOp::Put {
+                key: format!("k-{lsn}").into_bytes(),
+                value: vec![(lsn as u8).wrapping_mul(17) | 1; 1600],
+            },
+            ShardWriteOp::Remove {
+                key: format!("del-{}", lsn.saturating_sub(1)).into_bytes(),
+            },
+        ]
+    }
+
+    fn snapshot_tc_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == TC_LOCK_NAME || name == TC_META_TMP_NAME {
+                continue;
+            }
+            if entry.file_type().unwrap().is_file() {
+                out.insert(name, fs::read(entry.path()).unwrap());
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_tc_log_recovery(
+        dir: &Path,
+        cfg: &ClusterConfig,
+        min_lsn: u64,
+        max_lsn: u64,
+        allowed_gc_bases: &[u64],
+        expected_tc_id: Option<u64>,
+        all_epochs: &[(u64, Vec<ShardWriteOp>)],
+        ctx: &str,
+    ) -> std::result::Result<u64, String> {
+        let mut log = TcLog::open(dir, cfg, 4096, false)
+            .map_err(|e| format!("{ctx}: TcLog::open after fault failed: {e:?}"))?;
+        log.finalize_after_fence()
+            .map_err(|e| format!("{ctx}: finalize_after_fence after fault failed: {e:?}"))?;
+
+        if dir.join(TC_META_TMP_NAME).exists() {
+            return Err(format!(
+                "{ctx}: stale {TC_META_TMP_NAME} remained after recovery"
+            ));
+        }
+        if let Some(exp_id) = expected_tc_id
+            && log.tc_id() != exp_id
+        {
+            return Err(format!(
+                "{ctx}: tc_id changed across recovery (got {}, expected {exp_id})",
+                log.tc_id()
+            ));
+        }
+
+        let cur = log.current_lsn();
+        if cur < min_lsn || cur > max_lsn {
+            return Err(format!(
+                "{ctx}: recovered LSN {cur} outside allowed [{min_lsn}, {max_lsn}]"
+            ));
+        }
+        let gc_base = log.gc_base_lsn();
+        if gc_base > cur || !allowed_gc_bases.contains(&gc_base) {
+            return Err(format!(
+                "{ctx}: recovered gc_base_lsn {gc_base} invalid for cur={cur} (allowed={allowed_gc_bases:?})"
+            ));
+        }
+
+        let replayed = log
+            .load_epochs_after(gc_base)
+            .map_err(|e| format!("{ctx}: load_epochs_after({gc_base}) failed: {e:?}"))?;
+        let expected: Vec<(u64, Vec<ShardWriteOp>)> = all_epochs
+            .iter()
+            .filter(|(lsn, _)| *lsn > gc_base && *lsn <= cur)
+            .cloned()
+            .collect();
+        if replayed != expected {
+            return Err(format!(
+                "{ctx}: replayed epochs mismatch at cur={cur}, gc_base={gc_base} (got {} epochs, expected {})",
+                replayed.len(),
+                expected.len()
+            ));
+        }
+
+        // Verify post-recovery append + reopen + replay + confirm_and_gc works cleanly.
+        let stable_tc_id = log.tc_id();
+        let next_lsn = cur + 1;
+        let probe_ops = vec![ShardWriteOp::Put {
+            key: b"__tc_post_fault__".to_vec(),
+            value: format!("ok-{next_lsn}").into_bytes(),
+        }];
+        log.append_epoch(next_lsn, &probe_ops)
+            .map_err(|e| format!("{ctx}: post-recovery append_epoch({next_lsn}) failed: {e:?}"))?;
+        drop(log);
+
+        let mut reopened = TcLog::open(dir, cfg, 4096, false)
+            .map_err(|e| format!("{ctx}: second reopen failed: {e:?}"))?;
+        if reopened.torn_tail_bytes_truncated != 0 || reopened.torn_tail_reason.is_some() {
+            return Err(format!(
+                "{ctx}: second reopen unexpectedly reported torn tail ({} bytes, {:?})",
+                reopened.torn_tail_bytes_truncated, reopened.torn_tail_reason
+            ));
+        }
+        if reopened.tc_id() != stable_tc_id {
+            return Err(format!(
+                "{ctx}: second reopen tc_id {} != {stable_tc_id}",
+                reopened.tc_id()
+            ));
+        }
+        reopened
+            .finalize_after_fence()
+            .map_err(|e| format!("{ctx}: second finalize failed: {e:?}"))?;
+        if reopened.current_lsn() != next_lsn {
+            return Err(format!(
+                "{ctx}: second reopen LSN {} != {next_lsn}",
+                reopened.current_lsn()
+            ));
+        }
+        let tail = reopened
+            .load_epochs_after(cur)
+            .map_err(|e| format!("{ctx}: replay of post-recovery epoch failed: {e:?}"))?;
+        if tail != vec![(next_lsn, probe_ops)] {
+            return Err(format!("{ctx}: post-recovery epoch missing on reopen"));
+        }
+        reopened
+            .confirm_and_gc(next_lsn)
+            .map_err(|e| format!("{ctx}: post-recovery confirm_and_gc failed: {e:?}"))?;
+        Ok(cur)
+    }
+
+    #[test]
+    fn tc_log_fault_sweep_lifecycle_one_shot_and_persistent() {
+        let guard = FaultGuard::disarmed();
+        let cfg = test_cluster_cfg();
+        let all_epochs: Vec<(u64, Vec<ShardWriteOp>)> =
+            (1..=6u64).map(|lsn| (lsn, epoch_ops(lsn))).collect();
+
+        #[derive(Clone, Copy)]
+        struct Profile {
+            name: &'static str,
+            persistent: bool,
+            partial_write_bytes: Option<usize>,
+            kind: io::ErrorKind,
+        }
+        let profiles = [
+            Profile {
+                name: "one_shot_eio",
+                persistent: false,
+                partial_write_bytes: None,
+                kind: io::ErrorKind::Other,
+            },
+            Profile {
+                name: "persistent_eio",
+                persistent: true,
+                partial_write_bytes: None,
+                kind: io::ErrorKind::Other,
+            },
+            Profile {
+                name: "one_shot_enospc_partial_hdr",
+                persistent: false,
+                partial_write_bytes: Some(13),
+                kind: io::ErrorKind::StorageFull,
+            },
+            Profile {
+                name: "one_shot_enospc_partial_payload",
+                persistent: false,
+                partial_write_bytes: Some(40),
+                kind: io::ErrorKind::StorageFull,
+            },
+        ];
+
+        for profile in profiles {
+            let mut fired_mask = 0u16;
+            let mut skip = 0usize;
+            loop {
+                let dir = TempDirGuard(temp_log_dir("sweep-lifecycle"));
+                guard.set(Some(FailNth {
+                    skip,
+                    persistent: profile.persistent,
+                    partial_write_bytes: profile.partial_write_bytes,
+                    kind: profile.kind,
+                }));
+
+                let mut min_lsn = 0u64;
+                let mut max_lsn = 0u64;
+                let mut allowed_gc_bases = vec![0u64];
+                let mut persisted_tc_id: Option<u64> = None;
+                let mut failed = false;
+
+                'workload: {
+                    let mut log = match TcLog::open(&dir.0, &cfg, 4096, false) {
+                        Ok(l) => l,
+                        Err(TxError::Storage(ramdb::Error::Io(_))) => {
+                            failed = true;
+                            break 'workload;
+                        }
+                        Err(e) => panic!(
+                            "profile={} skip={skip}: unexpected open error: {e:?}",
+                            profile.name
+                        ),
+                    };
+                    match log.finalize_after_fence() {
+                        Ok(()) => {
+                            persisted_tc_id = Some(log.tc_id());
+                        }
+                        Err(TxError::Storage(ramdb::Error::Io(_))) => {
+                            failed = true;
+                            break 'workload;
+                        }
+                        Err(e) => panic!(
+                            "profile={} skip={skip}: unexpected finalize error: {e:?}",
+                            profile.name
+                        ),
+                    }
+
+                    // Append 6 epochs across 2 segment rollovers (`0.tlog` and `3.tlog`), then
+                    // run a single multi-segment `confirm_and_gc(6)` (`reclaimable == 2`) so the
+                    // oldest-first unlink loop is fault-tested across multiple closed segments.
+                    for &(lsn, ref ops) in &all_epochs {
+                        max_lsn = lsn;
+                        match log.append_epoch(lsn, ops) {
+                            Ok(()) => {
+                                min_lsn = lsn;
+                            }
+                            Err(_) => {
+                                failed = true;
+                                break 'workload;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        log.closed_segments.len(),
+                        2,
+                        "expected 2 closed segments before multi-segment GC"
+                    );
+                    allowed_gc_bases = vec![0, 6];
+                    match log.confirm_and_gc(6) {
+                        Ok(()) => {
+                            assert_eq!(log.gc_base_lsn(), 6);
+                            assert!(log.closed_segments.is_empty());
+                            allowed_gc_bases = vec![6];
+                        }
+                        Err(_) => {
+                            failed = true;
+                            break 'workload;
+                        }
+                    }
+                }
+
+                let fired = guard.fired_count();
+                let first_op = guard.first_fired_op();
+                if let Some(op) = first_op {
+                    fired_mask |= op.bit();
+                }
+                guard.set(None);
+
+                if fired > 0 {
+                    assert!(
+                        failed,
+                        "profile={} skip={skip} op={first_op:?}: TcLog swallowed injected fault",
+                        profile.name
+                    );
+                } else {
+                    assert!(
+                        !failed,
+                        "profile={} skip={skip}: TcLog failed without injected fault",
+                        profile.name
+                    );
+                }
+
+                let ctx = format!(
+                    "tc-lifecycle profile={} skip={skip} op={first_op:?}",
+                    profile.name
+                );
+                verify_tc_log_recovery(
+                    &dir.0,
+                    &cfg,
+                    min_lsn,
+                    max_lsn,
+                    &allowed_gc_bases,
+                    persisted_tc_id,
+                    &all_epochs,
+                    &ctx,
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+
+                if fired == 0 {
+                    break;
+                }
+                skip += 1;
+                assert!(skip < 512, "TcLog lifecycle sweep exceeded 512 ops");
+            }
+
+            for required in [
+                TcFaultOp::Open,
+                TcFaultOp::ReadDir,
+                TcFaultOp::Write,
+                TcFaultOp::SyncFile,
+                TcFaultOp::SyncDir,
+                TcFaultOp::Rename,
+                TcFaultOp::RemoveFile,
+            ] {
+                assert!(
+                    (fired_mask & required.bit()) != 0,
+                    "profile={}: TcLog lifecycle sweep never injected fault on {required:?} (mask={fired_mask:#06x})",
+                    profile.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tc_log_fault_sweep_recovery_and_replay_one_shot_and_persistent() {
+        let guard = FaultGuard::disarmed();
+        let cfg = test_cluster_cfg();
+        let all_epochs: Vec<(u64, Vec<ShardWriteOp>)> =
+            (1..=6u64).map(|lsn| (lsn, epoch_ops(lsn))).collect();
+
+        // Build clean multi-segment fixture with advanced `gc_base_lsn`.
+        let base_dir = TempDirGuard(temp_log_dir("sweep-rec-base"));
+        let (expected_gc_base, expected_tc_id) = {
+            let mut log = TcLog::open(&base_dir.0, &cfg, 4096, false).unwrap();
+            log.finalize_after_fence().unwrap();
+            for &(lsn, ref ops) in &all_epochs {
+                log.append_epoch(lsn, ops).unwrap();
+                if lsn == 3 {
+                    log.confirm_and_gc(3).unwrap();
+                }
+            }
+            assert_eq!(log.gc_base_lsn(), 3);
+            (log.gc_base_lsn(), log.tc_id())
+        };
+
+        // Fixture A: >= 24-byte corrupt frame tail on final `.tlog` (so `scan_segment` enters
+        // `contains_valid_frame_after` under fault injection) + leftover `TC_META.tmp`.
+        let torn_tail = TempDirGuard(temp_log_dir("sweep-rec-tail"));
+        copy_dir_files(&base_dir.0, &torn_tail.0);
+        let mut segs: Vec<(u64, PathBuf)> = fs::read_dir(&torn_tail.0)
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let s = e.file_name().to_str()?.to_owned();
+                Some((parse_tlog_filename(&s)?, e.path()))
+            })
+            .collect();
+        segs.sort_by_key(|(lsn, _)| *lsn);
+        let last_seg_path = segs.last().unwrap().1.clone();
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&last_seg_path)
+                .unwrap();
+            f.write_all(&[0xB5; 48]).unwrap();
+            f.sync_all().unwrap();
+        }
+        fs::write(torn_tail.0.join(TC_META_TMP_NAME), b"stale-tmp").unwrap();
+
+        // Fixture B: 24-byte zero-filled trailing rollover `.tlog` (exercising the 24-byte
+        // rollover header read path in `TcLog::open`) + leftover `TC_META.tmp`.
+        let torn_rollover = TempDirGuard(temp_log_dir("sweep-rec-rollover"));
+        copy_dir_files(&base_dir.0, &torn_rollover.0);
+        fs::write(
+            torn_rollover.0.join(tlog_filename(6)),
+            [0u8; TLOG_HEADER_SIZE],
+        )
+        .unwrap();
+        fs::write(torn_rollover.0.join(TC_META_TMP_NAME), b"stale-tmp-2").unwrap();
+
+        for (label, fixture) in [("torn_tail", &torn_tail), ("torn_rollover", &torn_rollover)] {
+            let before_tc_files = snapshot_tc_files(&fixture.0);
+            for persistent in [false, true] {
+                let mut pair_fired_mask = 0u16;
+                let mut skip = 0usize;
+                loop {
+                    let work = TempDirGuard(temp_log_dir("sweep-rec-work"));
+                    copy_dir_files(&fixture.0, &work.0);
+                    guard.set(Some(FailNth {
+                        skip,
+                        persistent,
+                        partial_write_bytes: None,
+                        kind: io::ErrorKind::Other,
+                    }));
+
+                    let mut open_failed = false;
+                    let res: Result<Vec<(u64, Vec<ShardWriteOp>)>> = (|| {
+                        let mut log = match TcLog::open(&work.0, &cfg, 4096, false) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                open_failed = true;
+                                return Err(e);
+                            }
+                        };
+                        // Deferred-mutation contract: even on success, `TcLog::open` must not
+                        // mutate `TC_META` or `.tlog` files before `finalize_after_fence`.
+                        assert_eq!(
+                            snapshot_tc_files(&work.0),
+                            before_tc_files,
+                            "successful TcLog::open mutated TC_META or .tlog files before finalize_after_fence (label={label} persistent={persistent} skip={skip})"
+                        );
+                        log.finalize_after_fence()?;
+                        log.load_epochs_after(log.gc_base_lsn())
+                    })();
+
+                    let fired = guard.fired_count();
+                    let first_op = guard.first_fired_op();
+                    if let Some(op) = first_op {
+                        pair_fired_mask |= op.bit();
+                    }
+                    guard.set(None);
+
+                    if open_failed {
+                        // Deferred-mutation contract: `TcLog::open` must not mutate `TC_META` or `.tlog`.
+                        assert_eq!(
+                            snapshot_tc_files(&work.0),
+                            before_tc_files,
+                            "TcLog::open mutated TC_META or .tlog files before finalize_after_fence (label={label} persistent={persistent} skip={skip})"
+                        );
+                    }
+
+                    match res {
+                        Ok(replayed) => {
+                            assert_eq!(
+                                fired, 0,
+                                "TcLog recovery ({label}) swallowed injected fault (persistent={persistent} skip={skip} op={first_op:?})"
+                            );
+                            let expected: Vec<(u64, Vec<ShardWriteOp>)> = all_epochs
+                                .iter()
+                                .filter(|(lsn, _)| *lsn > expected_gc_base)
+                                .cloned()
+                                .collect();
+                            assert_eq!(replayed, expected);
+                        }
+                        Err(TxError::Storage(ramdb::Error::Io(_))) => {
+                            assert!(
+                                fired > 0,
+                                "TcLog recovery ({label}) returned Io without fault"
+                            );
+                        }
+                        Err(e) => panic!(
+                            "TcLog recovery ({label}) returned unexpected non-Io error (persistent={persistent} skip={skip} op={first_op:?}): {e:?}"
+                        ),
+                    }
+
+                    let ctx = format!(
+                        "tc-recovery label={label} persistent={persistent} skip={skip} op={first_op:?}"
+                    );
+                    verify_tc_log_recovery(
+                        &work.0,
+                        &cfg,
+                        6,
+                        6,
+                        &[expected_gc_base],
+                        Some(expected_tc_id),
+                        &all_epochs,
+                        &ctx,
+                    )
+                    .unwrap_or_else(|e| panic!("{e}"));
+
+                    if fired == 0 {
+                        break;
+                    }
+                    skip += 1;
+                    assert!(skip < 512, "TcLog recovery sweep exceeded 512 ops");
+                }
+
+                for required in [
+                    TcFaultOp::ReadDir,
+                    TcFaultOp::Open,
+                    TcFaultOp::Read,
+                    TcFaultOp::SyncFile,
+                    TcFaultOp::RemoveFile,
+                    TcFaultOp::SyncDir,
+                ] {
+                    assert!(
+                        (pair_fired_mask & required.bit()) != 0,
+                        "TcLog recovery sweep ({label}, persistent={persistent}) never injected fault on {required:?} (mask={pair_fired_mask:#06x})"
+                    );
+                }
+                if label == "torn_tail" {
+                    assert!(
+                        (pair_fired_mask & TcFaultOp::SetLen.bit()) != 0,
+                        "TcLog torn_tail recovery sweep (persistent={persistent}) never injected SetLen fault"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tc_log_fault_sweep_negative_control_catches_missing_acked_epoch() {
+        let _io = io_test_lock();
+        let cfg = test_cluster_cfg();
+        let dir = TempDirGuard(temp_log_dir("sweep-negctrl"));
+        let epochs = vec![(1u64, epoch_ops(1))];
+        let tc_id = {
+            let mut log = TcLog::open(&dir.0, &cfg, 4096, false).unwrap();
+            log.finalize_after_fence().unwrap();
+            log.append_epoch(1, &epochs[0].1).unwrap();
+            log.tc_id()
+        };
+
+        let err_lsn = verify_tc_log_recovery(
+            &dir.0,
+            &cfg,
+            2,
+            2,
+            &[0],
+            Some(tc_id),
+            &epochs,
+            "negctrl-lsn",
+        )
+        .expect_err("oracle must reject recovered LSN below acked LSN");
+        assert!(
+            err_lsn.contains("outside allowed"),
+            "unexpected error: {err_lsn}"
+        );
+
+        let wrong = vec![(1u64, epoch_ops(2))];
+        let err_ops =
+            verify_tc_log_recovery(&dir.0, &cfg, 1, 1, &[0], Some(tc_id), &wrong, "negctrl-ops")
+                .expect_err("oracle must reject mismatched replayed ops");
+        assert!(err_ops.contains("mismatch"), "unexpected error: {err_ops}");
+
+        let err_id = verify_tc_log_recovery(
+            &dir.0,
+            &cfg,
+            1,
+            1,
+            &[0],
+            Some(tc_id.wrapping_add(1)),
+            &epochs,
+            "negctrl-tc-id",
+        )
+        .expect_err("oracle must reject changed tc_id");
+        assert!(
+            err_id.contains("tc_id changed"),
+            "unexpected error: {err_id}"
+        );
     }
 }
