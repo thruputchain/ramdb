@@ -4,9 +4,9 @@
 
 RamDB grew out of [Stellar Project Thruput](https://www.thruput.network/), a blockchain execution engine designed to scale payments to billions of people. In [Stellar’s benchmark](https://stellar.org/blog/foundation-news/introducing-stellar-project-thruput), one validator running on eight machines executed **7 million payments per second** between just 100 hot accounts.
 
-[Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) and [Ryan Stutsman](https://rstutsman.github.io/) wrote the [original C++ store](https://github.com/thruputchain/hogd/tree/main/hogd/ramdb) that Thruput uses for account balances and smart contract state. Ryan and the Thruput team are building the standalone Rust version.
+Adam Belay and [Ryan Stutsman](https://rstutsman.github.io/) wrote the [original C++ store](https://github.com/thruputchain/hogd/tree/main/hogd/ramdb) that Thruput uses for account balances and smart contract state. Ryan and the Thruput team are building the standalone Rust version.
 
-Thruput batches transactions by block. An inventory service could batch stock updates by shipment, or a game server could batch world updates by tick.
+Thruput uses RamDB to batch state updates by block. An inventory service could batch stock updates by shipment, or a game server could batch world updates by tick.
 
 [Quick start](#quick-start) · [Benchmarks](docs/benchmarks.md) · [Crash testing](docs/testing.md) · [Architecture](docs/architecture.md)
 
@@ -84,14 +84,29 @@ fn main() -> ramdb::Result<()> {
 
 ## Origin & Lineage
 
-[Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah) wrote the [original C++ implementation](https://github.com/thruputchain/hogd/commit/b8f80820a83ec34a7ff2f7fe87abc6a4b09f9f72) for Thruput’s [`hogd`](https://github.com/thruputchain/hogd) in 2025. Stutsman, [Geoffrey Ramseyer](https://www.scs.stanford.edu/~geoff/), and the wider Thruput engineering team made major contributions to the engine.
+Adam Belay (MIT) and [Ryan Stutsman](https://rstutsman.github.io/) (University of Utah) developed the [original C++ engine](https://github.com/thruputchain/hogd/commit/b8f80820a83ec34a7ff2f7fe87abc6a4b09f9f72) from 2024 through 2026 with contributions from [Geoff Ramseyer](https://www.scs.stanford.edu/~geoff/) (Stanford), [Jack Humphries](https://cs.stanford.edu/~jhumphri/) (Stanford), and the rest of the Thruput team.
 
-Its design draws on a decade of systems and database research:
+RamDB puts more than a decade of Stutsman’s research to work in Thruput’s storage engine. He co-authored the RAMCloud papers on in-memory storage and crash recovery at Stanford and the Rocksteady, Splinter, and SolarDB papers at Utah.
 
-- **RAMCloud** (Stanford — SOSP '11, FAST '14, ACM TOCS 2015, [DOI 10.1145/2806887](https://doi.org/10.1145/2806887)): DRAM-resident live state, SSD solely as a recovery log, partitioned hash table, and streaming snapshot + log recovery.
-- **Deuteronomy** (Microsoft Research — CIDR '15, VLDB '16): separating storage and indexing from transaction management while supporting multi-version reads.
-- **Rocksteady, Splinter, and SolarDB** (University of Utah — SOSP '17, OSDI '18, USENIX ATC '18 / ACM TOS '19): low-latency multi-core in-memory key-value stores, fast state migration, and log-structured storage designs.
-- **Epoch-based group commit and zero-2PC sharding:** batched parallel epochs (*Silo*, SOSP '13) and log-truncation rollback (`open_truncate` + `min_retained_lsn`) so partitioned clusters with an external block log recover without two-phase commit.
+RamDB combines RAMCloud’s in-memory storage model with Silo’s epoch-based group commit. In Thruput, workers apply a block’s updates in parallel and commit them with a single sync.
+
+[Mark Mayo](https://www.vmunix.com/) built [`ramdb-tx`](crates/ramdb-tx/README.md) around Deuteronomy’s idea of separating transaction management from record storage. The same transaction API works with a single embedded database or across a cluster of shards.
+
+### Parallel execution
+
+1. G. Ramseyer and D. Mazières. [Groundhog: Linearly-Scalable Smart Contracting via Commutative Transaction Semantics](https://arxiv.org/abs/2404.03201). *arXiv:2404.03201*, 2024.
+2. G. Ramseyer et al. [Thruput Manifesto](https://www.thruput.network/whitepapers/thruput-manifesto.pdf). *Stellar Development Foundation*, 2026.
+
+### Storage and transaction processing
+
+1. J. Ousterhout et al. [The RAMCloud Storage System](https://pages.cs.wisc.edu/~remzi/Classes/739/Papers/ramcloud.pdf). *ACM Transactions on Computer Systems* 33(3), 2015.
+2. D. Ongaro et al. [Fast Crash Recovery in RAMCloud](https://www.scs.stanford.edu/~rumble/papers/ramcloud_sosp2011.pdf). *SOSP*, 2011.
+3. S. M. Rumble, A. Kejriwal, and J. Ousterhout. [Log-structured Memory for DRAM-based Storage](https://www.usenix.org/conference/fast14/technical-sessions/presentation/rumble). *FAST*, 2014.
+4. S. Tu et al. [Speedy Transactions in Multicore In-Memory Databases](https://www.read.seas.harvard.edu/~kohler/pubs/tu13speedy.pdf). *SOSP*, 2013.
+5. J. J. Levandoski et al. [Deuteronomy: Transaction Support for Cloud Data](https://www.microsoft.com/en-us/research/publication/deuteronomy-transaction-support-for-cloud-data/). *CIDR*, 2011.
+6. C. Kulkarni et al. [Rocksteady: Fast Migration for Low-Latency In-Memory Storage](https://www.flux.utah.edu/paper/kulkarni-sosp17/paper.pdf). *SOSP*, 2017.
+7. C. Kulkarni et al. [Splinter: Bare-Metal Extensions for Multi-Tenant Low-Latency Storage](https://www.usenix.org/conference/osdi18/presentation/kulkarni). *OSDI*, 2018.
+8. T. Zhu et al. [SolarDB: Toward a Shared-Everything Database on Distributed Log-Structured Storage](https://users.cs.utah.edu/~lifeifei/papers/solardb-tos19.pdf). *ACM Transactions on Storage* 15(2), 2019.
 
 ## Documentation & Workspace Map
 
