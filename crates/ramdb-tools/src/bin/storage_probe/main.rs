@@ -5,14 +5,18 @@
 //! Usage: storage_probe NEW_DIR [--full-fsync] [--quick]
 //!
 //! The probe creates NEW_DIR, writes only inside it and removes it at the end.
-//! It refuses a path that exists. `--full-fsync` selects `F_FULLFSYNC` on macOS
-//! and has no effect elsewhere. `--quick` uses fewer samples and smaller sizes.
+//! It refuses a path that exists. On macOS the probe syncs with `fsync(2)`, as
+//! the benchmarks do; RamDB's default `Config` uses `F_FULLFSYNC`, and
+//! `--full-fsync` measures that. The flag has no effect elsewhere. `--quick`
+//! uses fewer samples and smaller sizes.
 //!
 //! Stdout has one `key=value` line per metric. Scripts parse these names, so
 //! keep them stable. Units follow the suffix: `_us` microseconds, `_ms`
 //! milliseconds, `_mb_s` 10^6 bytes per second, `_bytes` bytes. If free space
 //! is too low for the bandwidth phase, `bandwidth_bytes=0` and every value
-//! that needs the bandwidth is `NA`. The human summary goes to stderr.
+//! that needs the bandwidth is `NA`. On Linux tmpfs and ramfs the model does
+//! not apply: the bandwidth is measured, but the break-even size, the classes
+//! and the predicted syncs are `NA`. The human summary goes to stderr.
 
 mod device;
 mod model;
@@ -131,40 +135,108 @@ fn bytes(b: f64) -> String {
     format!("{b:.0}")
 }
 
+/// Measured values, in the units the phases return.
+struct Measured {
+    flush_p50: f64,
+    flush_p99: f64,
+    /// One p50 per entry of `SIZES`.
+    write_sync_p50: Vec<f64>,
+    bw_size: u64,
+    bandwidth: Option<f64>,
+    conc_p50: f64,
+    conc_p99: f64,
+    rows: Vec<SweepRow>,
+}
+
+/// Bandwidth for the sync model, or `None` if it was not measured or the
+/// model does not apply.
+fn model_bandwidth(m: &Measured, model_applies: bool) -> Option<f64> {
+    m.bandwidth.filter(|_| model_applies)
+}
+
+/// Returns the stdout `key=value` pairs in print order. The break-even size,
+/// the classes and the predicted syncs are `NA` without a model bandwidth.
+fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut put = |k: &str, v: String| out.push((k.to_string(), v));
+    let na = || "NA".to_string();
+
+    put("flush_p50_us", us(m.flush_p50));
+    put("flush_p99_us", us(m.flush_p99));
+    for ((name, _), p50) in SIZES.iter().zip(&m.write_sync_p50) {
+        put(&format!("write_sync_{name}_p50_us"), us(*p50));
+    }
+    put("bandwidth_bytes", m.bw_size.to_string());
+    put(
+        "bandwidth_mb_s",
+        m.bandwidth.map_or_else(na, |b| format!("{:.1}", b / 1e6)),
+    );
+    put("concurrent_flush_p50_us", us(m.conc_p50));
+    put("concurrent_flush_p99_us", us(m.conc_p99));
+
+    let bw = model_bandwidth(m, model_applies);
+    let break_even = bw.map(|b| break_even_bytes(m.flush_p50, b));
+    put("break_even_bytes", break_even.map_or_else(na, bytes));
+    for (key, commit) in [
+        ("class_tx_batch", TX_BATCH_BYTES),
+        ("class_qualify_epoch", QUALIFY_EPOCH_BYTES),
+        ("class_churn_epoch", CHURN_EPOCH_BYTES),
+    ] {
+        put(
+            key,
+            break_even.map_or_else(na, |be| classify(commit, be).as_str().into()),
+        );
+    }
+
+    for ((name, _), row) in SIZES.iter().zip(&m.rows) {
+        let pred = bw.map(|b| predict_sync_s(m.flush_p50, row.wal_bytes, b));
+        put(&format!("sweep_{name}_put_ms"), ms(row.put_s));
+        put(&format!("sweep_{name}_sync_ms"), ms(row.sync_s));
+        put(
+            &format!("sweep_{name}_pred_sync_ms"),
+            pred.map_or_else(na, ms),
+        );
+        put(&format!("sweep_{name}_wal_bytes"), bytes(row.wal_bytes));
+        put(&format!("sweep_{name}_early_bytes"), bytes(row.early_bytes));
+    }
+    out
+}
+
 /// Runs all phases and returns the stdout `key=value` pairs in print order.
 fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
     let p = Params::new(args.quick);
     let dir = args.dir.as_path();
     let ff = args.full_fsync;
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut put = |k: &str, v: String| out.push((k.to_string(), v));
 
     eprintln!(
         "storage_probe: dir={} full_fsync={ff} quick={}",
         dir.display(),
         args.quick
     );
+    let model_applies = !phase("file system type", device::is_ram_fs(dir))?;
+    if !model_applies {
+        eprintln!(
+            "storage_probe: NEW_DIR is on tmpfs or ramfs: sync reaches no device, \
+             so break-even, classes and predicted syncs are NA"
+        );
+    }
 
     eprintln!("phase 1/5: flush cost, {} samples", p.flush_samples);
     let mut flush = phase("flush cost", device::flush_cost(dir, p.flush_samples, ff))?;
     let flush_p50 = percentile(&mut flush, 50.0);
     let flush_p99 = percentile(&mut flush, 99.0);
-    put("flush_p50_us", us(flush_p50));
-    put("flush_p99_us", us(flush_p99));
 
     eprintln!(
         "phase 2/5: write + sync by size, {} samples each",
         p.write_sync_samples
     );
-    for (name, size) in SIZES {
+    let mut write_sync_p50 = Vec::with_capacity(SIZES.len());
+    for (_, size) in SIZES {
         let mut s = phase(
             "write + sync",
             device::write_sync(dir, size as usize, p.write_sync_samples, ff),
         )?;
-        put(
-            &format!("write_sync_{name}_p50_us"),
-            us(percentile(&mut s, 50.0)),
-        );
+        write_sync_p50.push(percentile(&mut s, 50.0));
     }
 
     let free = phase("free space", device::free_bytes(dir))?;
@@ -191,11 +263,6 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
             device::sustained_bandwidth(dir, bw_size, ff),
         )?)
     };
-    put("bandwidth_bytes", bw_size.to_string());
-    put(
-        "bandwidth_mb_s",
-        bandwidth.map_or("NA".into(), |b| format!("{:.1}", b / 1e6)),
-    );
 
     eprintln!(
         "phase 4/5: concurrent flush, {} files for {:.1} s",
@@ -207,21 +274,7 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
         device::concurrent_flush(dir, p.concurrent_files, p.concurrent_dur, ff),
     )?;
     let conc_p50 = percentile(&mut conc, 50.0);
-    put("concurrent_flush_p50_us", us(conc_p50));
-    put("concurrent_flush_p99_us", us(percentile(&mut conc, 99.0)));
-
-    let break_even = bandwidth.map(|b| break_even_bytes(flush_p50, b));
-    put("break_even_bytes", break_even.map_or("NA".into(), bytes));
-    for (key, commit) in [
-        ("class_tx_batch", TX_BATCH_BYTES),
-        ("class_qualify_epoch", QUALIFY_EPOCH_BYTES),
-        ("class_churn_epoch", CHURN_EPOCH_BYTES),
-    ] {
-        put(
-            key,
-            break_even.map_or("NA".into(), |be| classify(commit, be).as_str().into()),
-        );
-    }
+    let conc_p99 = percentile(&mut conc, 99.0);
 
     eprintln!(
         "phase 5/5: RamDB epoch sweep, {} epochs per size",
@@ -233,52 +286,54 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
         sweep::epoch_sweep(&dir.join("sweep"), &sizes, p.sweep_epochs, ff),
     )?;
 
+    let m = Measured {
+        flush_p50,
+        flush_p99,
+        write_sync_p50,
+        bw_size,
+        bandwidth,
+        conc_p50,
+        conc_p99,
+        rows,
+    };
+
     eprintln!(
         "flush p50 {} us, p99 {} us; concurrent flush p50 {} us",
         us(flush_p50),
         us(flush_p99),
         us(conc_p50)
     );
-    match (bandwidth, break_even) {
-        (Some(b), Some(be)) => eprintln!(
+    let bw = model_bandwidth(&m, model_applies);
+    match (bandwidth, bw) {
+        (Some(b), Some(_)) => eprintln!(
             "bandwidth {:.1} MB/s over {} MiB; break-even commit {:.0} KB",
             b / 1e6,
             bw_size / MIB,
-            be / 1e3
+            break_even_bytes(flush_p50, b) / 1e3
         ),
-        _ => eprintln!("bandwidth not measured; no model prediction"),
+        (Some(b), None) => eprintln!(
+            "bandwidth {:.1} MB/s over {} MiB (memory copy); no model prediction",
+            b / 1e6,
+            bw_size / MIB
+        ),
+        (None, _) => eprintln!("bandwidth not measured; no model prediction"),
     }
-
-    for ((name, _), row) in SIZES.iter().zip(&rows) {
-        let SweepRow {
-            target_bytes,
-            ops,
-            put_s,
-            sync_s,
-            wal_bytes,
-            early_bytes,
-        } = *row;
-        let pred = bandwidth.map(|b| predict_sync_s(flush_p50, wal_bytes, b));
-        put(&format!("sweep_{name}_put_ms"), ms(put_s));
-        put(&format!("sweep_{name}_sync_ms"), ms(sync_s));
-        put(
-            &format!("sweep_{name}_pred_sync_ms"),
-            pred.map_or("NA".into(), ms),
-        );
-        put(&format!("sweep_{name}_wal_bytes"), bytes(wal_bytes));
-        put(&format!("sweep_{name}_early_bytes"), bytes(early_bytes));
+    for ((name, _), row) in SIZES.iter().zip(&m.rows) {
+        let pred = bw.map(|b| predict_sync_s(flush_p50, row.wal_bytes, b));
         eprintln!(
-            "sweep {name:>3} ({target_bytes} B target, {ops} ops): put {} ms, \
+            "sweep {name:>3} ({} B target, {} ops): put {} ms, \
              sync measured {} ms vs predicted {} ({} of {} WAL bytes early)",
-            ms(put_s),
-            ms(sync_s),
+            row.target_bytes,
+            row.ops,
+            ms(row.put_s),
+            ms(row.sync_s),
             pred.map_or("NA".into(), |s| format!("{} ms", ms(s))),
-            bytes(early_bytes),
-            bytes(wal_bytes)
+            bytes(row.early_bytes),
+            bytes(row.wal_bytes)
         );
     }
 
-    Ok(out)
+    Ok(report(&m, model_applies))
 }
 
 /// Reports a failed run, removes NEW_DIR and exits non-zero.
@@ -303,11 +358,13 @@ fn main() {
         process::exit(1);
     }
     let out = run(&args).unwrap_or_else(|e| fail(&args.dir, &e));
-    if let Err(e) = fs::remove_dir_all(&args.dir) {
-        fail(&args.dir, &format!("remove {}: {e}", args.dir.display()));
-    }
     for (k, v) in out {
         println!("{k}={v}");
+    }
+    // The measurements are valid even if cleanup fails; print them first.
+    if let Err(e) = fs::remove_dir_all(&args.dir) {
+        eprintln!("storage_probe: remove {}: {e}", args.dir.display());
+        process::exit(1);
     }
 }
 
@@ -321,6 +378,61 @@ mod tests {
         assert!(a.quick && !a.full_fsync);
         assert!(parse_args(&["p".into()]).is_err());
         assert!(parse_args(&["p".into(), "/x".into(), "--bogus".into()]).is_err());
+    }
+
+    fn measured(bandwidth: Option<f64>) -> Measured {
+        Measured {
+            flush_p50: 100e-6,
+            flush_p99: 200e-6,
+            write_sync_p50: vec![1e-3; SIZES.len()],
+            bw_size: if bandwidth.is_some() { 256 * MIB } else { 0 },
+            bandwidth,
+            conc_p50: 150e-6,
+            conc_p99: 300e-6,
+            rows: SIZES
+                .iter()
+                .map(|&(_, size)| SweepRow {
+                    target_bytes: size,
+                    ops: 1,
+                    put_s: 1e-3,
+                    sync_s: 2e-3,
+                    wal_bytes: size as f64,
+                    early_bytes: 0.0,
+                })
+                .collect(),
+        }
+    }
+
+    fn is_model_key(k: &str) -> bool {
+        k == "break_even_bytes" || k.starts_with("class_") || k.ends_with("_pred_sync_ms")
+    }
+
+    #[test]
+    fn report_prints_every_key_once() {
+        let out = report(&measured(Some(1e9)), true);
+        let keys: std::collections::HashSet<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(out.len(), 34);
+        assert_eq!(keys.len(), 34);
+        assert!(out.iter().all(|(_, v)| v != "NA"));
+    }
+
+    #[test]
+    fn report_prints_na_without_model_bandwidth() {
+        // No bandwidth: the bandwidth itself and every model value are NA.
+        let out = report(&measured(None), true);
+        assert_eq!(out.len(), 34);
+        for (k, v) in &out {
+            let want_na = is_model_key(k) || k == "bandwidth_mb_s";
+            assert_eq!(v == "NA", want_na, "{k}={v}");
+        }
+
+        // tmpfs or ramfs: the bandwidth stays measured, the model values are NA.
+        let out = report(&measured(Some(1e9)), false);
+        assert_eq!(out.len(), 34);
+        for (k, v) in &out {
+            assert_eq!(v == "NA", is_model_key(k), "{k}={v}");
+        }
+        assert!(out.contains(&("bandwidth_mb_s".into(), "1000.0".into())));
     }
 
     #[test]

@@ -151,6 +151,37 @@ pub fn free_bytes(dir: &Path) -> io::Result<u64> {
     Ok(avail.saturating_mul(frsize))
 }
 
+/// True if `dir` is on tmpfs or ramfs. There, sync reaches no device and the
+/// bandwidth phase measures memory copies.
+#[cfg(target_os = "linux")]
+pub fn is_ram_fs(dir: &Path) -> io::Result<bool> {
+    // From linux/magic.h. libc has no RAMFS_MAGIC, and its TMPFS_MAGIC type
+    // differs by C library.
+    const TMPFS_MAGIC: u32 = 0x0102_1994;
+    const RAMFS_MAGIC: u32 = 0x8584_58f6;
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: statfs is plain data; all-zero bytes are a valid value.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid NUL-terminated string and `st` is a valid out pointer.
+    let rc = unsafe { libc::statfs(path.as_ptr(), &mut st) };
+    if rc == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // f_type is signed or unsigned, 32 or 64 bits, by C library and target.
+    // The magic numbers are 32 bits, so compare the low 32 bits.
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "f_type is already u32 on some targets"
+    )]
+    let magic = st.f_type as u32;
+    Ok(matches!(magic, TMPFS_MAGIC | RAMFS_MAGIC))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_ram_fs(_dir: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Bandwidth phase size: at most half the free space, and leaves at least
 /// 1 GiB free. Rounded down to 1 MiB; 0 means skip the phase.
 pub fn bandwidth_size(requested: u64, free: u64) -> u64 {
