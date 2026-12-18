@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use ramdb::{Config, Database};
 
+use crate::device::fill_random;
 use crate::model::percentile;
 
 /// WAL bytes of one sweep record: 8 B record header + 8 B key + 128 B value.
@@ -56,7 +57,7 @@ pub fn epoch_sweep(
 
 fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Result<SweepRow> {
     let ops = target_bytes as usize / RECORD_BYTES;
-    let value = [0xA5u8; VALUE_BYTES];
+    let values = sweep_values(ops);
     let mut put_s = Vec::with_capacity(epochs);
     let mut sync_s = Vec::with_capacity(epochs);
     let mut wal_bytes = Vec::with_capacity(epochs);
@@ -64,8 +65,8 @@ fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Res
     for _ in 0..epochs {
         let epoch = db.begin_epoch();
         let t0 = Instant::now();
-        for key in 0..ops as u64 {
-            epoch.put(&key.to_le_bytes(), &value)?;
+        for (key, value) in values.as_chunks::<VALUE_BYTES>().0.iter().enumerate() {
+            epoch.put(&(key as u64).to_le_bytes(), value)?;
         }
         put_s.push(t0.elapsed().as_secs_f64());
         let t1 = Instant::now();
@@ -83,6 +84,14 @@ fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Res
         wal_bytes: percentile(&mut wal_bytes, 50.0),
         early_bytes: percentile(&mut early_bytes, 50.0),
     })
+}
+
+/// Random values, one per key, so that compressing filesystems store the
+/// full WAL bytes.
+fn sweep_values(ops: usize) -> Vec<u8> {
+    let mut values = vec![0u8; ops * VALUE_BYTES];
+    fill_random(&mut values, 5);
+    values
 }
 
 fn clear_dir(dir: &Path) -> io::Result<()> {
@@ -118,5 +127,13 @@ mod tests {
         }
         assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn sweep_values_differ_per_key() {
+        let values = sweep_values(3);
+        assert_eq!(values.len(), 3 * VALUE_BYTES);
+        let (a, rest) = values.split_at(VALUE_BYTES);
+        let (b, c) = rest.split_at(VALUE_BYTES);
+        assert!(a != b && b != c && a != c);
     }
 }
