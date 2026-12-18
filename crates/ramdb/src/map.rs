@@ -127,6 +127,8 @@ struct ShardArena {
     large_items: Vec<Option<Box<[u8]>>>,
     free_large_ids: Vec<u32>,
     relocated_bytes: u64,
+    #[cfg(test)]
+    oom_skipped_victims: u64,
 }
 
 impl ShardArena {
@@ -145,6 +147,8 @@ impl ShardArena {
             large_items: Vec::new(),
             free_large_ids: Vec::new(),
             relocated_bytes: 0,
+            #[cfg(test)]
+            oom_skipped_victims: 0,
         }
     }
 
@@ -1069,6 +1073,10 @@ impl ShardTable {
             .unwrap()
             .live_bytes as usize;
         let Ok(mut spare) = self.arena.reserve_segment(live_bytes, true) else {
+            #[cfg(test)]
+            {
+                self.arena.oom_skipped_victims += 1;
+            }
             return false;
         };
 
@@ -2486,6 +2494,14 @@ impl ShardedMap {
     #[cfg(test)]
     pub(crate) fn segment_pool(&self) -> Arc<SegmentPool> {
         Arc::clone(&self.shards[0].lock.read().unwrap().arena.pool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn oom_skipped_victims(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|slot| slot.lock.read().unwrap().arena.oom_skipped_victims)
+            .sum()
     }
 
     /// Arena observability for tests:

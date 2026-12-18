@@ -238,6 +238,8 @@ struct BgState {
     cleanup_requested: bool,
     force_cleanup_requested: bool,
     gc_requested: bool,
+    #[cfg(test)]
+    gc_paused: bool,
     stop: bool,
 }
 
@@ -994,6 +996,8 @@ impl Database {
                 cleanup_requested: false,
                 force_cleanup_requested: false,
                 gc_requested: false,
+                #[cfg(test)]
+                gc_paused: false,
                 stop: false,
             }),
             Condvar::new(),
@@ -1670,8 +1674,30 @@ impl Database {
     }
 
     #[cfg(test)]
+    pub(crate) fn oom_skipped_victims(&self) -> u64 {
+        self.inner.map.oom_skipped_victims()
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_fail_segment_alloc(&self, fail: bool) {
         self.inner.map.segment_pool().set_fail_alloc(fail);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bg_gc_paused(&self, paused: bool) {
+        let (mu, cv) = &*self.inner.bg_wakeup;
+        {
+            let mut st = mu.lock().unwrap();
+            st.gc_paused = paused;
+            if !paused && st.gc_requested {
+                cv.notify_one();
+            }
+        }
+        if paused {
+            // Wait for any in-flight background GC sweep to finish so the caller observes a
+            // quiesced `ramdb-bg` thread.
+            let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
+        }
     }
 }
 
@@ -1697,6 +1723,18 @@ impl Drop for Database {
     }
 }
 
+#[inline]
+fn gc_runnable(st: &BgState) -> bool {
+    #[cfg(test)]
+    {
+        st.gc_requested && !st.gc_paused
+    }
+    #[cfg(not(test))]
+    {
+        st.gc_requested
+    }
+}
+
 fn background_loop(inner: Arc<Inner>) {
     let (mu, cv) = &*inner.bg_wakeup;
     loop {
@@ -1705,7 +1743,7 @@ fn background_loop(inner: Arc<Inner>) {
             let mut st = mu.lock().unwrap();
             while !st.cleanup_requested
                 && !st.force_cleanup_requested
-                && !st.gc_requested
+                && !gc_runnable(&st)
                 && !st.stop
             {
                 st = cv.wait(st).unwrap();
@@ -1715,7 +1753,12 @@ fn background_loop(inner: Arc<Inner>) {
             }
             should_cleanup = std::mem::replace(&mut st.cleanup_requested, false);
             force_cleanup = std::mem::replace(&mut st.force_cleanup_requested, false);
-            should_gc = std::mem::replace(&mut st.gc_requested, false);
+            should_gc = if gc_runnable(&st) {
+                st.gc_requested = false;
+                true
+            } else {
+                false
+            };
         }
 
         if should_gc {
@@ -1834,6 +1877,9 @@ mod tests {
             ..Config::default()
         };
         let mut db = Database::open(&dir, cfg).unwrap();
+        // Park `ramdb-bg` GC so GC only runs via explicit `collect_garbage()` calls, avoiding
+        // any scheduling race between `sync()` wakeups and OOM arming.
+        db.set_bg_gc_paused(true);
 
         // Fill ~16 segments (~1 MiB) with 4 KiB values across 240 keys.
         let val = vec![0x55u8; 4096];
@@ -1851,14 +1897,19 @@ mod tests {
                 db.remove(format!("k-{i:03}").as_bytes()).unwrap();
             }
         }
-        // Arm allocation failure BEFORE `db.sync()` (which wakes `ramdb-bg`) and `drop(pin)`
-        // so background GC cannot race ahead and compact before OOM is active.
-        db.set_fail_segment_alloc(true);
         db.sync().unwrap();
+
+        db.set_fail_segment_alloc(true);
         drop(pin);
         let _ = db.collect_garbage();
 
-        // Readers must still work cleanly (no panic, no poisoned lock).
+        // Under OOM: GC must not panic, must skip at least one fragmented victim, and must leave
+        // readers returning exact committed values.
+        let skipped_under_oom = db.oom_skipped_victims();
+        assert!(
+            skipped_under_oom > 0,
+            "expected cleaner to skip at least one fragmented victim under OOM"
+        );
         let reader = db.reader();
         for i in 0..240u32 {
             let k = format!("k-{i:03}");
@@ -1869,27 +1920,32 @@ mod tests {
             }
         }
         let segs_before = db.checked_out_segments();
-        // 60 surviving 4 KiB records (~240 KiB) fit in 4 segments once compacted, so having >6
-        // proves cleaning skipped victims under OOM instead of panicking.
-        assert!(
-            segs_before > 6,
-            "expected fragmented segments retained during OOM (segs_before={segs_before})"
-        );
 
-        // Restore allocation and verify a subsequent GC sweep compacts the fragmented segments.
+        // Restore allocation: GC retry must reclaim segments without further OOM skips, and GC
+        // OOM must not have poisoned the database for subsequent writes.
         db.set_fail_segment_alloc(false);
         let _ = db.collect_garbage();
+        let segs_after = db.checked_out_segments();
         assert!(
-            db.checked_out_segments() < segs_before,
-            "expected GC retry to reclaim segments (before={segs_before}, after={})",
-            db.checked_out_segments()
+            segs_after < segs_before,
+            "expected GC retry to reclaim segments (before={segs_before}, after={segs_after})"
         );
+        assert_eq!(
+            db.oom_skipped_victims(),
+            skipped_under_oom,
+            "retry after clearing OOM should not skip additional victims"
+        );
+
+        db.put(b"post-oom", b"ok").unwrap();
+        db.sync().unwrap();
+        assert_eq!(reader.get(b"post-oom").as_deref(), Some(b"ok".as_slice()));
+
         for i in 0..240u32 {
+            let k = format!("k-{i:03}");
             if i % 4 == 0 {
-                assert_eq!(
-                    reader.get(format!("k-{i:03}").as_bytes()).as_deref(),
-                    Some(val.as_slice())
-                );
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
             }
         }
 
