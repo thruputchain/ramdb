@@ -550,7 +550,6 @@ pub(crate) mod fault {
         first_fired_op: Option<FaultOpKind>,
         foreground_fault_fired: bool,
         best_effort_op_mask: u16,
-        op_mask: u16,
     }
 
     impl FaultState {
@@ -562,7 +561,6 @@ pub(crate) mod fault {
                 first_fired_op: None,
                 foreground_fault_fired: false,
                 best_effort_op_mask: 0,
-                op_mask: 0,
             }
         }
 
@@ -573,13 +571,11 @@ pub(crate) mod fault {
             self.first_fired_op = None;
             self.foreground_fault_fired = false;
             self.best_effort_op_mask = 0;
-            self.op_mask = 0;
             FAULT_ACTIVE.store(spec.is_some(), Ordering::Release);
         }
 
-        fn record_op(&mut self, kind: FaultOpKind) {
+        fn record_op(&mut self, _kind: FaultOpKind) {
             self.ops_seen += 1;
-            self.op_mask |= kind.bit();
         }
 
         fn note_fired(&mut self, kind: FaultOpKind) {
@@ -690,12 +686,6 @@ pub(crate) mod fault {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .foreground_fault_fired
-        }
-
-        /// Bits ([`FaultOpKind::bit`]) of every op kind seen while a spec was installed.
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-        pub(crate) fn op_mask(&self) -> u16 {
-            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).op_mask
         }
 
         pub(crate) fn best_effort_op_mask(&self) -> u16 {
