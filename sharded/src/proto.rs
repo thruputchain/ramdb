@@ -17,6 +17,26 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_APPLY_OPS: usize = 512_000;
 /// Maximum keys decoded from a single `GetAt` request (and values in `GetAtOk`).
 pub const MAX_GET_AT_KEYS: usize = 256_000;
+/// Cap retained per-connection scratch buffer capacity after oversized frames (2 MiB).
+pub(crate) const MAX_RETAINED_CONN_BUF: usize = 2 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn trim_tx_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_CONN_BUF {
+        buf.shrink_to(MAX_RETAINED_CONN_BUF);
+    }
+}
+
+/// Keep initialized receive-buffer length up to `MAX_RETAINED_CONN_BUF` so steady-state frames
+/// avoid re-zeroing or reallocating, while shrinking oversized buffers immediately after use.
+#[inline]
+pub(crate) fn trim_rx_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_CONN_BUF {
+        buf.truncate(MAX_RETAINED_CONN_BUF);
+        buf.shrink_to(MAX_RETAINED_CONN_BUF);
+    }
+}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,18 +178,98 @@ pub(crate) enum FrameRead<T> {
     IdleTimeout(io::Error),
 }
 
-fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
-    match read_frame_checked(r, |_, _| Ok(()))? {
+/// Zero-copy write operation borrowing key/value slices directly from a frame payload buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BorrowedWriteOp<'a> {
+    Put { key: &'a [u8], value: &'a [u8] },
+    Remove { key: &'a [u8] },
+}
+
+/// Zero-copy decoded request borrowing variable-length payloads from the connection frame buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BorrowedRequest<'a> {
+    Probe,
+    Hello {
+        cluster_id: u64,
+        shard_id: u32,
+        num_shards: u32,
+        topology_gen: u64,
+        partition: PartitionConfig,
+        coordinator_epoch: u64,
+    },
+    ApplyBlock {
+        expected_lsn: u64,
+        force_snapshot: bool,
+        ops: Vec<BorrowedWriteOp<'a>>,
+    },
+    Truncate {
+        target_lsn: u64,
+    },
+    GetAt {
+        lsn: u64,
+        keys: Vec<&'a [u8]>,
+    },
+}
+
+impl BorrowedRequest<'_> {
+    fn into_owned(self) -> Request {
+        match self {
+            Self::Probe => Request::Probe,
+            Self::Hello {
+                cluster_id,
+                shard_id,
+                num_shards,
+                topology_gen,
+                partition,
+                coordinator_epoch,
+            } => Request::Hello {
+                cluster_id,
+                shard_id,
+                num_shards,
+                topology_gen,
+                partition,
+                coordinator_epoch,
+            },
+            Self::ApplyBlock {
+                expected_lsn,
+                force_snapshot,
+                ops,
+            } => Request::ApplyBlock {
+                expected_lsn,
+                force_snapshot,
+                ops: ops
+                    .into_iter()
+                    .map(|op| match op {
+                        BorrowedWriteOp::Put { key, value } => WriteOp::Put {
+                            key: key.to_vec(),
+                            value: value.to_vec(),
+                        },
+                        BorrowedWriteOp::Remove { key } => WriteOp::Remove { key: key.to_vec() },
+                    })
+                    .collect(),
+            },
+            Self::Truncate { target_lsn } => Request::Truncate { target_lsn },
+            Self::GetAt { lsn, keys } => Request::GetAt {
+                lsn,
+                keys: keys.into_iter().map(|k| k.to_vec()).collect(),
+            },
+        }
+    }
+}
+
+fn read_frame_into<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<Option<(u8, usize)>> {
+    match read_frame_into_checked(r, buf, |_, _| Ok(()))? {
         FrameRead::Frame(f) => Ok(Some(f)),
         FrameRead::Eof => Ok(None),
         FrameRead::IdleTimeout(e) => Err(e),
     }
 }
 
-fn read_frame_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
+fn read_frame_into_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
     r: &mut R,
+    buf: &mut Vec<u8>,
     check_header: F,
-) -> io::Result<FrameRead<(u8, Vec<u8>)>> {
+) -> io::Result<FrameRead<(u8, usize)>> {
     let mut len_buf = [0u8; 4];
     let mut got = 0usize;
     while got < 4 {
@@ -203,9 +303,16 @@ fn read_frame_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
     let mut ty_buf = [0u8; 1];
     r.read_exact(&mut ty_buf)?;
     check_header(ty_buf[0], body_len)?;
-    let mut payload = vec![0u8; body_len - 1];
-    r.read_exact(&mut payload)?;
-    Ok(FrameRead::Frame((ty_buf[0], payload)))
+    let payload_len = body_len - 1;
+    if payload_len > buf.capacity() {
+        // Use `vec![0u8; n]` (`calloc` fast path) when growing capacity so large frames avoid
+        // byte-by-byte zeroing in debug builds.
+        *buf = vec![0u8; payload_len];
+    } else if payload_len > buf.len() {
+        buf.resize(payload_len, 0);
+    }
+    r.read_exact(&mut buf[..payload_len])?;
+    Ok(FrameRead::Frame((ty_buf[0], payload_len)))
 }
 
 struct Cursor<'a> {
@@ -250,9 +357,13 @@ impl<'a> Cursor<'a> {
         Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
     }
 
-    fn read_vec_u32(&mut self) -> io::Result<Vec<u8>> {
+    fn read_slice_u32(&mut self) -> io::Result<&'a [u8]> {
         let len = self.read_u32()? as usize;
-        Ok(self.read_bytes(len)?.to_vec())
+        self.read_bytes(len)
+    }
+
+    fn read_vec_u32(&mut self) -> io::Result<Vec<u8>> {
+        Ok(self.read_slice_u32()?.to_vec())
     }
 
     fn finish(&self) -> io::Result<()> {
@@ -310,44 +421,35 @@ fn checked_u32_len(len: usize) -> io::Result<u32> {
 
 /// Write and flush a framed `Request` (returns error if it exceeds `MAX_FRAME_BYTES`).
 pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
+    let mut buf = Vec::new();
+    write_request_into(w, &mut buf, req)
+}
+
+/// Write and flush a framed `Request`, reusing `buf` as scratch space.
+pub(crate) fn write_request_into<W: Write>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    req: &Request,
+) -> io::Result<()> {
+    match req {
+        Request::ApplyBlock {
+            expected_lsn,
+            force_snapshot,
+            ops,
+        } => return write_apply_block_iter(w, buf, *expected_lsn, *force_snapshot, ops.iter()),
+        Request::GetAt { lsn, keys } => {
+            return write_get_at_iter(w, buf, *lsn, keys.iter().map(Vec::as_slice));
+        }
+        _ => {}
+    }
     let payload_len = match req {
         Request::Probe => 0usize,
         Request::Hello { .. } => 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8,
-        Request::ApplyBlock { ops, .. } => {
-            let _ = checked_u32_len(ops.len())?;
-            let mut len = 8 + 1 + 4;
-            for op in ops {
-                match op {
-                    WriteOp::Put { key, value } => {
-                        let _ = checked_u32_len(key.len())?;
-                        let _ = checked_u32_len(value.len())?;
-                        len = checked_payload_add(len, 1 + 4)?;
-                        len = checked_payload_add(len, key.len())?;
-                        len = checked_payload_add(len, 4)?;
-                        len = checked_payload_add(len, value.len())?;
-                    }
-                    WriteOp::Remove { key } => {
-                        let _ = checked_u32_len(key.len())?;
-                        len = checked_payload_add(len, 1 + 4)?;
-                        len = checked_payload_add(len, key.len())?;
-                    }
-                }
-            }
-            len
-        }
         Request::Truncate { .. } => 8,
-        Request::GetAt { keys, .. } => {
-            let _ = checked_u32_len(keys.len())?;
-            let mut len = 8 + 4;
-            for k in keys {
-                let _ = checked_u32_len(k.len())?;
-                len = checked_payload_add(len, 4)?;
-                len = checked_payload_add(len, k.len())?;
-            }
-            len
-        }
+        Request::ApplyBlock { .. } | Request::GetAt { .. } => unreachable!(),
     };
-    let mut buf = Vec::with_capacity(payload_len);
+    buf.clear();
+    buf.reserve(payload_len);
     let ty = match req {
         Request::Probe => MsgType::Probe,
         Request::Hello {
@@ -368,70 +470,141 @@ pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
             buf.extend_from_slice(&coordinator_epoch.to_le_bytes());
             MsgType::Hello
         }
-        Request::ApplyBlock {
-            expected_lsn,
-            force_snapshot,
-            ops,
-        } => {
-            buf.extend_from_slice(&expected_lsn.to_le_bytes());
-            buf.push(u8::from(*force_snapshot));
-            buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
-            for op in ops {
-                match op {
-                    WriteOp::Put { key, value } => {
-                        buf.push(1);
-                        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                        buf.extend_from_slice(key);
-                        buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
-                        buf.extend_from_slice(value);
-                    }
-                    WriteOp::Remove { key } => {
-                        buf.push(2);
-                        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                        buf.extend_from_slice(key);
-                    }
-                }
-            }
-            MsgType::ApplyBlock
-        }
         Request::Truncate { target_lsn } => {
             buf.extend_from_slice(&target_lsn.to_le_bytes());
             MsgType::Truncate
         }
-        Request::GetAt { lsn, keys } => {
-            buf.extend_from_slice(&lsn.to_le_bytes());
-            buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-            for k in keys {
-                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
-                buf.extend_from_slice(k);
-            }
-            MsgType::GetAt
-        }
+        Request::ApplyBlock { .. } | Request::GetAt { .. } => unreachable!(),
     };
     debug_assert_eq!(buf.len(), payload_len);
-    encode_frame(w, ty, &buf)
+    encode_frame(w, ty, buf)
+}
+
+fn write_apply_block_iter<'a, W: Write, I>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    expected_lsn: u64,
+    force_snapshot: bool,
+    ops: I,
+) -> io::Result<()>
+where
+    I: ExactSizeIterator<Item = &'a WriteOp> + Clone,
+{
+    let count = checked_u32_len(ops.len())?;
+    let mut payload_len = 8 + 1 + 4;
+    for op in ops.clone() {
+        match op {
+            WriteOp::Put { key, value } => {
+                let _ = checked_u32_len(key.len())?;
+                let _ = checked_u32_len(value.len())?;
+                payload_len = checked_payload_add(payload_len, 1 + 4)?;
+                payload_len = checked_payload_add(payload_len, key.len())?;
+                payload_len = checked_payload_add(payload_len, 4)?;
+                payload_len = checked_payload_add(payload_len, value.len())?;
+            }
+            WriteOp::Remove { key } => {
+                let _ = checked_u32_len(key.len())?;
+                payload_len = checked_payload_add(payload_len, 1 + 4)?;
+                payload_len = checked_payload_add(payload_len, key.len())?;
+            }
+        }
+    }
+    buf.clear();
+    buf.reserve(payload_len);
+    buf.extend_from_slice(&expected_lsn.to_le_bytes());
+    buf.push(u8::from(force_snapshot));
+    buf.extend_from_slice(&count.to_le_bytes());
+    for op in ops {
+        match op {
+            WriteOp::Put { key, value } => {
+                buf.push(1);
+                buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                buf.extend_from_slice(key);
+                buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                buf.extend_from_slice(value);
+            }
+            WriteOp::Remove { key } => {
+                buf.push(2);
+                buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                buf.extend_from_slice(key);
+            }
+        }
+    }
+    debug_assert_eq!(buf.len(), payload_len);
+    encode_frame(w, MsgType::ApplyBlock, buf)
+}
+
+fn write_get_at_iter<'a, W: Write, I>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    lsn: u64,
+    keys: I,
+) -> io::Result<()>
+where
+    I: ExactSizeIterator<Item = &'a [u8]> + Clone,
+{
+    let count = checked_u32_len(keys.len())?;
+    let mut payload_len = 8 + 4;
+    for k in keys.clone() {
+        let _ = checked_u32_len(k.len())?;
+        payload_len = checked_payload_add(payload_len, 4)?;
+        payload_len = checked_payload_add(payload_len, k.len())?;
+    }
+    buf.clear();
+    buf.reserve(payload_len);
+    buf.extend_from_slice(&lsn.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    for k in keys {
+        buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        buf.extend_from_slice(k);
+    }
+    debug_assert_eq!(buf.len(), payload_len);
+    encode_frame(w, MsgType::GetAt, buf)
+}
+
+/// Write and flush an `ApplyBlock` frame directly from borrowed `&WriteOp` references.
+pub(crate) fn write_apply_block_refs<W: Write>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    expected_lsn: u64,
+    force_snapshot: bool,
+    ops: &[&WriteOp],
+) -> io::Result<()> {
+    write_apply_block_iter(w, buf, expected_lsn, force_snapshot, ops.iter().copied())
+}
+
+/// Write and flush a `GetAt` frame directly from borrowed key slices.
+pub(crate) fn write_get_at_refs<W: Write>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    lsn: u64,
+    keys: &[&[u8]],
+) -> io::Result<()> {
+    write_get_at_iter(w, buf, lsn, keys.iter().copied())
 }
 
 /// Read and decode one `Request` (`Ok(None)` on clean EOF).
 pub fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Request>> {
-    match read_request_checked(r, |_, _| Ok(()))? {
-        FrameRead::Frame(req) => Ok(Some(req)),
+    let mut buf = Vec::new();
+    match read_borrowed_request_checked(r, &mut buf, |_, _| Ok(()))? {
+        FrameRead::Frame(req) => Ok(Some(req.into_owned())),
         FrameRead::Eof => Ok(None),
         FrameRead::IdleTimeout(e) => Err(e),
     }
 }
 
-/// Read and decode one `Request`, invoking `check_header(msg_type, body_len)` BEFORE
-/// allocating the payload buffer (for early rejection of oversized or unauthorized frames).
+/// Read and decode one `BorrowedRequest` into `buf`, invoking `check_header(msg_type, body_len)`
+/// BEFORE resizing `buf` (for early rejection of oversized or unauthorized frames).
 ///
 /// Returns `FrameRead::IdleTimeout` only when a read timeout occurs before any byte of the
 /// next frame has been consumed; mid-frame timeouts always return `Err`.
-pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
+pub(crate) fn read_borrowed_request_checked<'a, R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
     r: &mut R,
+    buf: &'a mut Vec<u8>,
     check_header: F,
-) -> io::Result<FrameRead<Request>> {
-    let (ty, payload) = match read_frame_checked(r, |ty, body_len| {
-        // Validate exact sizes of fixed-length requests before allocating any payload buffer.
+) -> io::Result<FrameRead<BorrowedRequest<'a>>> {
+    let (ty, payload_len) = match read_frame_into_checked(r, buf, |ty, body_len| {
+        // Validate exact sizes of fixed-length requests before resizing the payload buffer.
         match ty {
             1 if body_len != 1 => {
                 return Err(io::Error::new(
@@ -459,10 +632,15 @@ pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<(
         FrameRead::Eof => return Ok(FrameRead::Eof),
         FrameRead::IdleTimeout(e) => return Ok(FrameRead::IdleTimeout(e)),
     };
-    let mut c = Cursor::new(&payload);
+    let req = decode_borrowed_request(ty, &buf[..payload_len])?;
+    Ok(FrameRead::Frame(req))
+}
+
+fn decode_borrowed_request<'a>(ty: u8, payload: &'a [u8]) -> io::Result<BorrowedRequest<'a>> {
+    let mut c = Cursor::new(payload);
     let req = match ty {
-        1 => Request::Probe,
-        2 => Request::Hello {
+        1 => BorrowedRequest::Probe,
+        2 => BorrowedRequest::Hello {
             cluster_id: c.read_u64()?,
             shard_id: c.read_u32()?,
             num_shards: c.read_u32()?,
@@ -498,13 +676,13 @@ pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<(
             for _ in 0..count {
                 match c.read_u8()? {
                     1 => {
-                        let key = c.read_vec_u32()?;
-                        let value = c.read_vec_u32()?;
-                        ops.push(WriteOp::Put { key, value });
+                        let key = c.read_slice_u32()?;
+                        let value = c.read_slice_u32()?;
+                        ops.push(BorrowedWriteOp::Put { key, value });
                     }
                     2 => {
-                        let key = c.read_vec_u32()?;
-                        ops.push(WriteOp::Remove { key });
+                        let key = c.read_slice_u32()?;
+                        ops.push(BorrowedWriteOp::Remove { key });
                     }
                     k => {
                         return Err(io::Error::new(
@@ -514,13 +692,13 @@ pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<(
                     }
                 }
             }
-            Request::ApplyBlock {
+            BorrowedRequest::ApplyBlock {
                 expected_lsn,
                 force_snapshot,
                 ops,
             }
         }
-        4 => Request::Truncate {
+        4 => BorrowedRequest::Truncate {
             target_lsn: c.read_u64()?,
         },
         5 => {
@@ -534,9 +712,9 @@ pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<(
             }
             let mut keys = Vec::with_capacity(count);
             for _ in 0..count {
-                keys.push(c.read_vec_u32()?);
+                keys.push(c.read_slice_u32()?);
             }
-            Request::GetAt { lsn, keys }
+            BorrowedRequest::GetAt { lsn, keys }
         }
         _ => {
             return Err(io::Error::new(
@@ -546,11 +724,93 @@ pub(crate) fn read_request_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<(
         }
     };
     c.finish()?;
-    Ok(FrameRead::Frame(req))
+    Ok(req)
+}
+
+/// Result of attempting to encode one present value without reallocating the response buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PushOutcome {
+    Pushed,
+    TooLarge,
+    /// Caller must drop any shard read lock, call [`GetAtOkEncoder::reserve`], and retry.
+    NeedReserve(usize),
+}
+
+/// Streaming encoder for `Response::GetAtOk` directly into a reusable payload buffer,
+/// avoiding per-value `Vec<u8>` allocations and buffer reallocations under shard read locks
+/// while enforcing `MAX_FRAME_BYTES`.
+pub(crate) struct GetAtOkEncoder<'a> {
+    buf: &'a mut Vec<u8>,
+}
+
+impl<'a> GetAtOkEncoder<'a> {
+    const MAX_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - 1;
+
+    pub(crate) fn new(buf: &'a mut Vec<u8>, count: usize) -> io::Result<Self> {
+        let count_u32 = checked_u32_len(count)?;
+        buf.clear();
+        buf.reserve(4usize.saturating_add(count).min(Self::MAX_PAYLOAD_BYTES));
+        buf.extend_from_slice(&count_u32.to_le_bytes());
+        Ok(Self { buf })
+    }
+
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
+    }
+
+    #[inline]
+    pub(crate) fn push_none(&mut self) -> bool {
+        if self.buf.len() >= Self::MAX_PAYLOAD_BYTES {
+            return false;
+        }
+        self.buf.push(0);
+        true
+    }
+
+    /// Encode `Some(value)` if it fits within both `MAX_FRAME_BYTES` and `buf`'s existing spare
+    /// capacity (never reallocating while the caller holds a shard read lock).
+    #[inline]
+    pub(crate) fn push_some_if_fits(&mut self, value: &[u8]) -> PushOutcome {
+        let Ok(len_u32) = u32::try_from(value.len()) else {
+            return PushOutcome::TooLarge;
+        };
+        let Some(needed) = 5usize.checked_add(value.len()) else {
+            return PushOutcome::TooLarge;
+        };
+        let Some(next_len) = self.buf.len().checked_add(needed) else {
+            return PushOutcome::TooLarge;
+        };
+        if next_len > Self::MAX_PAYLOAD_BYTES {
+            return PushOutcome::TooLarge;
+        }
+        if self.buf.capacity() - self.buf.len() < needed {
+            return PushOutcome::NeedReserve(needed);
+        }
+        self.buf.push(1);
+        self.buf.extend_from_slice(&len_u32.to_le_bytes());
+        self.buf.extend_from_slice(value);
+        PushOutcome::Pushed
+    }
+}
+
+/// Write and flush a pre-encoded `GetAtOk` payload built by [`GetAtOkEncoder`].
+pub(crate) fn write_get_at_ok_payload<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
+    encode_frame(w, MsgType::GetAtOk, payload)
 }
 
 /// Write a `Response` frame (checks `MAX_FRAME_BYTES`).
 pub fn write_response<W: Write>(w: &mut W, resp: &Response) -> io::Result<()> {
+    let mut buf = Vec::new();
+    write_response_into(w, &mut buf, resp)
+}
+
+/// Write a `Response` frame, reusing `buf` as scratch space.
+pub(crate) fn write_response_into<W: Write>(
+    w: &mut W,
+    buf: &mut Vec<u8>,
+    resp: &Response,
+) -> io::Result<()> {
     let payload_len = match resp {
         Response::ProbeOk(_) | Response::HelloOk(_) => 64 + 8 + 8 + 8,
         Response::ApplyOk { .. } => 8,
@@ -575,14 +835,15 @@ pub fn write_response<W: Write>(w: &mut W, resp: &Response) -> io::Result<()> {
             checked_payload_add(1 + 4, message.len())?
         }
     };
-    let mut buf = Vec::with_capacity(payload_len);
+    buf.clear();
+    buf.reserve(payload_len);
     let ty = match resp {
         Response::ProbeOk(st) => {
-            push_status(&mut buf, st);
+            push_status(buf, st);
             MsgType::ProbeOk
         }
         Response::HelloOk(st) => {
-            push_status(&mut buf, st);
+            push_status(buf, st);
             MsgType::HelloOk
         }
         Response::ApplyOk { committed_lsn } => {
@@ -620,18 +881,24 @@ pub fn write_response<W: Write>(w: &mut W, resp: &Response) -> io::Result<()> {
         }
     };
     debug_assert_eq!(buf.len(), payload_len);
-    encode_frame(w, ty, &buf)
+    encode_frame(w, ty, buf)
 }
 
 /// Read and decode one `Response`.
 pub fn read_response<R: Read>(r: &mut R) -> io::Result<Response> {
-    let Some((ty, payload)) = read_frame(r)? else {
+    let mut buf = Vec::new();
+    read_response_into(r, &mut buf)
+}
+
+/// Read and decode one `Response`, reusing `buf` for the raw frame payload.
+pub(crate) fn read_response_into<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<Response> {
+    let Some((ty, payload_len)) = read_frame_into(r, buf)? else {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "connection closed awaiting response",
         ));
     };
-    let mut c = Cursor::new(&payload);
+    let mut c = Cursor::new(&buf[..payload_len]);
     let resp = match ty {
         129 => Response::ProbeOk(read_status(&mut c)?),
         130 => Response::HelloOk(read_status(&mut c)?),
@@ -958,16 +1225,17 @@ mod tests {
                 Step::Bytes(probe_wire.clone()),
             ]),
         });
+        let mut req_buf = Vec::new();
         assert!(matches!(
-            read_request_checked(&mut r, |_, _| Ok(())).unwrap(),
+            read_borrowed_request_checked(&mut r, &mut req_buf, |_, _| Ok(())).unwrap(),
             FrameRead::IdleTimeout(e) if e.kind() == io::ErrorKind::WouldBlock
         ));
         assert!(matches!(
-            read_request_checked(&mut r, |_, _| Ok(())).unwrap(),
-            FrameRead::Frame(Request::Probe)
+            read_borrowed_request_checked(&mut r, &mut req_buf, |_, _| Ok(())).unwrap(),
+            FrameRead::Frame(BorrowedRequest::Probe)
         ));
         assert!(matches!(
-            read_request_checked(&mut r, |_, _| Ok(())).unwrap(),
+            read_borrowed_request_checked(&mut r, &mut req_buf, |_, _| Ok(())).unwrap(),
             FrameRead::Eof
         ));
 
@@ -978,10 +1246,10 @@ mod tests {
             steps: VecDeque::from([Step::Bytes(pipelined), Step::Err(io::ErrorKind::WouldBlock)]),
         });
         assert!(matches!(
-            read_request_checked(&mut r, |_, _| Ok(())).unwrap(),
-            FrameRead::Frame(Request::Probe)
+            read_borrowed_request_checked(&mut r, &mut req_buf, |_, _| Ok(())).unwrap(),
+            FrameRead::Frame(BorrowedRequest::Probe)
         ));
-        let err = read_request_checked(&mut r, |_, _| Ok(())).unwrap_err();
+        let err = read_borrowed_request_checked(&mut r, &mut req_buf, |_, _| Ok(())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
         // 3. Timeout after all 4 length bytes (before ty byte) -> Err, not IdleTimeout.
@@ -991,7 +1259,7 @@ mod tests {
                 Step::Err(io::ErrorKind::TimedOut),
             ]),
         });
-        let err = read_request_checked(&mut r, |_, _| Ok(())).unwrap_err();
+        let err = read_borrowed_request_checked(&mut r, &mut req_buf, |_, _| Ok(())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         // 4. Timeout mid-payload (after length + ty + partial payload) -> Err, not IdleTimeout.
@@ -1001,7 +1269,134 @@ mod tests {
                 Step::Err(io::ErrorKind::TimedOut),
             ]),
         });
-        let err = read_request_checked(&mut r, |_, _| Ok(())).unwrap_err();
+        let err = read_borrowed_request_checked(&mut r, &mut req_buf, |_, _| Ok(())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn borrowed_refs_and_get_at_encoder_match_owned_wire_bytes() {
+        let ops = vec![
+            WriteOp::Put {
+                key: b"k1".to_vec(),
+                value: b"val1".to_vec(),
+            },
+            WriteOp::Remove {
+                key: b"k2".to_vec(),
+            },
+        ];
+        let op_refs: Vec<&WriteOp> = ops.iter().collect();
+
+        let mut owned_wire = Vec::new();
+        write_request(
+            &mut owned_wire,
+            &Request::ApplyBlock {
+                expected_lsn: 9,
+                force_snapshot: true,
+                ops: ops.clone(),
+            },
+        )
+        .unwrap();
+
+        let mut scratch = Vec::new();
+        let mut ref_wire = Vec::new();
+        write_apply_block_refs(&mut ref_wire, &mut scratch, 9, true, &op_refs).unwrap();
+        assert_eq!(owned_wire, ref_wire);
+
+        let mut read_buf = Vec::new();
+        let mut cursor = ref_wire.as_slice();
+        match read_borrowed_request_checked(&mut cursor, &mut read_buf, |_, _| Ok(())).unwrap() {
+            FrameRead::Frame(BorrowedRequest::ApplyBlock {
+                expected_lsn,
+                force_snapshot,
+                ops: decoded,
+            }) => {
+                assert_eq!(expected_lsn, 9);
+                assert!(force_snapshot);
+                assert_eq!(
+                    decoded,
+                    vec![
+                        BorrowedWriteOp::Put {
+                            key: b"k1",
+                            value: b"val1",
+                        },
+                        BorrowedWriteOp::Remove { key: b"k2" },
+                    ]
+                );
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // GetAt refs wire parity
+        let keys = vec![b"a".to_vec(), b"bb".to_vec()];
+        let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        owned_wire.clear();
+        write_request(
+            &mut owned_wire,
+            &Request::GetAt {
+                lsn: 5,
+                keys: keys.clone(),
+            },
+        )
+        .unwrap();
+        ref_wire.clear();
+        write_get_at_refs(&mut ref_wire, &mut scratch, 5, &key_refs).unwrap();
+        assert_eq!(owned_wire, ref_wire);
+
+        // GetAtOkEncoder wire parity and MAX_FRAME_BYTES enforcement
+        let vals = vec![Some(b"hello".to_vec()), None, Some(b"".to_vec())];
+        owned_wire.clear();
+        write_response(
+            &mut owned_wire,
+            &Response::GetAtOk {
+                values: vals.clone(),
+            },
+        )
+        .unwrap();
+        let mut enc_buf = Vec::new();
+        let mut enc = GetAtOkEncoder::new(&mut enc_buf, vals.len()).unwrap();
+        let push_val = |enc: &mut GetAtOkEncoder<'_>, v: &[u8]| match enc.push_some_if_fits(v) {
+            PushOutcome::Pushed => true,
+            PushOutcome::TooLarge => false,
+            PushOutcome::NeedReserve(n) => {
+                enc.reserve(n);
+                enc.push_some_if_fits(v) == PushOutcome::Pushed
+            }
+        };
+        assert!(push_val(&mut enc, b"hello"));
+        assert!(enc.push_none());
+        assert!(push_val(&mut enc, b""));
+        ref_wire.clear();
+        write_get_at_ok_payload(&mut ref_wire, &enc_buf).unwrap();
+        assert_eq!(owned_wire, ref_wire);
+
+        let mut rx_buf = Vec::new();
+        let mut r = ref_wire.as_slice();
+        assert_eq!(
+            read_response_into(&mut r, &mut rx_buf).unwrap(),
+            Response::GetAtOk { values: vals }
+        );
+
+        // Exceeding MAX_FRAME_BYTES returns TooLarge cleanly without growing past cap.
+        let mut cap_buf = Vec::new();
+        let mut enc = GetAtOkEncoder::new(&mut cap_buf, 64).unwrap();
+        let chunk = vec![0xABu8; 4 * 1024 * 1024];
+        let mut pushed = 0usize;
+        while push_val(&mut enc, &chunk) {
+            pushed += 1;
+        }
+        assert_eq!(pushed, 15);
+        assert!(cap_buf.len() < MAX_FRAME_BYTES);
+
+        // Oversized scratch buffers shrink back to MAX_RETAINED_CONN_BUF.
+        let mut big_tx = Vec::with_capacity(MAX_RETAINED_CONN_BUF * 2);
+        big_tx.extend_from_slice(&[1, 2, 3]);
+        trim_tx_buf(&mut big_tx);
+        assert!(big_tx.is_empty());
+        assert!(big_tx.capacity() <= MAX_RETAINED_CONN_BUF);
+
+        let mut big_rx = vec![0u8; MAX_RETAINED_CONN_BUF + 4096];
+        trim_rx_buf(&mut big_rx);
+        assert_eq!(big_rx.len(), MAX_RETAINED_CONN_BUF);
+        assert!(big_rx.capacity() <= MAX_RETAINED_CONN_BUF);
     }
 }

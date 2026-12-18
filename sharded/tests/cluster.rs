@@ -1610,3 +1610,113 @@ fn reshard_offline_preserves_and_verifies_record_tags() {
     let ro_b = ramdb::Database::open_at_lsn(dst_dirs_b[flip_dst].join("db"), 2, db_cfg()).unwrap();
     assert_eq!(ro_b.get_tagged(&flip_key), expected.get(&flip_key).cloned());
 }
+
+#[test]
+fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
+    let tmp = TempDir::new("get-at-too-large");
+    let shard_dir = tmp.path().join("shard-0");
+    let mut cfg = db_cfg();
+    cfg.max_item_bytes = 4 * 1024 * 1024;
+    init_shard(
+        &shard_dir,
+        ShardMeta {
+            cluster_id: 1,
+            shard_id: 0,
+            num_shards: 1,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+        },
+        cfg.clone(),
+    )
+    .unwrap();
+    let srv = ShardServer::start(&shard_dir, "127.0.0.1:0".parse().unwrap(), cfg, 4).unwrap();
+    let addr = srv.local_addr();
+
+    let mut coord = Coordinator::connect_and_recover(ClusterConfig {
+        cluster_id: 1,
+        topology_gen: 0,
+        partition: PART,
+        endpoints: vec![addr],
+        connect_timeout: Duration::from_secs(5),
+        io_timeout: Duration::from_secs(10),
+    })
+    .unwrap();
+
+    // Commit one 3 MiB value (LSN 1) and one small value (LSN 2).
+    let big_val = vec![0x5Au8; 3 * 1024 * 1024];
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"big".to_vec(),
+                    value: big_val.clone(),
+                }],
+                false,
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        coord
+            .commit_block(
+                &[WriteOp::Put {
+                    key: b"small".to_vec(),
+                    value: b"ok".to_vec(),
+                }],
+                false,
+            )
+            .unwrap(),
+        2
+    );
+
+    // 22 * 3 MiB = 66 MiB > MAX_FRAME_BYTES (64 MiB): server must reject with ErrorCode::Invalid,
+    // clear/trim its response buffer, and decrement in_flight_reads.
+    let too_many_big: Vec<Vec<u8>> = vec![b"big".to_vec(); 22];
+    let err = coord.get_multi_at(2, &too_many_big).unwrap_err();
+    assert!(
+        err.to_string().contains("Invalid"),
+        "expected Invalid for oversized GetAt response, got: {err}"
+    );
+
+    // The same TCP connection must cleanly serve a subsequent GetAt without buffer corruption.
+    assert_eq!(
+        coord
+            .get_multi_at(
+                2,
+                &[b"small".to_vec(), b"missing".to_vec(), b"big".to_vec()]
+            )
+            .unwrap(),
+        vec![Some(b"ok".to_vec()), None, Some(big_val)]
+    );
+
+    // Verify `in_flight_reads` returned to 0 by issuing a Truncate (which waits on reads_drained_cv).
+    drop(coord);
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut r = BufReader::new(stream.try_clone().unwrap());
+    let mut w = BufWriter::new(stream);
+    write_request(
+        &mut w,
+        &Request::Hello {
+            cluster_id: 1,
+            shard_id: 0,
+            num_shards: 1,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 2,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_response(&mut r).unwrap(),
+        Response::HelloOk(_)
+    ));
+    write_request(&mut w, &Request::Truncate { target_lsn: 1 }).unwrap();
+    assert!(matches!(
+        read_response(&mut r).unwrap(),
+        Response::TruncateOk { current_lsn: 1, .. }
+    ));
+}

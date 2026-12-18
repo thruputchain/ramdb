@@ -17,7 +17,10 @@ use std::thread;
 use std::time::Duration;
 
 use crate::meta::{PartitionConfig, ShardMeta};
-use crate::proto::{ErrorCode, Request, Response, WriteOp, read_response, write_request};
+use crate::proto::{
+    ErrorCode, Request, Response, WriteOp, read_response_into, trim_rx_buf, trim_tx_buf,
+    write_apply_block_refs, write_get_at_refs, write_request_into,
+};
 
 /// Cluster topology and endpoint configuration for a [`Coordinator`].
 #[derive(Clone, Debug)]
@@ -35,6 +38,8 @@ struct ShardConn {
     shard_id: u32,
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
+    tx_buf: Vec<u8>,
+    rx_buf: Vec<u8>,
     poisoned: bool,
 }
 
@@ -54,11 +59,16 @@ impl ShardConn {
             shard_id,
             reader: BufReader::with_capacity(64 * 1024, r),
             writer: BufWriter::with_capacity(64 * 1024, stream),
+            tx_buf: Vec::new(),
+            rx_buf: Vec::new(),
             poisoned: false,
         })
     }
 
-    fn rpc(&mut self, req: &Request) -> io::Result<Response> {
+    fn send_and_recv<F>(&mut self, send: F) -> io::Result<Response>
+    where
+        F: FnOnce(&mut BufWriter<TcpStream>, &mut Vec<u8>) -> io::Result<()>,
+    {
         if self.poisoned {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -68,17 +78,40 @@ impl ShardConn {
                 ),
             ));
         }
-        if let Err(e) = write_request(&mut self.writer, req) {
+        let write_res = send(&mut self.writer, &mut self.tx_buf);
+        trim_tx_buf(&mut self.tx_buf);
+        if let Err(e) = write_res {
             self.poisoned = true;
             return Err(e);
         }
-        match read_response(&mut self.reader) {
+        let read_res = read_response_into(&mut self.reader, &mut self.rx_buf);
+        trim_rx_buf(&mut self.rx_buf);
+        match read_res {
             Ok(resp) => Ok(resp),
             Err(e) => {
                 self.poisoned = true;
                 Err(e)
             }
         }
+    }
+
+    fn rpc(&mut self, req: &Request) -> io::Result<Response> {
+        self.send_and_recv(|w, buf| write_request_into(w, buf, req))
+    }
+
+    fn rpc_apply_block(
+        &mut self,
+        expected_lsn: u64,
+        force_snapshot: bool,
+        ops: &[&WriteOp],
+    ) -> io::Result<Response> {
+        self.send_and_recv(|w, buf| {
+            write_apply_block_refs(w, buf, expected_lsn, force_snapshot, ops)
+        })
+    }
+
+    fn rpc_get_at(&mut self, lsn: u64, keys: &[&[u8]]) -> io::Result<Response> {
+        self.send_and_recv(|w, buf| write_get_at_refs(w, buf, lsn, keys))
     }
 }
 
@@ -325,13 +358,13 @@ impl Coordinator {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("LSN overflow"))?;
 
-        let mut per_shard: Vec<Vec<WriteOp>> = vec![Vec::new(); self.conns.len()];
+        let mut per_shard: Vec<Vec<&WriteOp>> = vec![Vec::new(); self.conns.len()];
         for op in ops {
             let k = match op {
                 WriteOp::Put { key, .. } | WriteOp::Remove { key } => key.as_slice(),
             };
             let sid = self.cfg.partition.shard_for(k, num_shards) as usize;
-            per_shard[sid].push(op.clone());
+            per_shard[sid].push(op);
         }
 
         // Mark tainted before dispatching ApplyBlock; clear only once all N shards confirm
@@ -339,12 +372,7 @@ impl Coordinator {
         self.tainted = true;
 
         let results = fanout_conns(&mut self.conns, per_shard, |conn, shard_ops| {
-            let req = Request::ApplyBlock {
-                expected_lsn,
-                force_snapshot,
-                ops: shard_ops,
-            };
-            match conn.rpc(&req) {
+            match conn.rpc_apply_block(expected_lsn, force_snapshot, &shard_ops) {
                 Ok(Response::ApplyOk { committed_lsn }) => Ok(committed_lsn),
                 Ok(Response::Err { code, message }) => Err(io::Error::other(format!(
                     "shard {} ApplyBlock error ({code:?}): {message}",
@@ -393,22 +421,18 @@ impl Coordinator {
 
         let num_shards = self.conns.len() as u32;
         let mut orig_indices_by_shard: Vec<Vec<usize>> = vec![Vec::new(); self.conns.len()];
-        let mut keys_by_shard: Vec<Vec<Vec<u8>>> = vec![Vec::new(); self.conns.len()];
+        let mut keys_by_shard: Vec<Vec<&[u8]>> = vec![Vec::new(); self.conns.len()];
         for (orig_idx, key) in keys.iter().enumerate() {
             let sid = self.cfg.partition.shard_for(key, num_shards) as usize;
             orig_indices_by_shard[sid].push(orig_idx);
-            keys_by_shard[sid].push(key.clone());
+            keys_by_shard[sid].push(key.as_slice());
         }
 
         let results = fanout_conns(&mut self.conns, keys_by_shard, |conn, shard_keys| {
             if shard_keys.is_empty() {
                 return Ok(Vec::new());
             }
-            let req = Request::GetAt {
-                lsn,
-                keys: shard_keys,
-            };
-            match conn.rpc(&req) {
+            match conn.rpc_get_at(lsn, &shard_keys) {
                 Ok(Response::GetAtOk { values }) => Ok(values),
                 Ok(Response::Err {
                     code: ErrorCode::ViewExpired,

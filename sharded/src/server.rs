@@ -31,8 +31,9 @@ use crate::meta::{
     PartitionConfig, ShardMeta, ShardRootLock, create_dir_all_durable, siphash24, sync_dir,
 };
 use crate::proto::{
-    ErrorCode, FrameRead, MAX_FRAME_BYTES, Request, Response, ShardStatus, WriteOp,
-    read_request_checked, write_response,
+    BorrowedRequest, BorrowedWriteOp, ErrorCode, FrameRead, GetAtOkEncoder, PushOutcome, Response,
+    ShardStatus, read_borrowed_request_checked, trim_rx_buf, trim_tx_buf, write_get_at_ok_payload,
+    write_response_into,
 };
 
 const DB_SUBDIR: &str = "db";
@@ -152,6 +153,12 @@ struct ServerInner {
     stop: AtomicBool,
     // Held last so `db` drops before releasing the shard root lock.
     _root_lock: ShardRootLock,
+}
+
+enum ServerReply {
+    Response(Response),
+    /// `GetAtOk` payload has already been encoded into the connection's `resp_buf`.
+    EncodedGetAtOk,
 }
 
 impl ServerInner {
@@ -306,16 +313,21 @@ impl ServerInner {
         }
     }
 
-    fn handle_request(&self, session_id: u64, req: Request) -> Response {
+    fn handle_request(
+        &self,
+        session_id: u64,
+        req: BorrowedRequest<'_>,
+        resp_buf: &mut Vec<u8>,
+    ) -> ServerReply {
         match req {
-            Request::Probe => {
+            BorrowedRequest::Probe => {
                 let st = self.writer.lock().unwrap();
-                match Self::status_from(&st) {
+                ServerReply::Response(match Self::status_from(&st) {
                     Ok(status) => Response::ProbeOk(status),
                     Err(e) => e,
-                }
+                })
             }
-            Request::Hello {
+            BorrowedRequest::Hello {
                 cluster_id,
                 shard_id,
                 num_shards,
@@ -325,10 +337,10 @@ impl ServerInner {
             } => {
                 let mut st = self.writer.lock().unwrap();
                 if st.db.is_none() {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::Unavailable,
                         message: "shard database unavailable".into(),
-                    };
+                    });
                 }
                 let expected = ShardMeta {
                     cluster_id,
@@ -339,59 +351,61 @@ impl ServerInner {
                     coordinator_epoch,
                 };
                 if !st.meta.matches_topology(&expected) {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::IdentityMismatch,
                         message: format!(
                             "topology mismatch: local={:?}, req={:?}",
                             st.meta, expected
                         ),
-                    };
+                    });
                 }
                 if coordinator_epoch == 0 || coordinator_epoch <= st.meta.coordinator_epoch {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::Fenced,
                         message: format!(
                             "stale coordinator_epoch {} <= local {}",
                             coordinator_epoch, st.meta.coordinator_epoch
                         ),
-                    };
+                    });
                 }
                 if coordinator_epoch == u64::MAX
                     || coordinator_epoch > st.meta.coordinator_epoch.saturating_add(MAX_EPOCH_JUMP)
                 {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::Invalid,
                         message: format!(
                             "coordinator_epoch {} exceeds max jump ({MAX_EPOCH_JUMP}) from local {}",
                             coordinator_epoch, st.meta.coordinator_epoch
                         ),
-                    };
+                    });
                 }
                 let mut updated = st.meta;
                 updated.coordinator_epoch = coordinator_epoch;
                 if let Err(e) = updated.save_atomic(&self.shard_root) {
-                    return self.fail_stop(&mut st, format!("failed to persist SHARD_META: {e}"));
+                    return ServerReply::Response(
+                        self.fail_stop(&mut st, format!("failed to persist SHARD_META: {e}")),
+                    );
                 }
                 st.meta = updated;
                 st.active_session = Some(session_id);
                 self.active_session_id.store(session_id, Ordering::Release);
 
-                match Self::status_from(&st) {
+                ServerReply::Response(match Self::status_from(&st) {
                     Ok(status) => Response::HelloOk(status),
                     Err(e) => e,
-                }
+                })
             }
-            Request::ApplyBlock {
+            BorrowedRequest::ApplyBlock {
                 expected_lsn,
                 force_snapshot,
                 ops,
             } => {
                 let mut st = self.writer.lock().unwrap();
                 if st.active_session != Some(session_id) {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::Fenced,
                         message: "connection does not hold active coordinator session".into(),
-                    };
+                    });
                 }
                 let meta = st.meta;
                 let max_item_bytes = self.db_cfg.max_item_bytes;
@@ -399,29 +413,29 @@ impl ServerInner {
                 // Validate ALL ops BEFORE calling `begin_epoch` so an invalid request can
                 // never leave abandoned buffered writes in ramdb.
                 for op in &ops {
-                    let (key, val_len) = match op {
-                        WriteOp::Put { key, value } => (key.as_slice(), value.len()),
-                        WriteOp::Remove { key } => (key.as_slice(), 0),
+                    let (key, val_len) = match *op {
+                        BorrowedWriteOp::Put { key, value } => (key, value.len()),
+                        BorrowedWriteOp::Remove { key } => (key, 0),
                     };
                     if key.is_empty() || !item_fits(key.len(), val_len, max_item_bytes) {
-                        return Response::Err {
+                        return ServerReply::Response(Response::Err {
                             code: ErrorCode::Invalid,
                             message: format!(
                                 "invalid key/value size: key_len={}, val_len={}, max={max_item_bytes}",
                                 key.len(),
                                 val_len
                             ),
-                        };
+                        });
                     }
                     let target_shard = meta.partition.shard_for(key, meta.num_shards);
                     if target_shard != meta.shard_id {
-                        return Response::Err {
+                        return ServerReply::Response(Response::Err {
                             code: ErrorCode::Invalid,
                             message: format!(
                                 "misrouted key: belongs to shard {target_shard}, received by shard {}",
                                 meta.shard_id
                             ),
-                        };
+                        });
                     }
                 }
 
@@ -429,20 +443,20 @@ impl ServerInner {
                 Self::reap_finished_snapshot(&mut st);
 
                 let Some(ref mut db) = st.db else {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::Unavailable,
                         message: "shard database unavailable".into(),
-                    };
+                    });
                 };
 
                 let cur_lsn = db.stats().current_lsn;
                 if expected_lsn != cur_lsn {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::LsnMismatch,
                         message: format!(
                             "expected_lsn {expected_lsn} != local current_lsn {cur_lsn}"
                         ),
-                    };
+                    });
                 }
 
                 // Install confirmed retention floor BEFORE mutating or snapshotting:
@@ -484,9 +498,9 @@ impl ServerInner {
                 let apply_err = if ops.len() < 512 {
                     let mut err = None;
                     for op in &ops {
-                        let r = match op {
-                            WriteOp::Put { key, value } => epoch.put(key, value),
-                            WriteOp::Remove { key } => epoch.remove(key),
+                        let r = match *op {
+                            BorrowedWriteOp::Put { key, value } => epoch.put(key, value),
+                            BorrowedWriteOp::Remove { key } => epoch.remove(key),
                         };
                         if let Err(e) = r {
                             err = Some(e);
@@ -500,14 +514,16 @@ impl ServerInner {
                         .unwrap_or(4);
                     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); workers];
                     for (idx, op) in ops.iter().enumerate() {
-                        let k = match op {
-                            WriteOp::Put { key, .. } | WriteOp::Remove { key } => key.as_slice(),
+                        let k = match *op {
+                            BorrowedWriteOp::Put { key, .. } | BorrowedWriteOp::Remove { key } => {
+                                key
+                            }
                         };
                         buckets[apply_worker_bucket(&meta.partition, k, workers)].push(idx);
                     }
                     let mut errs: Vec<Option<ramdb::Error>> = (0..workers).map(|_| None).collect();
                     let mut unspawned_buckets: Vec<usize> = Vec::new();
-                    let ops_ref = &ops;
+                    let ops_ref = ops.as_slice();
                     thread::scope(|s| {
                         for (b_idx, (bucket, err_slot)) in
                             buckets.iter().zip(errs.iter_mut()).enumerate()
@@ -516,9 +532,11 @@ impl ServerInner {
                             if thread::Builder::new()
                                 .spawn_scoped(s, move || {
                                     for &idx in bucket {
-                                        let r = match &ops_ref[idx] {
-                                            WriteOp::Put { key, value } => writer.put(key, value),
-                                            WriteOp::Remove { key } => writer.remove(key),
+                                        let r = match ops_ref[idx] {
+                                            BorrowedWriteOp::Put { key, value } => {
+                                                writer.put(key, value)
+                                            }
+                                            BorrowedWriteOp::Remove { key } => writer.remove(key),
                                         };
                                         if let Err(e) = r {
                                             *err_slot = Some(e);
@@ -536,9 +554,9 @@ impl ServerInner {
                     for b_idx in unspawned_buckets {
                         let mut writer = epoch.writer();
                         for &idx in &buckets[b_idx] {
-                            let r = match &ops[idx] {
-                                WriteOp::Put { key, value } => writer.put(key, value),
-                                WriteOp::Remove { key } => writer.remove(key),
+                            let r = match ops[idx] {
+                                BorrowedWriteOp::Put { key, value } => writer.put(key, value),
+                                BorrowedWriteOp::Remove { key } => writer.remove(key),
                             };
                             if let Err(e) = r {
                                 errs[b_idx] = Some(e);
@@ -551,7 +569,9 @@ impl ServerInner {
 
                 if let Some(e) = apply_err {
                     drop(epoch);
-                    return self.fail_stop(&mut st, format!("epoch write failed: {e}"));
+                    return ServerReply::Response(
+                        self.fail_stop(&mut st, format!("epoch write failed: {e}")),
+                    );
                 }
 
                 let committed_lsn = if want_snap {
@@ -563,8 +583,9 @@ impl ServerInner {
                             lsn
                         }
                         Err(e) => {
-                            return self
-                                .fail_stop(&mut st, format!("sync_and_snapshot failed: {e}"));
+                            return ServerReply::Response(
+                                self.fail_stop(&mut st, format!("sync_and_snapshot failed: {e}")),
+                            );
                         }
                     }
                 } else {
@@ -575,35 +596,37 @@ impl ServerInner {
                             lsn
                         }
                         Err(e) => {
-                            return self.fail_stop(&mut st, format!("sync failed: {e}"));
+                            return ServerReply::Response(
+                                self.fail_stop(&mut st, format!("sync failed: {e}")),
+                            );
                         }
                     }
                 };
 
-                Response::ApplyOk { committed_lsn }
+                ServerReply::Response(Response::ApplyOk { committed_lsn })
             }
-            Request::Truncate { target_lsn } => {
+            BorrowedRequest::Truncate { target_lsn } => {
                 let mut st = self.writer.lock().unwrap();
                 if st.active_session != Some(session_id) {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::Fenced,
                         message: "connection does not hold active coordinator session".into(),
-                    };
+                    });
                 }
                 let Some(ref db) = st.db else {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::Unavailable,
                         message: "shard database unavailable".into(),
-                    };
+                    });
                 };
                 let cur_lsn = db.stats().current_lsn;
                 if cur_lsn <= target_lsn || cur_lsn - target_lsn > 1 {
-                    return Response::Err {
+                    return ServerReply::Response(Response::Err {
                         code: ErrorCode::Invalid,
                         message: format!(
                             "Truncate only permits 1-block rollback: current_lsn={cur_lsn}, target_lsn={target_lsn}"
                         ),
-                    };
+                    });
                 }
 
                 // Stop admitting reads, clear ring, and wait for all in-flight cloned ReadViews
@@ -625,34 +648,36 @@ impl ServerInner {
 
                 let mut trunc_cfg = self.db_cfg.clone();
                 trunc_cfg.min_retained_lsn = Some(target_lsn);
-                match Database::open_truncate(&self.db_dir, target_lsn, trunc_cfg) {
-                    Ok(new_db) => {
-                        let s = new_db.stats();
-                        let view = new_db.snapshot();
-                        st.db = Some(new_db);
-                        {
-                            let mut ring = self.ring.lock().unwrap();
-                            ring.views.clear();
-                            ring.views.push_back(view);
-                            ring.accepting_reads = true;
+                ServerReply::Response(
+                    match Database::open_truncate(&self.db_dir, target_lsn, trunc_cfg) {
+                        Ok(new_db) => {
+                            let s = new_db.stats();
+                            let view = new_db.snapshot();
+                            st.db = Some(new_db);
+                            {
+                                let mut ring = self.ring.lock().unwrap();
+                                ring.views.clear();
+                                ring.views.push_back(view);
+                                ring.accepting_reads = true;
+                            }
+                            Response::TruncateOk {
+                                current_lsn: s.current_lsn,
+                                oldest_recoverable_lsn: s.oldest_recoverable_lsn,
+                            }
                         }
-                        Response::TruncateOk {
-                            current_lsn: s.current_lsn,
-                            oldest_recoverable_lsn: s.oldest_recoverable_lsn,
-                        }
-                    }
-                    Err(e) => self.fail_stop(&mut st, format!("open_truncate failed: {e}")),
-                }
+                        Err(e) => self.fail_stop(&mut st, format!("open_truncate failed: {e}")),
+                    },
+                )
             }
-            Request::GetAt { lsn, keys } => {
+            BorrowedRequest::GetAt { lsn, keys } => {
                 // Step 1: Clone the exact matching ReadView while holding `ring` briefly.
                 let view = {
                     let mut ring = self.ring.lock().unwrap();
                     if !ring.accepting_reads {
-                        return Response::Err {
+                        return ServerReply::Response(Response::Err {
                             code: ErrorCode::Unavailable,
                             message: "shard is recovering or unavailable".into(),
-                        };
+                        });
                     }
                     if let Some(v) = ring.views.iter().find(|v| v.lsn() == lsn) {
                         let cloned = v.clone();
@@ -661,7 +686,7 @@ impl ServerInner {
                     } else {
                         let newest = ring.views.back().map(|v| v.lsn()).unwrap_or(0);
                         let oldest = ring.views.front().map(|v| v.lsn()).unwrap_or(0);
-                        return if lsn > newest {
+                        return ServerReply::Response(if lsn > newest {
                             Response::Err {
                                 code: ErrorCode::FutureLsn,
                                 message: format!("lsn {lsn} > newest {newest}"),
@@ -671,44 +696,82 @@ impl ServerInner {
                                 code: ErrorCode::ViewExpired,
                                 message: format!("lsn {lsn} < oldest pinned {oldest}"),
                             }
-                        };
+                        });
                     }
                 };
 
-                // Step 2: Execute lookups against the pinned ReadView and enforce response cap.
-                let mut values = Vec::with_capacity(keys.len());
-                let mut approx_wire_bytes = 5usize + 4usize; // frame hdr + count
-                let mut too_large = false;
-                for k in &keys {
-                    let v = view.get(k);
-                    approx_wire_bytes += match &v {
-                        None => 1,
-                        Some(b) => 5 + b.len(),
-                    };
-                    if approx_wire_bytes > MAX_FRAME_BYTES {
-                        too_large = true;
-                        break;
+                // RAII guard ensures `view` drops and `in_flight_reads` decrements before socket I/O
+                // (even on early return or panic).
+                struct ReadGuard<'a> {
+                    server: &'a ServerInner,
+                    view: Option<ReadView>,
+                }
+                impl Drop for ReadGuard<'_> {
+                    fn drop(&mut self) {
+                        drop(self.view.take());
+                        let mut ring = self.server.ring.lock().unwrap();
+                        ring.in_flight_reads -= 1;
+                        if ring.in_flight_reads == 0 && !ring.accepting_reads {
+                            self.server.reads_drained_cv.notify_all();
+                        }
                     }
-                    values.push(v);
+                }
+                let read_guard = ReadGuard {
+                    server: self,
+                    view: Some(view),
+                };
+
+                // Step 2: Encode lookups straight into `resp_buf` with zero per-value allocations.
+                let Ok(mut enc) = GetAtOkEncoder::new(resp_buf, keys.len()) else {
+                    return ServerReply::Response(Response::Err {
+                        code: ErrorCode::Invalid,
+                        message: "GetAt key count overflow".into(),
+                    });
+                };
+                let view_ref = read_guard.view.as_ref().unwrap();
+                let mut too_large = false;
+                for &k in &keys {
+                    match view_ref.get_with(k, |v| enc.push_some_if_fits(v)) {
+                        None => {
+                            if !enc.push_none() {
+                                too_large = true;
+                                break;
+                            }
+                        }
+                        Some(PushOutcome::Pushed) => {}
+                        Some(PushOutcome::TooLarge) => {
+                            too_large = true;
+                            break;
+                        }
+                        Some(PushOutcome::NeedReserve(needed)) => {
+                            // Grow `resp_buf` outside the shard read lock, then re-read from
+                            // the same immutable pinned `ReadView`.
+                            enc.reserve(needed);
+                            match view_ref.get_with(k, |v| enc.push_some_if_fits(v)) {
+                                Some(PushOutcome::Pushed) => {}
+                                Some(PushOutcome::TooLarge) => {
+                                    too_large = true;
+                                    break;
+                                }
+                                Some(PushOutcome::NeedReserve(_)) | None => {
+                                    unreachable!("pinned ReadView value changed after reserve");
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // Step 3: Drop ReadView and decrement in-flight reader counter BEFORE socket I/O.
-                drop(view);
-                {
-                    let mut ring = self.ring.lock().unwrap();
-                    ring.in_flight_reads -= 1;
-                    if ring.in_flight_reads == 0 && !ring.accepting_reads {
-                        self.reads_drained_cv.notify_all();
-                    }
-                }
+                // Step 3: Release ReadView and in-flight reader count BEFORE socket I/O.
+                drop(read_guard);
 
                 if too_large {
-                    Response::Err {
+                    resp_buf.clear();
+                    ServerReply::Response(Response::Err {
                         code: ErrorCode::Invalid,
                         message: "GetAt response exceeds MAX_FRAME_BYTES".into(),
-                    }
+                    })
                 } else {
-                    Response::GetAtOk { values }
+                    ServerReply::EncodedGetAtOk
                 }
             }
         }
@@ -931,38 +994,49 @@ fn handle_connection(stream: Arc<TcpStream>, session_id: u64, inner: Arc<ServerI
 
     let mut reader = BufReader::with_capacity(64 * 1024, &*stream);
     let mut writer = BufWriter::with_capacity(64 * 1024, &*stream);
+    let mut req_buf = Vec::new();
+    let mut resp_buf = Vec::new();
 
     loop {
         if inner.stop.load(Ordering::SeqCst) {
             break;
         }
         let is_active_writer = inner.active_session_id.load(Ordering::Acquire) == session_id;
-        let req = match read_request_checked(&mut reader, |ty, body_len| {
-            // Reject oversized ApplyBlock frames on connections that do not hold the active
-            // writer session BEFORE allocating the payload buffer.
-            if ty == 3 && !is_active_writer && body_len > MAX_UNAUTH_APPLY_FRAME_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "oversized ApplyBlock on non-writer connection",
-                ));
-            }
-            Ok(())
-        }) {
-            Ok(FrameRead::Frame(req)) => req,
-            Ok(FrameRead::Eof) => break,
-            Ok(FrameRead::IdleTimeout(_)) => {
-                // Keep quiet active coordinator sessions alive only when zero bytes of the
-                // next frame were read; reap idle non-writer connections. Mid-frame timeouts
-                // return `Err(_)` and close the connection so partial frames cannot desync.
-                if inner.active_session_id.load(Ordering::Acquire) == session_id {
-                    continue;
-                }
-                break;
-            }
-            Err(_) => break,
+        let reply = {
+            let req =
+                match read_borrowed_request_checked(&mut reader, &mut req_buf, |ty, body_len| {
+                    // Reject oversized ApplyBlock frames on connections that do not hold the active
+                    // writer session BEFORE resizing the payload buffer.
+                    if ty == 3 && !is_active_writer && body_len > MAX_UNAUTH_APPLY_FRAME_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "oversized ApplyBlock on non-writer connection",
+                        ));
+                    }
+                    Ok(())
+                }) {
+                    Ok(FrameRead::Frame(req)) => req,
+                    Ok(FrameRead::Eof) => break,
+                    Ok(FrameRead::IdleTimeout(_)) => {
+                        // Keep quiet active coordinator sessions alive only when zero bytes of the
+                        // next frame were read; reap idle non-writer connections. Mid-frame timeouts
+                        // return `Err(_)` and close the connection so partial frames cannot desync.
+                        if inner.active_session_id.load(Ordering::Acquire) == session_id {
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(_) => break,
+                };
+            inner.handle_request(session_id, req, &mut resp_buf)
         };
-        let resp = inner.handle_request(session_id, req);
-        if write_response(&mut writer, &resp).is_err() {
+        trim_rx_buf(&mut req_buf);
+        let write_res = match reply {
+            ServerReply::Response(resp) => write_response_into(&mut writer, &mut resp_buf, &resp),
+            ServerReply::EncodedGetAtOk => write_get_at_ok_payload(&mut writer, &resp_buf),
+        };
+        trim_tx_buf(&mut resp_buf);
+        if write_res.is_err() {
             break;
         }
     }

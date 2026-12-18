@@ -111,13 +111,13 @@ See [docs/testing.md](docs/testing.md) for lints, rustdoc, crash tests, and rele
 
 ## Performance at a Glance
 
-Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, default `glibc` unless noted, commit `4f54977`). Write numbers are **batched durable throughput** (one `fdatasync` per epoch/block). Full Linux and macOS tables, `glibc` vs. `jemalloc` reference rows, and reproduce commands live in [docs/benchmarks.md](docs/benchmarks.md).
+Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, default `glibc` — no external allocator). Write numbers are **batched durable throughput** (one `fdatasync` per epoch/block). Full Linux and macOS tables, `jemalloc` reference rows, and reproduce commands live in [docs/benchmarks.md](docs/benchmarks.md).
 
 | Workload | Result | Context |
 | --- | --- | --- |
-| **Batched durable writes** | **7.04M grow / 6.58M replace ops/s** | 64 workers, default `glibc` (no `jemalloc`), 65,536 × 128 B ops/epoch (`3.25–3.39 ms` put + `6.06–6.56 ms` `sync()`, `424 MB` RSS) |
+| **Batched durable writes** | **7.04M grow / 6.58M replace ops/s** | 64 workers, default `glibc`, 65,536 × 128 B ops/epoch (`3.25–3.39 ms` put + `6.06–6.56 ms` `sync()`, `424 MB` RSS) |
 | **Concurrent committed reads** | **223.9M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get_into`, no global mutex) |
-| **Sharded cluster (`ramdb-shard`)** | **1.87M durable ops/s** | 8 `shardd` processes, steady replace, single-host TCP loopback, 50k × 128 B ops/block (`p50 = 26.5 ms`, `jemalloc`; `1.73M/s` on 4 shards) |
+| **Sharded cluster (`ramdb-shard`)** | **2.74M durable ops/s** | 8 `shardd` processes, default `glibc`, steady replace over TCP loopback, 50k × 128 B ops/block (`p50 = 18.0 ms`; `2.43M/s` on 4 shards; `GetAt` `5.16M reads/s`) |
 | **Offline resharding (`4 → 8`)** | **0.95M items/s** | 1M × 128 B items in **1.05 s** including full read-only CRC + XOR-digest verification |
 
 ## License

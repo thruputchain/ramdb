@@ -2,7 +2,7 @@
 
 Benchmarks live in the `ramdb-tools` workspace member (`tools/src/bin/`) and `ramdb-shard` (`sharded/src/bin/`). See [docs/religion.md](religion.md#4-benchmark-aged-workloads-not-fresh-heaps) for our aged-churn benchmarking principles and [docs/architecture.md](architecture.md#shared-mmap-segment-pool--memory-behavior-srcarenars) for the built-in 64 KiB `mmap` segment pool.
 
-Measured at commit `4f54977` (Rust 1.96.0, default system allocator unless noted).
+Measured with Rust 1.96.0 on the default system allocator (with the built-in 64 KiB `SegmentPool` and zero-copy `ramdb-shard` wire framing) unless noted.
 
 All write numbers below measure **batched durable throughput** (one `fdatasync` / `fsync` per epoch or block):
 - **`qualify`**: 1,048,576 keys × 128 B values across 6 passes of 16 epochs × **65,536 ops/epoch** (1 grow, 4 replace, 1 hot-key = 96 write epochs total), with an online full snapshot after the 3rd replace pass, followed by pass 4 replace, hot-key, reopen, and full verification.
@@ -47,17 +47,16 @@ Hot-key overwrite on `qualify` is `0.58–0.80M ops/s`. Disk `fdatasync` floor o
 
 ### `shard_bench` — Multi-Process Zero-2PC Sharded Cluster
 
-TCP loopback, 200k × 128 B keys, **20,000 ops/block**, 30 rounds. While `ramdb`'s in-memory map uses `SegmentPool`, `sharded/src/proto.rs` currently allocates per-op and per-key `Vec<u8>` buffers during wire decode; the table below shows `jemalloc` (where wire-decode contention is eliminated) alongside a `glibc` reference:
+TCP loopback, 200k × 128 B keys, **20,000 ops/block**, 30 rounds, default `glibc` (zero-copy borrowed wire framing and streaming `GetAt` encoding):
 
-| `shardd` Processes | Allocator | Grow (ops/s, p50 / p95) | Steady Replace (ops/s, p50 / p95 / max) | Cross-Shard `GetAt(2000)` (reads/s, p50 / p95) |
-| ---: | --- | --- | --- | --- |
-| 1 | jemalloc | 770k/s (25.7 / 26.7 ms) | 801k/s (25.6 / 27.3 / 29.6 ms) | 1.31M/s (1.45 / 1.84 ms) |
-| 2 | jemalloc | 920k/s (20.9 / 22.9 ms) | 987k/s (20.4 / 22.5 / 22.5 ms) | 2.51M/s (0.75 / 0.98 ms) |
-| 4 | jemalloc | 941k/s (20.2 / 22.9 ms) | 1.03M/s (19.4 / 22.6 / 22.6 ms) | 3.74M/s (0.52 / 0.72 ms) |
-| 8 | jemalloc | 1.05M/s (18.4 / 23.2 ms) | 1.10M/s (18.0 / 22.4 / 22.6 ms) | **4.12M/s** (0.47 / 0.56 ms) |
-| 4 | glibc | 740k/s (24.4 / 26.9 ms) | 813k/s (24.3 / 28.4 / 28.7 ms) | 1.70M/s (1.21 / 1.33 ms) |
+| `shardd` Processes | Grow (ops/s, p50 / p95) | Steady Replace (ops/s, p50 / p95 / max) | Cross-Shard `GetAt(2000)` (reads/s, p50 / p95) |
+| ---: | --- | --- | --- |
+| 1 | 733k/s (19.0 / 24.2 ms) | 1.03M/s (19.5 / 22.5 / 23.4 ms) | 1.59M/s (1.16 / 1.47 ms) |
+| 2 | 863k/s (15.3 / 19.0 ms) | 1.37M/s (15.0 / 15.9 / 16.3 ms) | 2.93M/s (0.67 / 0.76 ms) |
+| 4 | 938k/s (13.2 / 17.0 ms) | 1.48M/s (12.5 / 16.7 / 16.9 ms) | 4.33M/s (0.45 / 0.59 ms) |
+| 8 | 945k/s (14.5 / 15.7 ms) | **1.57M/s** (13.5 / 14.8 / 15.0 ms) | **5.16M/s** (0.38 / 0.52 ms) |
 
-At **50,000 ops/block** (1M × 128 B keys), steady replace reaches **1.73M durable ops/s** on 4 shards (`p50 = 29.1 ms`, `max = 30.8 ms`, `jemalloc`; `1.01M/s` on `glibc`) and **1.87M durable ops/s** on 8 shards (`p50 = 26.5 ms`, `max = 30.4 ms`, `jemalloc`). Offline `4 -> 8` resharding of 1,000,000 × 128 B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **1.05–1.07 s** (**0.94–0.95M items/s** on both `glibc` and `jemalloc`).
+At **50,000 ops/block** (1M × 128 B keys, default `glibc`), steady replace reaches **2.43M durable ops/s** on 4 shards (`p50 = 20.9 ms`, `max = 27.2 ms`) and **2.74M durable ops/s** on 8 shards (`p50 = 18.0 ms`, `max = 22.5 ms`; `jemalloc` reference: `2.55M/s`, `p50 = 19.5 ms`), with cross-shard `GetAt(2000)` at **4.71M reads/s** (`p50 = 0.41 ms`). Offline `4 -> 8` resharding of 1,000,000 × 128 B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **1.05 s** (**0.95M items/s**).
 
 ## macOS — Apple M4 Max (16c, APFS, `full_fsync: false`)
 
