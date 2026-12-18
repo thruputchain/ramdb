@@ -126,7 +126,7 @@ ramdb v0.1.0
 └── libc v0.2.191
 ```
 
-Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with pure-safe fallback), framing, and threading use `std` only. All `unsafe` code in the `ramdb` library crate is isolated to three leaf modules:
+Hashing (SipHash-2-4), hardware-accelerated CRC32C (ARMv8 / x86_64 SSE4.2 with pure-safe fallback), framing, and threading use `std` only. The sibling workspace crates [`ramdb-shard`](../sharded/README.md) (`ramdb` + `libc`) and [`ramdb-tx`](../tx/README.md) (`ramdb` + `ramdb-shard`, `#![forbid(unsafe_code)]`) share the same `libc`-only dependency boundary. All `unsafe` code in the `ramdb` library crate is isolated to three leaf modules:
 
 | Module | Scope | Justification |
 | --- | --- | --- |

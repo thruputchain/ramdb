@@ -18,11 +18,11 @@ Typical workloads:
 - **Deterministic state machines and consensus / blockchain execution:** apply a block of mutations in parallel, commit with one `fdatasync`, serve concurrent committed reads to RPC/indexers, and roll back cleanly on reorgs or partial shard crashes via `open_truncate`.
 - **Ledgers, clearing, and accounting engines:** millions of batched durable balance updates per second, with `ReadView` providing atomic multi-key reads while new batches commit ([`examples/ledger.rs`](examples/ledger.rs)).
 - **Order books, matching engines, and risk / position state:** sub-microsecond in-memory lookups with batched WAL durability and fast snapshot recovery on restart.
-- **Custom stateful servers and sharded daemons:** pair `ramdb` with a thin group-commit loop ([`examples/group_commit.rs`](examples/group_commit.rs)) or [`ramdb-shard`](sharded/README.md) for horizontal zero-2PC sharding against an external deterministic block log.
+- **Custom stateful servers, sharded daemons, and serializable KV transactions:** use raw `ramdb` with a custom group-commit loop ([`examples/group_commit.rs`](examples/group_commit.rs)), scale horizontally with [`ramdb-shard`](sharded/README.md), or use [`ramdb-tx`](tx/README.md) for strictly serializable OCC transactions (fused in-process or disaggregated across shards with zero 2PC).
 
 | Compared to… | How `ramdb` differs |
 | --- | --- |
-| **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and online snapshots that drop shard locks before disk I/O. |
+| **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and online snapshots that drop shard locks before disk I/O. If you only need a volatile in-memory map without durability or consistent snapshots, use a plain map directly. |
 | **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing — single-node, with no built-in replication. |
 | **RocksDB (LSM)** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no compaction stalls or LSM write amplification, and zero C++ toolchain (`libc`-only). |
 | **`redb` / LMDB / SQLite (B-tree)** | Trades disk-backed datasets and range/SQL queries for parallel multi-threaded writes inside an epoch and append-only WAL commits instead of copy-on-write B-tree page amplification. |
@@ -30,7 +30,7 @@ Typical workloads:
 **Tradeoffs & non-goals:**
 
 - **Dataset fits in RAM, hash-indexed only:** no ordered range/prefix scans, secondary indexes, or empty keys.
-- **No built-in replication or interactive SQL/ACID transactions:** single-node batch engine (`Epoch` + `sync()`); pair with consensus, an external block log, or a group-commit wrapper.
+- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](sharded/README.md) for zero-2PC sharding, or [`ramdb-tx`](tx/README.md) for strictly serializable key-value transactions.
 - **Recovery and full snapshots scale with live state size:** startup streams the latest snapshot plus WALs into RAM, and long-lived `ReadView`s retain overwritten versions until dropped.
 
 Pick RocksDB, SQLite, `redb`, or Postgres if your working set exceeds RAM or you need ordered range queries or multi-statement SQL transactions.
@@ -96,9 +96,10 @@ Its design draws on a decade of systems and database research:
 | [docs/religion.md](docs/religion.md) | Systems beliefs, engineering contract (invariants & boundaries), and open architectural directions |
 | [docs/architecture.md](docs/architecture.md) | Architecture, lock hierarchy, durability & failure contract, segment pool & memory layout, MVCC/GC proof, online snapshots, `ramdb::live`, and `unsafe` audit |
 | [docs/storage-format.md](docs/storage-format.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
-| [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites, default-allocator churn measurements, and sharded cluster numbers |
+| [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites (`ramdb`, `ramdb-shard`, `ramdb-tx`) and aged-churn measurements |
 | [docs/testing.md](docs/testing.md) | CI matrix, deterministic I/O fault injection, parser/recovery fuzzers, `SIGKILL` crash oracles, and full dev commands |
-| [sharded/README.md](sharded/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, sizing guide, and offline resharding |
+| [sharded/README.md](sharded/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, `ShardReadPool`, sizing guide, and offline resharding |
+| [tx/README.md](tx/README.md) | `ramdb-tx` Deuteronomy-style strictly serializable OCC transaction layer (`open_local` fused and `open_sharded` disaggregated with opt-in async redo shipping) |
 | [`examples/`](examples/) | Runnable examples: [`ledger.rs`](examples/ledger.rs), [`sharded.rs`](examples/sharded.rs), [`group_commit.rs`](examples/group_commit.rs) |
 
 ```bash
@@ -118,6 +119,7 @@ Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, default
 | **Batched durable writes** | **7.04M grow / 6.58M replace ops/s** | 64 workers, default `glibc`, 65,536 × 128 B ops/epoch (`3.25–3.39 ms` put + `6.06–6.56 ms` `sync()`, `424 MB` RSS) |
 | **Concurrent committed reads** | **223.9M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get_into`, no global mutex) |
 | **Sharded cluster (`ramdb-shard`)** | **2.74M durable ops/s** | 8 `shardd` processes, default `glibc`, steady replace over TCP loopback, 50k × 128 B ops/block (`p50 = 18.0 ms`; `2.43M/s` on 4 shards; `GetAt` `5.16M reads/s`) |
+| **Serializable tx (`ramdb-tx`)** | **3.97M ro / 3.58k rw tx/s** | 4-key `ro` (32t local, `p50 = 7 µs`; 4-shard `665k tx/s`) and durable `rw-disjoint` transfers (`3,364 tx/s` 32t local; `3,579 tx/s` 64t 4-shard async64 on shared `/dev/md0` NVMe) |
 | **Offline resharding (`4 → 8`)** | **0.95M items/s** | 1M × 128 B items in **1.05 s** including full read-only CRC + XOR-digest verification |
 
 ## License

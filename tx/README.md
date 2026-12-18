@@ -1,0 +1,82 @@
+# ramdb-tx
+
+Deuteronomy-style strictly serializable transaction layer built on [`ramdb`](../README.md) and [`ramdb-shard`](../sharded/README.md).
+
+`ramdb-tx` separates transaction concurrency control (TC) from the underlying RAM-resident record store (DC), stays 100% safe Rust (`#![forbid(unsafe_code)]`), and adds zero third-party dependencies beyond the workspace's `libc`-only core.
+
+## Two Deployment Modes, One API
+
+- **Fused in-process (`TxEngine::open_local`):** Embeds a local `ramdb::Database` directly and reuses `ramdb`'s WAL as the sole commit log (one `fdatasync` per group-commit batch) and `ReadView` snapshots.
+- **Disaggregated sharded (`TxEngine::open_sharded`):** Runs across a `ramdb-shard` cluster with zero two-phase commit (`2PC`), backed by a local durable TC redo log (`TcLog`) and a fenced cross-shard `ShardReadPool`:
+  - **Synchronous shard-fenced mode (`max_inflight_epochs = 0`, default):** Every group-commit batch persists to `TcLog`, ships synchronously to all shards via `Coordinator::commit_block`, and serves non-write-set reads via `GetAtFenced`.
+  - **Opt-in pipelined async mode (`max_inflight_epochs > 0`, e.g. `DEFAULT_MAX_INFLIGHT_EPOCHS = 64`):** Commits acknowledge once durable in `TcLog`, in-flight epochs `(dc_base, read_ts]` are served from an atomically pinned short-horizon MVCC overlay (`TcOverlay`), and a background `ramdb-tx-ship` thread ships epochs to all shards in LSN order with bounded backpressure.
+
+## Quick Start
+
+```rust
+use ramdb::Config;
+use ramdb_tx::{TxConfig, TxEngine};
+
+fn main() -> ramdb_tx::Result<()> {
+    let engine = TxEngine::open_local("/tmp/my-ramdb-tx", Config::default(), TxConfig::default())?;
+
+    engine.transact(|tx| {
+        tx.put(b"alice", &100u64.to_le_bytes())?;
+        tx.put(b"bob", &100u64.to_le_bytes())
+    })?;
+
+    // Atomic serializable transfer (retries automatically on Conflict / SnapshotExpired).
+    engine.transact(|tx| {
+        let a = u64::from_le_bytes(tx.get(b"alice")?.unwrap().try_into().unwrap());
+        let b = u64::from_le_bytes(tx.get(b"bob")?.unwrap().try_into().unwrap());
+        tx.put(b"alice", &(a - 25).to_le_bytes())?;
+        tx.put(b"bob", &(b + 25).to_le_bytes())
+    })?;
+
+    // Read-only transaction: zero validation, zero locking, zero fdatasync.
+    let mut ro = engine.begin()?;
+    let vals = ro.get_many(&[b"alice", b"bob"])?;
+    ro.commit()?;
+    assert_eq!(vals.len(), 2);
+    Ok(())
+}
+```
+
+## Concurrency & Durability Contract
+
+- **Strict serializability (OCC + flat-combining group commit):**
+  - Every `Tx` reads from a consistent snapshot (`read_lsn`) and records read dependencies (including `None` negative reads) plus buffered writes.
+  - Read-only transactions commit at `read_lsn` with zero validation, zero locking, and zero `fdatasync`.
+  - Concurrent read-write commits batch through a single-batch baton-passing group-commit queue (`max_queued_commits`, `max_batch_txns`). The active leader validates each transaction in serial order against a monotonic direct-mapped `ConflictTable`, stamps validated writes with `target_lsn`, coalesces overlapping writes in serial order so blind writes remain deterministic under parallel apply, and hands leadership to the next waiting follower before waking callers.
+  - Multiple non-conflicting transactions committed in the same batch share the returned exclusive batch LSN.
+- **`Tx` lifecycle and errors:**
+  - Dropping a `Tx` without calling `commit()` aborts it cleanly with zero side effects (unlike raw `ramdb::Epoch`).
+  - Any method on `Tx` returning `Err` poisons that `Tx` (`TxError::TxPoisoned`) so partial work cannot commit.
+  - `TxEngine::transact` automatically retries retryable errors (`TxError::Conflict`, `TxError::SnapshotExpired`) up to `TxConfig::max_retries`.
+  - Terminal errors: `TxError::Overloaded` (commit queue full), `TxError::LimitExceeded` (item or per-shard frame limit), `TxError::ReadIo` (transient sharded read I/O), `TxError::CommitUnknown` (uncertain sync failure after durability may have been reached; fail-stops the engine), and `TxError::EnginePoisoned` (engine fail-stopped; drop and reopen to recover).
+- **Disaggregated TC redo log (`TcLog`) & crash recovery:**
+  - `tc_wal_dir` holds an exclusive `TC_LOCK`, atomic topology/GC metadata (`TC_META`), and CRC32C-framed `.tlog` segments.
+  - `TxEngine::open_sharded` fences all shards with `Coordinator::connect_and_recover_with_check` and verifies `max_shard_lsn <= tc_wal_lsn` and `common_shard_lsn >= tc_gc_base` *before* any ahead shard is truncated and before any deferred TC-log mutation is applied to disk.
+  - Any epochs durable in `TcLog` beyond `common_shard_lsn` replay deterministically to all shards before new transactions are accepted.
+  - `TcLog` garbage collection only reclaims closed segments up to `dc_confirmed_lsn` (never past unshipped epochs).
+- **Operational requirements for pipelined async mode (`max_inflight_epochs > 0`):**
+  - Enforce single-TC exclusivity above `TcLog` (single-host `TC_LOCK`, an external lease, or a replicated TC log). Because async commits acknowledge on local `TcLog` sync and hot keys hit `TcOverlay` without contacting shards, a second TC using a *different* `tc_wal_dir` will not fence the old TC until the background shipper observes `ErrorCode::Fenced`.
+  - Configure shard servers with `ring_capacity > max_inflight_epochs` so readers pinned at `dc_base` do not hit `TxError::SnapshotExpired` while the shipper drains.
+  - Inspect `TxStats::current_lsn` and `TxStats::dc_confirmed_lsn` (sampled atomically) to monitor shipper lag.
+
+## Tests & Benchmarks
+
+See [`../docs/benchmarks.md`](../docs/benchmarks.md) for Linux EPYC 9554 and macOS M4 Max `tx_bench` results.
+
+```bash
+# Unit, local serializability, and sharded integration tests (debug and release)
+cargo test -p ramdb-tx
+cargo test --release -p ramdb-tx
+
+# Fused local benchmark
+cargo run --release -p ramdb-tx --bin tx_bench -- --mode local --threads 32 --secs 5
+
+# Disaggregated 4-shard benchmark (sync vs pipelined async)
+cargo run --release -p ramdb-tx --bin tx_bench -- --mode sharded --shards 4 --async-epochs 0 --threads 32 --secs 5
+cargo run --release -p ramdb-tx --bin tx_bench -- --mode sharded --shards 4 --async-epochs 64 --threads 32 --secs 5
+```

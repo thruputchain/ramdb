@@ -44,7 +44,7 @@ Unaged microbenchmarks flatter slab allocators and hide fragmentation, retention
 
 ### 5. Build a narrow toolkit, not a monolith
 
-Following [Deuteronomy](https://www.microsoft.com/en-us/research/publication/deuteronomy-transaction-support-for-cloud-data/), keep the record store narrow and decoupled from replication, consensus, and SQL/ACID transactions. A small, deterministic epoch-batched engine can be embedded directly in-process for minimal latency, or composed underneath a sharding coordinator (`ramdb-shard`), a consensus host, or a dedicated transaction layer without paying for two-phase commit inside the storage core.
+Following [Deuteronomy](https://www.microsoft.com/en-us/research/publication/deuteronomy-transaction-support-for-cloud-data/), keep the record store narrow and decoupled from replication, consensus, and SQL. A small, deterministic epoch-batched engine (`ramdb`) can be embedded directly for minimal latency, scaled horizontally without two-phase commit (`ramdb-shard`), or paired with an optional strictly serializable transaction coordinator (`ramdb-tx`) that runs fused in-process or disaggregated across shards from the same API.
 
 ---
 
@@ -52,8 +52,8 @@ Following [Deuteronomy](https://www.microsoft.com/en-us/research/publication/deu
 
 Inspired by [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted for an embedded variable-size Rust store:
 
-- **Minimal dependency tree (`libc`-only):** The core `ramdb` and `ramdb-shard` crates depend only on `libc`. No C++ toolchain, no external allocator dependency, no transitive dependency drift. CI enforces the dependency count.
-- **Isolated `unsafe` leaves:** In the `ramdb` library crate, `unsafe` is restricted to thin OS/hardware leaf modules (`src/os.rs`, `src/crc32c.rs`, `src/arena.rs`), each with `SAFETY:` invariants; every other library module stays 100% safe Rust (see the full audit in [docs/architecture.md](architecture.md#dependency-footprint--unsafe-audit)).
+- **Minimal dependency tree (`libc`-only):** All three library crates (`ramdb`, `ramdb-shard`, and `ramdb-tx`) stay strictly `libc`-only with zero third-party dependencies. No C++ toolchain, no external allocator dependency, no transitive dependency drift. CI enforces exact dependency counts for all three crates.
+- **Isolated `unsafe` leaves:** In `ramdb`, `unsafe` is restricted to thin OS/hardware leaf modules (`src/os.rs`, `src/crc32c.rs`, `src/arena.rs`), each with `SAFETY:` invariants; `ramdb-tx` is `#![forbid(unsafe_code)]` (100% safe Rust). See the full audit in [docs/architecture.md](architecture.md#dependency-footprint--unsafe-audit).
 - **Validate once at the trust boundary:**
   - *Untrusted input* (on-disk files, wire frames, peer messages): validate at decode time and return a typed `Error`. Never panic, never allocate unbounded memory before checking length/count limits.
   - *Trusted internal state* (same-node bugs, worker panic under a lock, dirty `Epoch` drop, WAL `EIO`): **fail-stop** via assertions, lock poisoning, or permanent `Database` poisoning. Do not add speculative recovery loops for bugs inside the same trust boundary.
@@ -69,8 +69,10 @@ Being honest about doctrine means naming where the current implementation still 
 
 1. **Snapshotless defragmented WAL (RAMCloud):**
    Today `ramdb` uses a WAL plus periodic online full snapshots. That keeps recovery simple and bounded, but pays snapshot space amplification and write amplification. A unified design where the persistent WAL *is* the backing store (cleaned alongside in-memory segments, with parallel out-of-order convergent replay on recovery) would eliminate full snapshots entirely.
-2. **Disaggregated MVCC and serializable transactions (Deuteronomy):**
-   Today MVCC lives inside each shard and commits are coarse epochs. Moving serializable concurrency control and short-horizon MVCC (only back to the oldest active transaction) into a thin layer above single-version or redo-only shards would enable both fused single-node serializable transactions and scale-out zero-2PC clusters from the same toolkit.
+2. **Single-version redo-only shards and replicated TC log (Deuteronomy):**
+   `ramdb-tx` now delivers the transaction coordinator half of Deuteronomy: fused single-node OCC transactions (`open_local`), disaggregated zero-2PC sharded transactions over `ramdb-shard` (`open_sharded`), and opt-in pipelined async redo shipping with a short-horizon TC MVCC overlay (`TcOverlay`). Two pieces remain open:
+   - Shards still maintain full MVCC version chains and a pinned `ReadView` ring for `GetAtFenced` fallback; stripping version chains down to single-version redo-only shards (where all active-snapshot versioning lives in the TC) would further cut shard memory overhead.
+   - Pipelined async mode currently uses a local TC redo log (`TcLog`) and requires external single-TC exclusivity; replicating the TC log (e.g. via Raft/Paxos) would give high-availability async shipping without an external lease.
 3. **Hard memory ceiling, `O_DIRECT`, and cold-file CRC scrubbing:**
    - Wire `Config::heap_bytes` to real per-shard live + retained arena accounting and propagate `Error::NoMemory` cleanly before mutating WAL or shard state (today `ShardArena::ensure_head` panics on `SegmentPool::alloc` OOM), making stuck `ReadView` retention directly observable.
    - Optional Linux `O_DIRECT` for WAL and snapshots to avoid double-buffering RAM and eliminate Linux page-cache `errseq_t` ambiguity after a failed `fdatasync`.

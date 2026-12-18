@@ -9,7 +9,8 @@ Zero-2PC multi-process / multi-host sharded state layer built on `ramdb` (`ramdb
 ## Components
 
 - **`shardd` (`ShardServer`, `init_shard`):** standalone TCP daemon wrapping one `ramdb` shard, with durable fencing (`SHARD_META`), exclusive locking (`SHARD_LOCK`), parallel intra-shard apply, and a bounded `ReadView` ring for consistent cross-shard `GetAt`.
-- **`Coordinator` (`ClusterConfig`):** client library that connects to all `N` shards, fences stale coordinators, aligns shard heights on startup, fans out per-block `ApplyBlock` in parallel (1 RTT + 1 local `fdatasync` per shard), and serves consistent cross-shard `get_multi_at`.
+- **`Coordinator` (`ClusterConfig`):** client library that connects to all `N` shards, fences stale coordinators (with an optional pre-truncate recovery check via `connect_and_recover_with_check`), aligns shard heights on startup, fans out per-block `ApplyBlock` in parallel (1 RTT + 1 local `fdatasync` per shard), and serves consistent cross-shard `get_multi_at`.
+- **`ShardReadPool`:** concurrent, thread-safe cross-shard read pool (`new` / `new_fenced`) that pipelines multi-shard `GetAt` / `GetAtFenced` requests across pooled `Probe`-verified connections, transparently reconnects after idle timeouts, and bisects oversized responses above `MAX_FRAME_BYTES`.
 - **`reshard_offline` (`ReshardReport`):** offline `M -> N` scale-out resharding built on `ramdb::SnapshotWriter`, with full read-only verification before publishing the new topology generation.
 
 ## Running `shardd`
@@ -52,9 +53,9 @@ Defaults: `PREFIX_LEN = 0` (full-key hash), `WAL_THRESHOLD_BYTES = 128 MiB`, `RI
 - **Crash recovery (`Coordinator::connect_and_recover`):**
   - Connects to all `N` configured shards (all must respond), probes topology and max epoch, fences all shards with `max_epoch + 1`, checks `max_lsn - common_lsn <= 1` and `oldest_recoverable_lsn <= common_lsn`, and truncates any 1-block-ahead shard to `common_lsn` via `Database::open_truncate`.
   - Restarting shards always open `ramdb` with `min_retained_lsn = Some(0)` so background cleanup never deletes history before the coordinator fences and aligns heights.
-- **Consistent cross-shard reads (`GetAt`):**
+- **Consistent cross-shard reads (`GetAt` / `GetAtFenced`):**
   - Each `ShardServer` keeps a bounded ring of pinned `ramdb::ReadView`s.
-  - `Coordinator::get_multi_at(lsn, keys)` rejects `lsn > confirmed_lsn` so readers never observe unconfirmed ahead-shard writes. `Truncate` drains all active `GetAt` readers before dropping and truncating `Database`.
+  - `Coordinator::get_multi_at(lsn, keys)` rejects `lsn > confirmed_lsn` so readers never observe unconfirmed ahead-shard writes. `ShardReadPool::new_fenced` uses `GetAtFenced` so a fenced coordinator cannot serve stale reads after another coordinator takes over. `Truncate` drains all active `GetAt` readers before dropping and truncating `Database`.
   - Transport errors poison `ShardConn` (`BrokenPipe` on reuse) so delayed replies after a timeout can never corrupt subsequent reads.
 - **Offline scale-out resharding (`reshard_offline`):**
   - Acquires `SHARD_LOCK` on all `M` quiesced source shards, verifies canonical regular WAL/snapshot files inside each source `db/` and symlink-preserving non-overlap across sources and targets (allowing `manifest_dir` as a parent directory of targets, never inside any source or target shard), streams every `(key, tag, value)` via `Database::open_at_lsn` + `for_each_tagged`, and creates `N` targets at `target_lsn` with `topology_gen + 1` (via `ramdb::SnapshotWriter::put_tagged` for `target_lsn >= 1`, or `Database::open` for empty genesis `target_lsn == 0`).

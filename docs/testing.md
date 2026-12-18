@@ -1,17 +1,18 @@
 # Testing, Verification & Development
 
 On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
-- **`check` job (`x86_64` Linux):** formatting (`cargo fmt --all -- --check`), Clippy (`-D warnings`), rustdoc (`-D warnings` on `ramdb` and `ramdb-shard`), and library dependency-tree checks.
+- **`check` job (`x86_64` Linux):** formatting (`cargo fmt --all -- --check`), Clippy (`-D warnings`), rustdoc (`-D warnings` on `ramdb`, `ramdb-shard`, and `ramdb-tx`), and library dependency-tree checks.
 - **`test` matrix (`x86_64` Linux, `aarch64` Linux, and `aarch64` macOS):** debug and release workspace test suites, runnable examples, and both multi-process `SIGKILL` crash oracles (`crash_test` and `cluster_crash_test`).
 
 ## Verification Layers
 
-- **Unit & integration suite (`src/`, `tests/integration.rs`, `sharded/tests/cluster.rs`):**
+- **Unit & integration suite (`src/`, `tests/integration.rs`, `sharded/tests/cluster.rs`, `tx/src/`, `tx/tests/`):**
   - Read-your-own-writes vs. committed `Reader` isolation, concurrent multi-account balance conservation under `ReadView`, non-oldest-pin MVCC GC, and `Epoch` poison-on-dirty-drop (including worker panics and `mem::forget`).
   - `SegmentPool` recycling, `madvise`/`munmap` reclamation, and barrier-synchronized concurrent stress (`src/arena.rs`); bimodal segment cleaning, 32 B `Option<Entry>` layout assertions, inline history, and `> 32 KiB` fallback (`src/map.rs`).
   - Opt-in `ramdb::live` APIs (`LatestReader`, `scan_partition_tagged`, `apply_parallel`, `apply_partitions`, unwind poisoning) and 1-byte record tags (`put_tagged`, `get_tagged*`, `for_each_tagged`, snapshots, and recovery).
   - `open_at_lsn`, `open_truncate`, strict `verify`, read-only `verify_recoverable`, `min_retained_lsn` zero-2PC multi-shard rollback, ignoring non-canonical leading-zero filenames, stale older snapshots from interrupted cleanup, and corruption rejection (missing middle WAL, overlapping WAL ranges, newest-snapshot gaps, below-snapshot tail gaps, duplicate commits, post-commit zero+stale tails, length bitflips).
   - `ramdb-shard` fencing, wiped-`db/` rejection, mid-frame read timeout closure, intra-shard worker bucket balance + same-key ordering, `GetAt` ring eviction + concurrent `Truncate` draining, and offline `M -> N` resharding.
+  - `ramdb-tx` OCC strict serializability (write skew, negative-read phantoms, lost updates, blind-write coalescing, baton-passing starvation freedom, leader unwind/poison ordering), `TcLog` torn-tail/interior-corruption/pre-truncate recovery, `ShardReadPool` idle-timeout reconnection + oversized response bisection + `GetAtFenced` fencing, and async redo shipper failure, lagged TC-log GC, tombstone overlay, pinned `SnapshotExpired`, and backpressure conservation.
 - **Deterministic I/O fault injection & crash-edge tests (`src/wal.rs`, `src/snapshot.rs`, `src/recovery.rs`, `src/os.rs`, `tests/io_faults.rs`):**
   - Live `ENOSPC` / `EIO` / `EACCES` injection on `writev`, `fdatasync`, `sync_dir`, `remove_file`, and short vectored writes (verifying mid-commit torn-write truncation, post-rollover write-ahead EIO truncation, rollover poisoning, WAL `EIO` precedence over `Error::Poisoned`, snapshot temp-file cleanup, and two-phase snapshot-then-WAL cleanup ordering).
   - Exhaustive byte-by-byte truncation of WAL frame headers and rollover file headers, spilled `> 32 MiB` single-epoch replay, `chdir` isolation, and 128 KiB small-stack drop of a 6,000-node MVCC chain.
@@ -32,7 +33,7 @@ cargo test --workspace --release
 # Formatting, lints, and docs (matches CI)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc -p ramdb -p ramdb-shard --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p ramdb -p ramdb-shard -p ramdb-tx --no-deps
 
 # Runnable examples
 cargo run --example ledger
@@ -45,4 +46,4 @@ cargo build --release -p ramdb-shard --bins
 cargo run --release -p ramdb-shard --bin cluster_crash_test -- /tmp/ramdb-cluster-crash 16
 ```
 
-For benchmark commands (`qualify`, `churn`, `hotread`, `shard_bench`) and hardware results, see [docs/benchmarks.md](benchmarks.md).
+For benchmark commands (`qualify`, `churn`, `hotread`, `shard_bench`, `tx_bench`) and hardware results, see [docs/benchmarks.md](benchmarks.md).

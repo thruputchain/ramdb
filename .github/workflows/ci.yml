@@ -14,11 +14,11 @@ concurrency:
 permissions:
   contents: read
 
-# Fork PRs use GitHub-hosted runners; repository branches use Namespace.
+# Fork repos and fork PRs use GitHub-hosted runners; thruputchain/ramdb branches use Namespace.
 jobs:
   check:
     name: Format, Clippy, Docs (MSRV 1.96)
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || 'namespace-profile-hogd-linux-2604' }}
+    runs-on: ${{ (github.repository != 'thruputchain/ramdb' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || 'namespace-profile-hogd-linux-2604' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -36,7 +36,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'github-rust' || 'namespace-rust' }}
+          prefix-key: ${{ (github.repository != 'thruputchain/ramdb' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'github-rust' || 'namespace-rust' }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
@@ -70,7 +70,7 @@ jobs:
 
   test:
     name: Test (${{ matrix.target }})
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && matrix.github_runner || matrix.namespace_runner }}
+    runs-on: ${{ (github.repository != 'thruputchain/ramdb' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && matrix.github_runner || matrix.namespace_runner }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -101,7 +101,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'github-rust' || 'namespace-rust' }}
+          prefix-key: ${{ (github.repository != 'thruputchain/ramdb' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'github-rust' || 'namespace-rust' }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 

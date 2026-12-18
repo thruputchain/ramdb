@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
 description = "Deuteronomy-style strictly serializable transaction layer built on ramdb."
+readme = "README.md"
 homepage = "https://github.com/thruputchain/ramdb"
 repository = "https://github.com/thruputchain/ramdb"
 keywords = ["database", "kv", "transactions", "serializable", "ramdb"]
