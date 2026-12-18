@@ -20,12 +20,17 @@ A durable commit has two parts: CPU work to apply and encode the writes, and a s
 
 ```text
 epoch time ≈ put (CPU) + sync
-sync       ≈ flush cost + WAL bytes per commit ÷ write bandwidth
+transfer   = WAL bytes per commit ÷ write bandwidth
+tail       = WAL bytes not yet submitted for writeback when sync() starts ÷ write bandwidth
+sync       ≈ flush cost + max(transfer − put, tail)     Linux, early writeback on (default)
+sync       ≈ flush cost + transfer                      early writeback off, or not Linux
 ```
 
 - **Flush cost** is the time of one `fdatasync` after a small append. The device sets it: a drive with power-loss protection (PLP) can acknowledge a flush from its protected cache, and a drive without PLP must first write its cache to flash.
 - **Write bandwidth** is the sustained rate at which the device takes new data.
-- The two terms add. Count all WAL bytes of the commit. Write-ahead (`Config::wal_write_ahead_bytes`) moves the `write(2)` calls into the put phase, but RamDB does not start writeback early (no `sync_file_range`, no `O_DIRECT`). The bytes wait in the page cache, and the device transfer still happens inside `fdatasync`. Write-ahead hides syscall and copy cost, not device transfer.
+- **Early writeback.** The WAL thread writes chunks during the put phase (`Config::wal_write_ahead_bytes`; with 0, heads still seal 256 KiB chunks). On Linux, once `Config::wal_writeback_bytes` (default 1 MiB) of those bytes are pending, it calls `sync_file_range(SYNC_FILE_RANGE_WRITE)`, so the device starts the transfer while the puts run. The sync then pays the flush, the tail and any transfer the put phase was too short to cover. Durability still comes from `fdatasync` alone.
+- Without early writeback the bytes wait in the page cache, and the whole transfer happens inside `fdatasync`. The two terms add. Write-ahead alone hides syscall and copy cost, not device transfer.
+- The overlap formula is an estimate. The device may not reach full bandwidth while the CPU puts, and the tail includes the commit frame and the last partial page.
 - **Break-even commit size** = flush cost × bandwidth. At this size the two terms are equal.
 - **Storage class.** Let r = WAL bytes per commit ÷ break-even. If r < 0.25, the workload is *flush-bound*: a sync costs about one flush, whatever the commit size. If r > 4, it is *bandwidth-bound*: sync time grows with the bytes. Between these, it is *mixed*.
 
@@ -38,7 +43,7 @@ What each benchmark stresses:
 | `churn` | 25.3 MB per epoch | Bandwidth. |
 | Reopen, verify, `hotread`, read-only `tx_bench` | none | CPU and memory. The same on every disk. |
 
-tmpfs has no device. `fdatasync` returns at once, and the probe's "bandwidth" is the memory-copy rate of `write(2)`. Write-ahead copies most bytes during the put phase, so sync copies only the tail. The model and the classes do not apply to tmpfs. On Linux tmpfs and ramfs, the probe prints `NA` for the break-even size, the classes and the predicted syncs. Use tmpfs to see the CPU ceiling.
+tmpfs has no device. `fdatasync` returns at once, and the probe's "bandwidth" is the memory-copy rate of `write(2)`. Write-ahead copies most bytes during the put phase, so sync copies only the tail. Early writeback has nothing to do there. The model and the classes do not apply to tmpfs. On Linux tmpfs and ramfs, the probe prints `NA` for the break-even size, the classes and the predicted syncs. Use tmpfs to see the CPU ceiling.
 
 ### Measure your disk
 
@@ -48,7 +53,7 @@ tmpfs has no device. `fdatasync` returns at once, and the probe's "bandwidth" is
 2. **Write + sync:** 64 KiB, 1 MiB, 8 MiB and 32 MiB, each written and then synced.
 3. **Sustained bandwidth:** 2 GiB in 1 MiB writes, one sync at the end. The data is random but repeats every 1 MiB, so storage that deduplicates or compresses shows a bandwidth that is too high.
 4. **Concurrent flush:** 5 files, one thread each, 4 KiB append + sync. This models 4-shard `ramdb-tx` on one device.
-5. **Epoch sweep:** a real `Database` commits 5 epochs at each size. It uses the default `Config`, except that `full_fsync` follows `--full-fsync` and sync statistics are on. The probe prints the measured sync next to the model's prediction.
+5. **Epoch sweep:** a real `Database` commits 5 epochs at each size. It uses the default `Config`, except that `full_fsync` follows `--full-fsync` and sync statistics are on, so early writeback is on (Linux). The probe prints the measured sync next to the model's estimate, computed per epoch from its put time and the bytes it submitted for writeback, and `wal_writeback_bytes`.
 
 The probe prints one `key=value` line per metric on stdout, including the break-even size and the class of the three reference workloads. A human summary goes to stderr.
 
@@ -64,19 +69,21 @@ Same build and host as the Linux tables below (AMD EPYC 9554, Linux 6.18, ext4 o
 
 `md0` has a slow flush and high bandwidth. The PLP NVMe has a fast flush and modest bandwidth. Their break-even sizes differ by 500×.
 
-Epoch sweep, sync time per commit, measured / predicted:
+Epoch sweep, sync time per commit, measured / estimated, with early writeback on (default `Config`) and off (`wal_writeback_bytes = 0`):
 
-| Mount | 64 KiB | 1 MiB | 8 MiB | 32 MiB |
-| --- | ---: | ---: | ---: | ---: |
-| `md0` | 5.94 / 5.58 ms | 6.62 / 5.83 ms | 8.17 / 7.65 ms | 16.0 / 13.9 ms |
-| PLP NVMe | 0.27 / 0.20 ms | 0.83 / 1.96 ms | 13.9 / 15.1 ms | 48.8 / 60.1 ms |
-| tmpfs | 0.09 ms | 0.40 ms | 0.58 ms | 0.47 ms |
+| Mount | Writeback | 64 KiB | 1 MiB | 8 MiB | 32 MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `md0` | on | 6.92 / 5.33 ms | 6.41 / 5.56 ms | 6.18 / 5.55 ms | 7.03 / 5.53 ms |
+| `md0` | off | 5.94 / 5.58 ms | 6.62 / 5.83 ms | 8.17 / 7.65 ms | 16.0 / 13.9 ms |
+| PLP NVMe | on | 0.24 / 0.22 ms | 0.91 / 2.24 ms | 1.57 / 2.20 ms | 1.17 / 2.02 ms |
+| PLP NVMe | off | 0.27 / 0.20 ms | 0.83 / 1.96 ms | 13.9 / 15.1 ms | 48.8 / 60.1 ms |
+| tmpfs | on | 0.07 ms | 0.30 ms | 0.56 ms | 0.52 ms |
 
-At 8 MiB and 32 MiB the prediction is within 25% of the measured sync on both block devices. The model is a first-order estimate. Measured sync can be lower than the prediction when the device or the kernel overlaps part of the transfer with other work: see the PLP NVMe at 1 MiB, and `md0` in `qualify` and `churn` below.
+The "on" rows come from a later probe run (`md0`: 5.31 ms flush, 4,206 MB/s; PLP NVMe: 81 µs, 485 MB/s). At 8 MiB and 32 MiB the puts take 30–128 ms, long enough to submit almost every byte before `sync()`. The PLP NVMe sync drops from 14–49 ms to about 1.5 ms, and `md0` syncs at the flush cost plus 1–2 ms. A 64 KiB or 1 MiB commit stays below the 1 MiB threshold and makes no writeback call. Below threshold the estimate is flush + transfer, and the PLP NVMe at 1 MiB shows it can over-predict when the kernel overlaps part of the transfer by itself. The model is a first-order estimate: read it to within a millisecond or so, not as a precise prediction.
 
 ### Workloads across the three mounts
 
-Each benchmark ran 3 times on each mount, with runs interleaved across mounts. Cells show the median of 3 runs (min–max). No run had more than 1.1 co-tenant cores.
+These tables were measured before early writeback, which is the same as `wal_writeback_bytes = 0`. For the change with writeback on, see [Early writeback](#early-writeback). Each benchmark ran 3 times on each mount, with runs interleaved across mounts. Cells show the median of 3 runs (min–max). No run had more than 1.1 co-tenant cores.
 
 `qualify` (64 workers, `WA=16384`: 16 KiB write-ahead, `Config::wal_write_ahead_bytes`; 9.4 MB WAL per epoch):
 
@@ -111,11 +118,37 @@ Put is CPU work and costs the same on all three mounts. Sync makes the differenc
 
 The spread was under 20% of the median for every row except local `rw-disjoint` on tmpfs (126,750–187,193 tx/s) and 4-shard async `rw-hot-64` on `md0` (1,005–1,275 tx/s). A commit of about 1 KB (assumed typical size) is far below break-even on both block devices, so flush cost sets the rate. The PLP NVMe runs local `rw-disjoint` 27× faster than `md0`. In 4-shard mode, 5 WALs share one device: on `md0` the 5-file flush p50 is 9.8 ms, against 5.6 ms for one file. Pipelined shipping (`tx_bench --async-epochs 64`, which sets `ShardedTxConfig::max_inflight_epochs`) overlaps TC and shard flushes. It adds 58% to `rw-disjoint` on `md0`, 36% on the PLP NVMe and 14% on tmpfs.
 
+### Early writeback
+
+Off (`wal_writeback_bytes = 0`) → on (default 1 MiB), same build and host, 2026-12-18. Each cell is the median of 5 runs (6 for `qualify` on the PLP NVMe), off and on interleaved. Epoch = put + sync. Host load average 2–9 on 128 threads.
+
+| Benchmark | Mount | Epoch p50 | Epoch p95 | Epoch p99 | Put p50 | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| `qualify` WA=16384 | `md0` | 8.8 → 9.3 ms | 84.4 → 82.2 ms | 86.3 → 83.3 ms | 3.4 → 3.4 ms | 3.02 → 3.00 s |
+| `qualify` WA=16384 | PLP NVMe | 23.5 → 20.3 ms | 100.5 → 79.0 ms | 105.6 → 80.6 ms | 3.5 → 3.6 ms | 4.68 → 4.11 s |
+| `qualify` WA=16384 | tmpfs | 4.9 → 4.9 ms | 77.1 → 77.1 ms | 78.1 → 78.5 ms | 3.5 → 3.5 ms | 2.58 → 2.58 s |
+| `qualify` WA=0 | `md0` | 11.0 → 10.8 ms | 82.5 → 80.8 ms | 83.6 → 82.0 ms | 3.1 → 3.1 ms | 3.14 → 3.13 s |
+| `qualify` WA=0 | PLP NVMe | 25.1 → 24.7 ms | 96.5 → 78.0 ms | 97.9 → 79.4 ms | 3.3 → 3.6 ms | 4.71 → 4.43 s |
+| `qualify` WA=0 | tmpfs | 7.7 → 7.6 ms | 76.8 → 77.4 ms | 78.6 → 78.9 ms | 3.2 → 3.1 ms | 2.83 → 2.82 s |
+| `churn` WA=16384 | `md0` | 20.5 → 17.8 ms | 25.7 → 22.7 ms | 29.5 → 27.2 ms | 13.0 → 13.0 ms | 5.05 → 4.51 s |
+| `churn` WA=16384 | PLP NVMe | 55.5 → 43.3 ms | 63.9 → 58.5 ms | 198.3 → 187.9 ms | 13.3 → 13.2 ms | 12.83 → 10.69 s |
+| `churn` WA=16384 | tmpfs | 13.8 → 13.7 ms | 16.9 → 16.4 ms | 18.0 → 17.7 ms | 13.4 → 13.3 ms | 3.62 → 3.61 s |
+| `churn` WA=0 | `md0` | 23.4 → 23.2 ms | 27.6 → 26.5 ms | 30.3 → 28.8 ms | 12.9 → 12.9 ms | 5.62 → 5.42 s |
+| `churn` WA=0 | PLP NVMe | 58.3 → 50.2 ms | 73.8 → 60.5 ms | 198.8 → 206.9 ms | 13.1 → 13.1 ms | 13.65 → 11.76 s |
+| `churn` WA=0 | tmpfs | 17.3 → 17.7 ms | 19.5 → 19.4 ms | 21.1 → 21.1 ms | 12.9 → 12.8 ms | 4.33 → 4.33 s |
+
+- The bandwidth-bound PLP NVMe gains most: `churn` finishes 14–17% sooner, and `qualify` epoch p95 drops by about a fifth. `md0` gains 4–11% on `churn`. `qualify` on `md0` is flush-bound enough that the change stays within run-to-run noise (epoch p50 8.7–9.9 ms off, 8.4–9.4 ms on).
+- tmpfs does not change, as expected.
+- Put p50 moves by 8% or less. Every change is inside the run-to-run range.
+- The `churn` p99 (about 190–210 ms on the PLP NVMe) comes from the epochs that run beside an online snapshot. Writeback does not change their median. The worst single epoch of all 1,000 (5 runs × 200) was 24–60 ms higher with writeback on.
+- `tx_bench` makes no writeback call: a batch of about 1 KB never reaches 1 MiB. Its off/on differences were run-to-run noise in both directions.
+
 ### Tuning for your disk
 
 - Run `storage_probe` on the WAL volume. Compare your WAL bytes per commit with the break-even size.
 - **Flush-bound** (small commits, most often on drives without PLP): a sync costs about one flush, whatever the size. Put more work in each commit. Batch client writes and acknowledge them after one sync (see [group_commit.rs](../crates/ramdb/examples/group_commit.rs)), or use larger epochs. Both raise commit latency, because each write waits for the rest of its batch. On `md0`, a 64 KiB commit syncs in 5.9 ms and an 8 MiB commit in 8.2 ms.
-- **Bandwidth-bound** (large commits on a drive with modest bandwidth): sync time grows with the bytes, and larger epochs do not help per byte. Watch the WAL bytes per operation (value size and record overhead) and the snapshot size, because snapshots also write at the device bandwidth. Write-ahead does not shorten the device transfer. Shards on separate devices each get their own bandwidth.
+- **Bandwidth-bound** (large commits on a drive with modest bandwidth): sync time grows with the bytes, and larger epochs do not help per byte. Watch the WAL bytes per operation (value size and record overhead) and the snapshot size, because snapshots also write at the device bandwidth. On Linux, early writeback overlaps the transfer with the put phase: with puts as long as the transfer, the sync drops to about one flush plus the tail. Write-ahead alone does not shorten the device transfer. Shards on separate devices each get their own bandwidth.
+- **Compare early writeback off and on** with `Config::wal_writeback_bytes = 0` against the default. Writeback can delay other I/O on the same device while the puts run.
 - **Several WALs on one device** share its flushes. Sharded `ramdb-tx` on one host pays this cost. Pipelined async mode (`ShardedTxConfig::max_inflight_epochs > 0`) overlaps the TC and shard flushes. It helps most when the flush cost is high. It is opt-in and has operational requirements, such as single-TC exclusivity and shard ring sizing: see [the `ramdb-tx` contract](../crates/ramdb-tx/README.md#concurrency--durability-contract) before you turn it on.
 - **tmpfs** shows the CPU ceiling. It is not durable. Use it to separate CPU cost from storage cost, not to hold production data.
 
