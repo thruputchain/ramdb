@@ -899,11 +899,24 @@ impl TcLog {
         let meta_path = canon_dir.join(TC_META_NAME);
         if !meta_path.exists() {
             // Allow either a clean empty directory or an interrupted genesis initialization
-            // (a single `0.tlog` with <= 32 bytes and zero committed epochs).
-            let interrupted_empty_genesis = tlog_files.len() == 1
-                && tlog_files[0].0 == 0
-                && fs::metadata(&tlog_files[0].1).map_err(storage_io)?.len()
-                    <= TLOG_HEADER_SIZE as u64;
+            // (a single `0.tlog` with <= 32 bytes and zero committed epochs), while still
+            // rejecting an unsupported-version `0.tlog` header instead of overwriting it.
+            let interrupted_empty_genesis = if tlog_files.len() == 1 && tlog_files[0].0 == 0 {
+                let len = fs::metadata(&tlog_files[0].1).map_err(storage_io)?.len();
+                if len <= TLOG_HEADER_SIZE as u64 {
+                    if len >= 12 {
+                        let mut f = open_read_checked(&tlog_files[0].1).map_err(storage_io)?;
+                        let mut prefix = [0u8; 12];
+                        read_exact_checked(&mut f, &mut prefix).map_err(storage_io)?;
+                        check_tlog_version_if_magic(&prefix)?;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             if !tlog_files.is_empty() && !interrupted_empty_genesis {
                 return Err(corruption(format!(
                     "TC redo log directory {} has .tlog segments but is missing {TC_META_NAME}",
@@ -2282,6 +2295,29 @@ mod tests {
                 dir.0.join("1.tlog").exists(),
                 "unsupported-version rollover file must not be deleted"
             );
+        }
+
+        // 3. Header-only v1 `0.tlog` with no `TC_META` must also return UnsupportedVersion
+        //    instead of treating it as an interrupted v2 genesis and overwriting it.
+        {
+            let dir = TempDirGuard(temp_log_dir("v1-genesis-no-meta"));
+            fs::create_dir_all(&dir.0).unwrap();
+            let mut v1_hdr = [0u8; 24];
+            v1_hdr[0..8].copy_from_slice(&TLOG_MAGIC);
+            v1_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+            fs::write(dir.0.join("0.tlog"), v1_hdr).unwrap();
+
+            let err = TcLog::open(&dir.0, &cfg, 1 << 20, false)
+                .err()
+                .expect("v1 genesis tlog without TC_META must fail");
+            assert!(
+                matches!(
+                    err,
+                    TxError::Storage(ramdb::Error::UnsupportedVersion { found: 1 })
+                ),
+                "expected UnsupportedVersion(1), got {err:?}"
+            );
+            assert_eq!(fs::read(dir.0.join("0.tlog")).unwrap(), v1_hdr);
         }
     }
 }

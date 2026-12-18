@@ -7,6 +7,7 @@ use std::io;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Errors returned by `ramdb` operations.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
     /// Caller supplied an invalid configuration parameter, key, or LSN.

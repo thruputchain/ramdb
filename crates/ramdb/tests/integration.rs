@@ -3660,6 +3660,60 @@ fn recoverable_lsn_handles_mid_wave_corruption_and_below_oldest_floor() {
             .expect("corrupt straddling WAL must fail open");
         assert_eq!(err_open.recoverable_lsn(), None);
     }
+
+    // 3. When open() skips an older superseded WAL behind a snapshot (`first_wal_idx > 0`),
+    //    open() must NOT claim a `recoverable_lsn` without having verified the skipped WAL
+    //    (because `open_truncate` / `discard_from` validates all kept WALs from 0.log onward).
+    //    `verify_recoverable()` checks all retained WALs and detects the corrupt `0.log`.
+    {
+        let dir3 = TempDir::new("skipped-older-wal-no-unverified-hint");
+        let mut cfg3 = test_cfg();
+        cfg3.wal_file_threshold = 64;
+        cfg3.min_retained_lsn = Some(0);
+        let lsn3_len;
+        {
+            let mut db = Database::open(dir3.path(), cfg3.clone()).unwrap();
+            db.put(b"k0", &[b'0'; 64]).unwrap();
+            assert_eq!(db.sync().unwrap(), 1); // 0.log -> rolls to 1.log
+            db.put(b"k1", &[b'1'; 64]).unwrap();
+            let (lsn2, snap) = db.sync_and_snapshot().unwrap();
+            assert_eq!(lsn2, 2); // 1.log -> rolls to 2.log, 2.snap written
+            snap.wait().unwrap();
+            // Switch to large threshold so commits 2, 3, 4 all land in 2.log.
+        }
+        cfg3.wal_file_threshold = 1 << 20;
+        {
+            let mut db = Database::open(dir3.path(), cfg3.clone()).unwrap();
+            db.put(b"k2", b"v2").unwrap();
+            assert_eq!(db.sync().unwrap(), 3);
+            lsn3_len = fs::metadata(dir3.path().join("2.log")).unwrap().len() as usize;
+            db.put(b"k3", b"v3").unwrap();
+            assert_eq!(db.sync().unwrap(), 4);
+            db.put(b"k4", b"v4").unwrap();
+            assert_eq!(db.sync().unwrap(), 5);
+        }
+
+        // Corrupt 0.log (behind 2.snap) AND inject interior corruption in 2.log at LSN 3
+        // (with valid commit 4 following).
+        let mut raw0 = fs::read(dir3.path().join("0.log")).unwrap();
+        raw0[FILE_HEADER_SIZE - 1] ^= 0xFF;
+        fs::write(dir3.path().join("0.log"), &raw0).unwrap();
+
+        let log2 = dir3.path().join("2.log");
+        let mut raw2 = fs::read(&log2).unwrap();
+        raw2[lsn3_len..lsn3_len + FRAME_HEADER_SIZE].fill(0);
+        fs::write(&log2, &raw2).unwrap();
+
+        // open() skips 0.log (`first_wal_idx > 0`), so it must not attach an unverified hint.
+        let err_open = Database::open(dir3.path(), cfg3.clone())
+            .err()
+            .expect("interior corruption in 2.log must fail open");
+        assert_eq!(err_open.recoverable_lsn(), None);
+
+        // verify_recoverable() scans from 0.log and reports LSN 0 (before corrupt 0.log).
+        let err_vr = Database::verify_recoverable(dir3.path(), &cfg3).unwrap_err();
+        assert_eq!(err_vr.recoverable_lsn(), Some(0));
+    }
 }
 
 #[test]

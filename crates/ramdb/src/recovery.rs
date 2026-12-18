@@ -436,16 +436,19 @@ fn is_valid_partial_frame_header(prefix: &[u8], file_salt: u64) -> bool {
     true
 }
 
-fn attach_recoverable_lsn(err: Error, verified_lsn: u64, oldest_recoverable_lsn: u64) -> Error {
-    match err {
-        Error::Corruption {
-            message,
-            recoverable_lsn: None,
-        } if verified_lsn >= oldest_recoverable_lsn => Error::Corruption {
+fn attach_recoverable_lsn(err: Error, verified_lsn: u64, recoverable_floor: Option<u64>) -> Error {
+    match (err, recoverable_floor) {
+        (
+            Error::Corruption {
+                message,
+                recoverable_lsn: None,
+            },
+            Some(floor),
+        ) if verified_lsn >= floor => Error::Corruption {
             message,
             recoverable_lsn: Some(verified_lsn),
         },
-        other => other,
+        (other, _) => other,
     }
 }
 
@@ -591,10 +594,14 @@ pub(crate) fn recover(
         &[]
     };
 
+    // Only attach a `recoverable_lsn` hint when every earlier WAL that `discard_from` would
+    // scan during `open_truncate` has been checked (`verify_all || first_wal_idx == 0`).
     let recoverable_floor = if verify_all {
-        oldest_recoverable_lsn
+        Some(oldest_recoverable_lsn)
+    } else if first_wal_idx == 0 {
+        Some(oldest_recoverable_lsn.max(max_snapshot_end_lsn))
     } else {
-        oldest_recoverable_lsn.max(max_snapshot_end_lsn)
+        None
     };
 
     if verify_all && let Some(newest_snap) = snaps.last() {
@@ -956,7 +963,7 @@ fn load_wal_file(
     wal: &WalFile,
     cur_lsn: &mut u64,
     snap_end_lsn: u64,
-    oldest_recoverable_lsn: u64,
+    oldest_recoverable_lsn: Option<u64>,
     target_lsn: Option<u64>,
     is_last_file: bool,
     truncate_tail: bool,
