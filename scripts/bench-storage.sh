@@ -9,7 +9,8 @@
 #   BIN_DIR     env: use the binaries in this directory and skip the build
 #
 # Each DIR must be empty or not exist. Every run gets a fresh subdirectory of
-# DIR that is removed after the run. Raw outputs go to OUT_DIR/<idx>-<name>/,
+# DIR that is removed after the run. If that subdirectory exists before a run,
+# the run fails and the script leaves the path alone. Raw outputs go to OUT_DIR/<idx>-<name>/,
 # one line per run to OUT_DIR/runs.tsv, parsed values to OUT_DIR/metrics.tsv
 # and the tables to OUT_DIR/summary.md.
 #
@@ -54,8 +55,12 @@ shift $((OPTIND - 1))
 BENCHES=(qualify churn tx-local tx-sharded-a0 tx-sharded-a64)
 CLK_TCK=$(getconf CLK_TCK)
 
+# -H lists the target of a symlinked DIR, not the link. A DIR that find cannot
+# read is an error, not empty.
 is_empty_dir() {
-	[[ -z $(find "$1" -mindepth 1 -maxdepth 1 -print -quit) ]]
+	local first
+	first=$(find -H "$1" -mindepth 1 -maxdepth 1 -print -quit) || die "cannot list $1"
+	[[ -z $first ]]
 }
 
 # --- Check the directories before building or writing anything. ---
@@ -310,25 +315,30 @@ run_bench() {
 	[[ $bench == probe ]] || base=$raw/$bench.r$rep
 	printf '%s\n' "${cmd[*]}" >"$base.cmd" || warn "cannot write $base.cmd"
 
-	RUN_DIR=$sub
-	local rc=0 b0 b1 t0 t1
-	scan_procs >"$TMP/procs0" || true
-	host_busy_jiffies
-	b0=$BUSY
-	times >"$TMP/times0" || true
-	t0=$EPOCHREALTIME
-	"${cmd[@]}" </dev/null >"$base.out" 2>"$base.err" || rc=$?
-	t1=$EPOCHREALTIME
-	times >"$TMP/times1" || true
-	host_busy_jiffies
-	b1=$BUSY
-	scan_procs >"$TMP/procs1" || true
-	rm -rf -- "$sub" || warn "cannot remove $sub"
-	RUN_DIR=
-
-	local wall cot top
-	IFS=$'\t' read -r wall cot top < <(cpu_report "$b0" "$b1" "$t0" "$t1") ||
-		wall=NA cot=NA top=-
+	local rc=0 b0 b1 t0 t1 wall=NA cot=NA top=-
+	if [[ -e $sub || -L $sub ]]; then
+		# Not created by this script: never run into it or remove it.
+		warn "$sub exists; $bench rep $rep not run"
+		printf '%s exists before the run; not run\n' "$sub" >"$base.err" || true
+		rc=125
+	else
+		RUN_DIR=$sub
+		scan_procs >"$TMP/procs0" || true
+		host_busy_jiffies
+		b0=$BUSY
+		times >"$TMP/times0" || true
+		t0=$EPOCHREALTIME
+		"${cmd[@]}" </dev/null >"$base.out" 2>"$base.err" || rc=$?
+		t1=$EPOCHREALTIME
+		times >"$TMP/times1" || true
+		host_busy_jiffies
+		b1=$BUSY
+		scan_procs >"$TMP/procs1" || true
+		rm -rf -- "$sub" || warn "cannot remove $sub"
+		RUN_DIR=
+		IFS=$'\t' read -r wall cot top < <(cpu_report "$b0" "$b1" "$t0" "$t1") ||
+			wall=NA cot=NA top=-
+	fi
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dir" "$bench" "$rep" "$rc" "$wall" "$cot" "$top" >>"$RUNS" ||
 		warn "cannot append to $RUNS"
 
