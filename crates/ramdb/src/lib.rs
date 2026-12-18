@@ -400,7 +400,10 @@ impl Inner {
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
 
-        shard.put(tag, key, val, write_lsn, fast_gc_safe);
+        if let Err(e) = shard.put(tag, key, val, write_lsn, fast_gc_safe) {
+            self.epoch_poisoned.store(true, Ordering::Release);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -418,7 +421,10 @@ impl Inner {
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
 
-        shard.remove(key, write_lsn, fast_gc_safe);
+        if let Err(e) = shard.remove(key, write_lsn, fast_gc_safe) {
+            self.epoch_poisoned.store(true, Ordering::Release);
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -1625,6 +1631,11 @@ impl Database {
     pub(crate) fn checked_out_segments(&self) -> usize {
         self.inner.map.arena_stats().0
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_segment_alloc(&self, fail: bool) {
+        self.inner.map.segment_pool().set_fail_alloc(fail);
+    }
 }
 
 impl Drop for Database {
@@ -1684,5 +1695,167 @@ fn background_loop(inner: Arc<Inner>) {
                 inner.cleanup_and_refresh_oldest();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ramdb_unit_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn segment_alloc_failure_returns_no_memory_poisons_db_and_preserves_readers() {
+        let dir = temp_dir("seg_alloc_oom");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 16,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        db.put(b"k1", b"committed-v1").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+
+        let reader = db.reader();
+        let view = db.snapshot();
+        let latest = db.latest_reader();
+
+        // Inject segment allocation failure; fill the single shard's active 64 KiB head until
+        // rollover requires a fresh segment.
+        db.set_fail_segment_alloc(true);
+        let chunk = vec![0xABu8; 8 * 1024];
+        let mut hit_oom = false;
+        for i in 0..32u32 {
+            let key = format!("fill-{i}");
+            match db.put(key.as_bytes(), &chunk) {
+                Ok(()) => {}
+                Err(Error::NoMemory) => {
+                    hit_oom = true;
+                    break;
+                }
+                Err(other) => panic!("expected Error::NoMemory, got {other:?}"),
+            }
+        }
+        assert!(
+            hit_oom,
+            "expected put to fail with Error::NoMemory on segment rollover"
+        );
+
+        // Readers on the exact same shard keep working (shard RwLock was NOT poisoned).
+        assert_eq!(
+            reader.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+        assert_eq!(view.get(b"k1").as_deref(), Some(b"committed-v1".as_slice()));
+        assert_eq!(
+            latest.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+        assert_eq!(db.get(b"k1").as_deref(), Some(b"committed-v1".as_slice()));
+
+        // Database is permanently poisoned (fail-stop) even if allocation later recovers.
+        db.set_fail_segment_alloc(false);
+        assert!(matches!(db.put(b"k2", b"v2"), Err(Error::Poisoned)));
+        assert!(matches!(db.sync(), Err(Error::Poisoned)));
+
+        drop(latest);
+        drop(view);
+        drop(reader);
+        drop(db);
+
+        // Reopen cleanly recovers committed LSN 1 without the uncommitted epoch.
+        let reopened = Database::open(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        assert_eq!(
+            reopened.get(b"k1").as_deref(),
+            Some(b"committed-v1".as_slice())
+        );
+        assert_eq!(reopened.get(b"fill-0"), None);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_gc_survives_segment_alloc_failure_and_retries_later() {
+        let dir = temp_dir("gc_oom_retry");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 256,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+
+        // Fill ~16 segments (~1 MiB) with 4 KiB values across 240 keys.
+        let val = vec![0x55u8; 4096];
+        for i in 0..240u32 {
+            db.put(format!("k-{i:03}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+
+        // Pin a view while deleting 75% of keys so the 60 surviving keys (~240 KiB, spanning
+        // multiple segments) plus dead tombstones/history force survivor-segment allocations
+        // when GC runs after unpinning.
+        let pin = db.snapshot();
+        for i in 0..240u32 {
+            if i % 4 != 0 {
+                db.remove(format!("k-{i:03}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+
+        // Fail allocations while unpinning the view (triggers ramdb-bg) and running synchronous GC.
+        db.set_fail_segment_alloc(true);
+        drop(pin);
+        let _ = db.collect_garbage();
+
+        // Readers must still work cleanly (no panic, no poisoned lock).
+        let reader = db.reader();
+        for i in 0..240u32 {
+            let k = format!("k-{i:03}");
+            if i % 4 == 0 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+        let segs_before = db.checked_out_segments();
+        // 60 surviving 4 KiB records (~240 KiB) fit in 4 segments once compacted, so having >6
+        // proves cleaning skipped victims under OOM instead of panicking.
+        assert!(
+            segs_before > 6,
+            "expected fragmented segments retained during OOM (segs_before={segs_before})"
+        );
+
+        // Restore allocation and verify a subsequent GC sweep compacts the fragmented segments.
+        db.set_fail_segment_alloc(false);
+        let _ = db.collect_garbage();
+        assert!(
+            db.checked_out_segments() < segs_before,
+            "expected GC retry to reclaim segments (before={segs_before}, after={})",
+            db.checked_out_segments()
+        );
+        for i in 0..240u32 {
+            if i % 4 == 0 {
+                assert_eq!(
+                    reader.get(format!("k-{i:03}").as_bytes()).as_deref(),
+                    Some(val.as_slice())
+                );
+            }
+        }
+
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

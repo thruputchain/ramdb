@@ -13,6 +13,8 @@
 
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -77,6 +79,8 @@ pub struct SegmentPool {
     checked_out: AtomicUsize,
     mapped_chunks: AtomicUsize,
     madvise_count: AtomicU64,
+    #[cfg(test)]
+    fail_alloc: AtomicBool,
 }
 
 impl SegmentPool {
@@ -94,7 +98,14 @@ impl SegmentPool {
             checked_out: AtomicUsize::new(0),
             mapped_chunks: AtomicUsize::new(0),
             madvise_count: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_alloc: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_alloc(&self, fail: bool) {
+        self.fail_alloc.store(fail, Ordering::Release);
     }
 
     /// Number of 64 KiB segments currently checked out to shards.
@@ -121,6 +132,10 @@ impl SegmentPool {
     /// Lease one 64 KiB [`Segment`].
     #[cfg(miri)]
     pub fn alloc(self: &Arc<Self>) -> Result<Segment> {
+        #[cfg(test)]
+        if self.fail_alloc.load(Ordering::Acquire) {
+            return Err(Error::NoMemory);
+        }
         self.checked_out.fetch_add(1, Ordering::Relaxed);
         Ok(Segment {
             pool: Arc::clone(self),
@@ -131,6 +146,10 @@ impl SegmentPool {
     /// Lease one 64 KiB [`Segment`].
     #[cfg(not(miri))]
     pub fn alloc(self: &Arc<Self>) -> Result<Segment> {
+        #[cfg(test)]
+        if self.fail_alloc.load(Ordering::Acquire) {
+            return Err(Error::NoMemory);
+        }
         // Fast path: pop a warm or cold segment from existing mapped chunks.
         {
             let mut st = self.state.lock().unwrap();
