@@ -1,6 +1,6 @@
-# Benchmarks
+# RamDB Benchmarks
 
-Benchmarks live in the `ramdb-tools` workspace member (`tools/src/bin/`), `ramdb-shard` (`sharded/src/bin/`), and `ramdb-tx` (`tx/src/bin/`). See [docs/religion.md](religion.md#4-benchmark-aged-workloads-not-fresh-heaps) for our aged-churn benchmarking principles and [docs/architecture.md](architecture.md#shared-mmap-segment-pool--memory-behavior-srcarenars) for the built-in 64 KiB `mmap` segment pool.
+Benchmarks live in `crates/ramdb-tools/src/bin/`, `crates/ramdb-shard/src/bin/`, and `crates/ramdb-tx/src/bin/`. See [docs/religion.md](religion.md#4-benchmark-aged-workloads-not-fresh-heaps) for our aged-churn benchmarking principles and [docs/architecture.md](architecture.md#shared-mmap-segment-pool--memory-behavior-cratesramdbsrcarenars) for the built-in 64 KiB `mmap` segment pool.
 
 Measured with Rust 1.96.0 on the default system allocator (with the built-in 64 KiB `SegmentPool` and zero-copy `ramdb-shard` wire framing) unless noted.
 

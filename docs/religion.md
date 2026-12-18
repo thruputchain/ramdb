@@ -1,8 +1,8 @@
-# The ramdb Religion
+# The RamDB Religion
 
-Every storage engine is a bundle of opinions about which costs are real and which ones only show up in benchmarks. This document states ours. The systems beliefs behind `ramdb`, the engineering rules enforced in the codebase today, and the open directions where the current implementation still compromises.
+Every storage engine is a bundle of opinions about which costs are real and which ones only show up in benchmarks. This document states ours. The systems beliefs behind RamDB, the engineering rules enforced in the codebase today, and the open directions where the current implementation still compromises.
 
-If [docs/architecture.md](architecture.md) explains *how* `ramdb` works, this file explains *why* it is built that way and what not to trade away when changing it.
+If [docs/architecture.md](architecture.md) explains *how* RamDB works, this file explains *why* it is built that way and what not to trade away when changing it.
 
 ## Priority Order
 
@@ -25,7 +25,7 @@ Disk-backed engines spend most of their complexity fighting random I/O, buffer-p
 
 General-purpose slab allocators look fast on fresh workloads and fail slowly in production. When a workload shifts from 16-byte keys to 1 KiB values and back, slab allocators trap free memory in the wrong size classes or thread caches ("ossification"). Adding a slab rebalancer later is a band-aid on the wrong abstraction.
 
-Log-structured memory gives **fungibility**: any free byte can hold an item of any size class at any moment. Instead of hoping a third-party allocator returns pages to the OS, `ramdb` manages its own 64 KiB `mmap`-backed segments ([`src/arena.rs`](../src/arena.rs)) and explicitly trades a small, bounded amount of cleaning CPU for flat RSS under arbitrary size-class shifts.
+Log-structured memory gives **fungibility**: any free byte can hold an item of any size class at any moment. Instead of hoping a third-party allocator returns pages to the OS, RamDB manages its own 64 KiB `mmap`-backed segments ([`crates/ramdb/src/arena.rs`](../crates/ramdb/src/arena.rs)) and explicitly trades a small, bounded amount of cleaning CPU for flat RSS under arbitrary size-class shifts.
 
 ### 3. Bimodal cleaning beats `1/(1-u)`
 
@@ -53,13 +53,13 @@ Following [Deuteronomy](https://www.microsoft.com/en-us/research/publication/deu
 Inspired by [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted for an embedded variable-size Rust store:
 
 - **Minimal dependency tree (`libc`-only):** All three library crates (`ramdb`, `ramdb-shard`, and `ramdb-tx`) stay strictly `libc`-only with zero third-party dependencies. No C++ toolchain, no external allocator dependency, no transitive dependency drift. CI enforces exact dependency counts for all three crates.
-- **Isolated `unsafe` leaves:** In `ramdb`, `unsafe` is restricted to thin OS/hardware leaf modules (`src/os.rs`, `src/crc32c.rs`, `src/arena.rs`), each with `SAFETY:` invariants; `ramdb-tx` is `#![forbid(unsafe_code)]` (100% safe Rust). See the full audit in [docs/architecture.md](architecture.md#dependency-footprint--unsafe-audit).
+- **Isolated `unsafe` leaves:** In `ramdb`, `unsafe` is restricted to thin OS/hardware leaf modules (`crates/ramdb/src/os.rs`, `crc32c.rs`, `arena.rs`), each with `SAFETY:` invariants; `ramdb-tx` is `#![forbid(unsafe_code)]` (100% safe Rust). See the full audit in [docs/architecture.md](architecture.md#dependency-footprint--unsafe-audit).
 - **Validate once at the trust boundary:**
   - *Untrusted input* (on-disk files, wire frames, peer messages): validate at decode time and return a typed `Error`. Never panic, never allocate unbounded memory before checking length/count limits.
   - *Trusted internal state* (same-node bugs, worker panic under a lock, dirty `Epoch` drop, WAL `EIO`): **fail-stop** via assertions, lock poisoning, or permanent `Database` poisoning. Do not add speculative recovery loops for bugs inside the same trust boundary.
 - **Explicit bounds and strict lock order:** Cap every wire frame, record size, per-shard bucket count, warm segment pool, and recovery buffer. Document and enforce a strict acyclic lock hierarchy ([docs/architecture.md](architecture.md#lock-hierarchy)); never hold `SegmentPool.state` across OS `mmap`/`madvise`/`munmap`, and never hold shard or pool locks across disk I/O.
 - **Keep hot-path layouts mechanical:** `Option<Entry>` is 32 bytes (two per cache line), guarded by layout assertions in tests. Same-size overwrites update the head record in place (and reuse dead `OldVersion` slots and buffers in place when unpinned). MVCC history up to 32 bytes lives inline in a flat per-shard slab with non-recursive drop.
-- **Test the failure modes disks actually produce:** Happy-path tests are table stakes. Rely on deterministic POSIX crash-reordering simulation (`src/crash_sim.rs`), live `EIO`/`ENOSPC`/`EACCES` injection (`tests/io_faults.rs`), parser and wire fuzzing, and multi-process `SIGKILL` crash oracles ([docs/testing.md](testing.md)).
+- **Test the failure modes disks actually produce:** Happy-path tests are table stakes. Rely on deterministic POSIX crash-reordering simulation (`crates/ramdb/src/crash_sim.rs`), live `EIO`/`ENOSPC`/`EACCES` injection (`crates/ramdb/tests/io_faults.rs`), parser and wire fuzzing, and multi-process `SIGKILL` crash oracles ([docs/testing.md](testing.md)).
 
 ---
 

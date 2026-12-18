@@ -1,0 +1,109 @@
+# Releases all published RamDB crates to crates.io in dependency order using
+# thruputchain/actions trusted publishing (GitHub OIDC).
+#
+# Dispatch with dry-run=true to run checks + cargo-publish-dry-run without
+# tagging or publishing. Creating a brand-new crate requires a one-time
+# CRATESIO_CREATE_PACKAGE_TOKEN secret in the `release` environment (scopes:
+# publish-new, trusted-publishing, change-owners); revoke it once all three
+# crates exist on crates.io.
+name: Release package
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: 'Run publish checks only; skip tagging and publishing'
+        type: boolean
+        default: false
+      release-ref:
+        description: 'Existing vX.Y.Z tag to resume; dispatch this workflow from main'
+        type: string
+        default: ''
+
+concurrency:
+  group: publish
+
+env:
+  CRATE_OWNERS: github:thruputchain:core-maintainers
+  PACKAGES: >-
+    ramdb
+    ramdb-shard
+    ramdb-tx
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish crates
+    permissions:
+      contents: write # pushes the release tag
+      id-token: write # crates.io trusted publishing
+    environment: release
+    runs-on: namespace-profile-hogd-linux-2604
+    timeout-minutes: 60
+
+    steps:
+      - name: Validate release ref
+        env:
+          RELEASE_REF: ${{ inputs.release-ref }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo '::error::dispatch Release package from main'
+            exit 1
+          fi
+          if [ -n "$RELEASE_REF" ] && [[ ! "$RELEASE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release-ref must be an existing vX.Y.Z release tag"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release-ref && format('refs/tags/{0}', inputs.release-ref) || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify reviewed release source
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::release source must be part of the reviewed main history"
+            exit 1
+          fi
+
+      - name: Set up Rust 1.96.0
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default 1.96.0
+
+      - name: Publish dry run
+        uses: thruputchain/actions/cargo-publish-dry-run@03853c0d1d77375688e5a243392545c8e3f2a6a4
+        with:
+          registry-name: crates-io
+          packages: ${{ env.PACKAGES }}
+
+      - name: Check release
+        id: check
+        uses: thruputchain/actions/crates-io-publish@03853c0d1d77375688e5a243392545c8e3f2a6a4
+        with:
+          mode: check
+          packages: ${{ env.PACKAGES }}
+          bootstrap-token: ${{ secrets.CRATESIO_CREATE_PACKAGE_TOKEN }}
+
+      - name: Tag release
+        id: tag
+        if: ${{ !inputs.dry-run && steps.check.outputs.release == 'true' }}
+        uses: thruputchain/actions/cargo-release-tag@03853c0d1d77375688e5a243392545c8e3f2a6a4
+        with:
+          packages: ${{ env.PACKAGES }}
+          github-token: ${{ github.token }}
+
+      - name: Publish
+        if: ${{ !inputs.dry-run && steps.check.outputs.release == 'true' }}
+        uses: thruputchain/actions/crates-io-publish@03853c0d1d77375688e5a243392545c8e3f2a6a4
+        with:
+          mode: publish
+          packages: ${{ env.PACKAGES }}
+          git-tag: ${{ steps.tag.outputs.tag }}
+          bootstrap-token: ${{ secrets.CRATESIO_CREATE_PACKAGE_TOKEN }}
+          crate-owners: ${{ env.CRATE_OWNERS }}

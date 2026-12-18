@@ -125,9 +125,9 @@ jobs:
 
       - name: Run examples
         run: |
-          cargo run --locked --example ledger
-          cargo run --locked --example sharded
-          cargo run --locked --example group_commit
+          cargo run --locked -p ramdb --example ledger
+          cargo run --locked -p ramdb --example sharded
+          cargo run --locked -p ramdb --example group_commit
 
       - name: SIGKILL crash recovery tests
         run: |

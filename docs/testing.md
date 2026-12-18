@@ -1,4 +1,4 @@
-# Testing, Verification & Development
+# RamDB Testing, Verification & Development
 
 On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
 - **`dependency-policy` & `workflow-lint` jobs (`thruputchain/actions`):** `cargo-deny` (`deny.toml`), 8-day `Cargo.lock` publish-age cooldown (`.cargo/cooldown.toml`), `actionlint`, and `zizmor`.
@@ -7,21 +7,21 @@ On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
 
 ## Verification Layers
 
-- **Unit & integration suite (`src/`, `tests/integration.rs`, `sharded/tests/cluster.rs`, `tx/src/`, `tx/tests/`):**
+- **Unit & integration suite (`crates/ramdb/src/`, `crates/ramdb/tests/integration.rs`, `crates/ramdb-shard/tests/cluster.rs`, `crates/ramdb-tx/src/`, `crates/ramdb-tx/tests/`):**
   - Read-your-own-writes vs. committed `Reader` isolation, concurrent multi-account balance conservation under `ReadView`, non-oldest-pin MVCC GC, and `Epoch` poison-on-dirty-drop (including worker panics and `mem::forget`).
-  - `SegmentPool` recycling, `madvise`/`munmap` reclamation, and barrier-synchronized concurrent stress (`src/arena.rs`); bimodal segment cleaning, 32 B `Option<Entry>` layout assertions, inline history, and `> 32 KiB` fallback (`src/map.rs`).
+  - `SegmentPool` recycling, `madvise`/`munmap` reclamation, and barrier-synchronized concurrent stress (`crates/ramdb/src/arena.rs`); bimodal segment cleaning, 32 B `Option<Entry>` layout assertions, inline history, and `> 32 KiB` fallback (`crates/ramdb/src/map.rs`).
   - Opt-in `ramdb::live` APIs (`LatestReader`, `scan_partition_tagged`, `apply_parallel`, `apply_partitions`, unwind poisoning) and 1-byte record tags (`put_tagged`, `get_tagged*`, `for_each_tagged`, snapshots, and recovery).
   - `open_at_lsn`, `open_truncate`, strict `verify`, read-only `verify_recoverable`, `min_retained_lsn` zero-2PC multi-shard rollback, ignoring non-canonical leading-zero filenames, stale older snapshots from interrupted cleanup, and corruption rejection (missing middle WAL, overlapping WAL ranges, newest-snapshot gaps, below-snapshot tail gaps, duplicate commits, post-commit zero+stale tails, length bitflips).
   - `ramdb-shard` fencing, wiped-`db/` rejection, mid-frame read timeout closure, intra-shard worker bucket balance + same-key ordering, `GetAt` ring eviction + concurrent `Truncate` draining, and offline `M -> N` resharding.
   - `ramdb-tx` OCC strict serializability (write skew, negative-read phantoms, lost updates, blind-write coalescing, baton-passing starvation freedom, leader unwind/poison ordering), `TcLog` torn-tail/interior-corruption/pre-truncate recovery, `ShardReadPool` idle-timeout reconnection + oversized response bisection + `GetAtFenced` fencing, and async redo shipper failure, lagged TC-log GC, tombstone overlay, pinned `SnapshotExpired`, and backpressure conservation.
-- **Deterministic I/O fault injection & crash-edge tests (`src/wal.rs`, `src/snapshot.rs`, `src/recovery.rs`, `src/os.rs`, `tests/io_faults.rs`):**
+- **Deterministic I/O fault injection & crash-edge tests (`crates/ramdb/src/{wal,snapshot,recovery,os}.rs`, `crates/ramdb/tests/io_faults.rs`):**
   - Live `ENOSPC` / `EIO` / `EACCES` injection on `writev`, `fdatasync`, `sync_dir`, `remove_file`, and short vectored writes (verifying mid-commit torn-write truncation, post-rollover write-ahead EIO truncation, rollover poisoning, WAL `EIO` precedence over `Error::Poisoned`, snapshot temp-file cleanup, and two-phase snapshot-then-WAL cleanup ordering).
   - Exhaustive byte-by-byte truncation of WAL frame headers and rollover file headers, spilled `> 32 MiB` single-epoch replay, `chdir` isolation, and 128 KiB small-stack drop of a 6,000-node MVCC chain.
-- **Deterministic power-loss & crash-reordering simulator (`src/crash_sim.rs`):**
+- **Deterministic power-loss & crash-reordering simulator (`crates/ramdb/src/crash_sim.rs`):**
   - Records real `Database` filesystem mutations and sync barriers (`create`, `writev`, `set_len`, `rename`, `remove_file`, `sync_file`, `sync_dir`) across commits, WAL rollovers, online snapshots, cleanup, `open_truncate`, and `open_truncate(0)`, then replays a two-layer durable/pending POSIX storage model across every step to synthesize torn prefixes, zero-extended files, out-of-order 512-byte sectors, and dropped/reordered directory ops. Every crash image is checked against `verify_recoverable`, `open`, an exact `BTreeMap` state oracle, `oldest_recoverable_lsn` / `open_at_lsn`, strict post-open `verify`, and post-crash writes (reproducible via `RAMDB_SIM_SEED=<hex>`).
-- **Deterministic parser, recovery & wire fuzzing (`src/format.rs`, `src/recovery.rs`, `sharded/src/proto.rs`):**
+- **Deterministic parser, recovery & wire fuzzing (`crates/ramdb/src/{format,recovery}.rs`, `crates/ramdb-shard/src/proto.rs`):**
   - 20,000 mutated/random inputs each against WAL/snapshot record decoders and `ramdb-shard` TCP wire framing (including length/count-bomb rejection before allocation), plus 240 mutated-seed on-disk file recovery iterations verifying every successful open matches an exact committed LSN prefix.
-- **Multi-process `SIGKILL` crash oracles (`tools/src/bin/crash_test.rs`, `sharded/src/bin/cluster_crash_test.rs`):**
+- **Multi-process `SIGKILL` crash oracles (`crates/ramdb-tools/src/bin/crash_test.rs`, `crates/ramdb-shard/src/bin/cluster_crash_test.rs`):**
   - Continuously commit batches with WAL rollovers and online snapshots, kill child processes with `SIGKILL` at random intervals, and verify `recovered_lsn >= acked_lsn` (or aligned cluster `common_lsn`) and exact deterministic state on every restart.
 
 ## Commands
@@ -37,9 +37,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc -p ramdb -p ramdb-shard -p ramdb-tx --no-deps
 
 # Runnable examples
-cargo run --example ledger
-cargo run --example sharded
-cargo run --example group_commit
+cargo run -p ramdb --example ledger
+cargo run -p ramdb --example sharded
+cargo run -p ramdb --example group_commit
 
 # Multi-process SIGKILL crash oracles
 cargo run --release -p ramdb-tools --bin crash_test -- /tmp/ramdb-crash 15

@@ -1,0 +1,16 @@
+[package]
+name = "ramdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Embedded, persistent, RAM-resident hash key-value store with batched durable WAL, MVCC read views, and online full snapshots."
+readme = "README.md"
+keywords = ["database", "kv", "wal", "mvcc", "embedded"]
+categories = ["database-implementations", "data-structures"]
+
+[dependencies]
+libc = "0.2"
