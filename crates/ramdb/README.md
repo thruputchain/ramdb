@@ -6,7 +6,7 @@ RamDB grew out of [Stellar Project Thruput](https://www.thruput.network/), a blo
 
 [Adam Belay](https://www.eecs.mit.edu/people/adam-belay/) and [Ryan Stutsman](https://rstutsman.github.io/) wrote the [original C++ store](https://github.com/thruputchain/hogd/tree/main/hogd/ramdb) that Thruput uses for account balances and smart contract state. Ryan and the Thruput team are building the standalone Rust version.
 
-In Thruput, a batch is a block of transactions. In an inventory service, it might be a shipment. While workers update thousands of stock counts, a report can read a snapshot that includes either the whole shipment or none of it.
+Thruput batches transactions by block. An inventory service could batch stock updates by shipment.
 
 [Examples and companion crates](https://github.com/thruputchain/ramdb#what-its-for) · [Benchmarks](https://github.com/thruputchain/ramdb/blob/main/docs/benchmarks.md) · [Crash testing](https://github.com/thruputchain/ramdb/blob/main/docs/testing.md)
 
