@@ -122,6 +122,12 @@ pub struct Config {
     /// Flush a write head's records to the WAL thread once it accumulates this many bytes
     /// (0 disables write-ahead and buffers up to the default chunk size or `sync()`).
     pub wal_write_ahead_bytes: usize,
+    /// On Linux, start disk writeback of WAL bytes written ahead of `sync()` once this many are
+    /// pending (`sync_file_range(SYNC_FILE_RANGE_WRITE)`), so the device transfer overlaps the
+    /// put phase. Applies to every chunk the WAL thread writes before the commit frame, including
+    /// the 256 KiB chunks sealed when `wal_write_ahead_bytes` is 0. Durability still comes from
+    /// the commit's `fdatasync`. No effect on other platforms. 0 disables.
+    pub wal_writeback_bytes: usize,
     /// Collect detailed per-phase timing breakdown in `SyncStats`.
     pub collect_sync_stats: bool,
     /// On macOS: `true` (default) uses `fcntl(F_FULLFSYNC)` for power-loss durability;
@@ -155,6 +161,7 @@ impl Default for Config {
             write_heads,
             wal_file_threshold: DEFAULT_WAL_FILE_THRESHOLD,
             wal_write_ahead_bytes: 16 * 1024,
+            wal_writeback_bytes: 1024 * 1024,
             collect_sync_stats: false,
             full_fsync: true,
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
@@ -851,6 +858,13 @@ impl<'db> Epoch<'db> {
         self.db.sync_and_snapshot()
     }
 
+    /// Waits until the WAL thread has written every chunk queued so far.
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn wait_for_wal_idle(&self) {
+        self.db.inner.wal.wait_for_idle();
+    }
+
     #[cfg(test)]
     pub(crate) fn is_wal_poisoned(&self) -> bool {
         self.db.inner.wal.check_poisoned().is_err()
@@ -1107,6 +1121,7 @@ impl Database {
             cfg.write_heads,
             cfg.wal_file_threshold,
             cfg.wal_write_ahead_bytes,
+            cfg.wal_writeback_bytes,
             cfg.collect_sync_stats,
             cfg.full_fsync,
             Some(wal_grew_cb),

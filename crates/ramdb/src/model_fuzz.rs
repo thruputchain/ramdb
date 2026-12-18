@@ -210,6 +210,9 @@ pub(crate) fn gen_swarm_config(seed: u64, rng: &mut Rng) -> SwarmConfig {
     let collect_sync_stats = rng.gen_bool();
     // Exercise `full_fsync: true` on a subset of seeds while keeping default runs fast on macOS.
     let full_fsync = (seed & 0xF) == 0xF;
+    // From seed bits, not `rng`, so existing seeds keep their draw sequence.
+    const WRITEBACK_CHOICES: [usize; 4] = [0, 1, 4096, 1024 * 1024];
+    let wal_writeback_bytes = WRITEBACK_CHOICES[((seed >> 4) & 3) as usize];
     let max_item_bytes = MAX_ITEM_CHOICES[rng.gen_range(MAX_ITEM_CHOICES.len())];
     let min_retained_lsn = if rng.gen_bool() { Some(0) } else { None };
     let recovery_threads = RECOVERY_THREAD_CHOICES[rng.gen_range(RECOVERY_THREAD_CHOICES.len())];
@@ -230,6 +233,7 @@ pub(crate) fn gen_swarm_config(seed: u64, rng: &mut Rng) -> SwarmConfig {
             write_heads,
             wal_file_threshold,
             wal_write_ahead_bytes,
+            wal_writeback_bytes,
             collect_sync_stats,
             full_fsync,
             max_item_bytes,
