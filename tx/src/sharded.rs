@@ -1,11 +1,13 @@
-//! Disaggregated sharded backend (`ShardedBackend`) backed by a `ramdb-shard` cluster
-//! and the TC durable redo log (`tc_log`).
+//! Disaggregated sharded backend (`ShardedBackend`) backed by a `ramdb-shard` cluster,
+//! the TC durable redo log (`tc_log`), and an optional pipelined async redo shipper +
+//! short-horizon MVCC overlay (`overlay`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
 use ramdb::TornTailReason;
 use ramdb::format::MAX_CHUNK_BYTES;
@@ -17,10 +19,15 @@ use ramdb_shard::{
     WriteOp as ShardWriteOp,
 };
 
-use crate::commit::{BatchExecution, PendingCommit, ReplySlot, TxDecision};
+use crate::commit::{BatchExecution, CommitQueue, PendingCommit, ReplySlot, TxDecision};
 use crate::conflict::ConflictTable;
 use crate::error::{Result, TxError};
+use crate::overlay::{OverlaySnapshot, TcOverlay};
 use crate::tc_log::TcLog;
+
+/// Default maximum in-flight epochs buffered between TC redo-log persistence and shard
+/// confirmation in pipelined async shipping mode.
+pub const DEFAULT_MAX_INFLIGHT_EPOCHS: usize = 64;
 
 /// Configuration for opening a disaggregated [`crate::TxEngine`] backed by a `ramdb-shard`
 /// cluster and a local TC durable redo log.
@@ -39,10 +46,30 @@ pub struct ShardedTxConfig {
     /// On macOS: `true` (default) uses `F_FULLFSYNC` (`File::sync_all`) for the TC redo log;
     /// `false` uses `fsync` (`File::sync_data`). On Linux, `fdatasync` is used for appends.
     pub full_fsync: bool,
+    /// Maximum epochs allowed to be TC-durable in the short-horizon MVCC overlay while awaiting
+    /// asynchronous shard confirmation (default `0`, synchronous shard-fenced mode).
+    ///
+    /// - `0` (default): wait synchronously for `Coordinator::commit_block` on every group-commit
+    ///   batch and serve all non-write-set reads via fenced shard `GetAtFenced` RPCs.
+    /// - `> 0` (for example [`DEFAULT_MAX_INFLIGHT_EPOCHS`]): enable Deuteronomy pipelined async
+    ///   redo shipping. Commits acknowledge once durable in the TC redo log, in-flight keys are
+    ///   served from the TC MVCC overlay, and a background thread ships epochs to all shards in
+    ///   LSN order.
+    ///
+    /// **Operational requirements for `max_inflight_epochs > 0`:**
+    /// 1. Single-TC exclusivity must be enforced above the TC redo log (for example via single-host
+    ///    `TC_LOCK`, an external lease, or a replicated TC log). Because async commits acknowledge
+    ///    on local `TcLog` sync and hot reads hit the TC overlay without contacting shards, a
+    ///    second TC that fences the shards using a different `tc_wal_dir` will not fence this TC
+    ///    until the background shipper observes `ErrorCode::Fenced`.
+    /// 2. Configure shard servers with `ring_capacity > max_inflight_epochs` so readers pinned at
+    ///    `dc_base` do not observe spurious [`TxError::SnapshotExpired`] while the pipeline drains.
+    pub max_inflight_epochs: usize,
 }
 
 impl ShardedTxConfig {
-    /// Build a [`ShardedTxConfig`] with sensible defaults for `cluster`.
+    /// Build a [`ShardedTxConfig`] with sensible defaults for `cluster` (synchronous shard-fenced
+    /// mode, `max_inflight_epochs = 0`).
     pub fn new(cluster: ClusterConfig) -> Self {
         Self {
             cluster,
@@ -50,6 +77,7 @@ impl ShardedTxConfig {
             read_pool_conns_per_shard: 32,
             tc_log_segment_bytes: 64 * 1024 * 1024,
             full_fsync: true,
+            max_inflight_epochs: 0,
         }
     }
 
@@ -82,24 +110,81 @@ impl ShardedTxConfig {
     }
 }
 
+struct ShipJob {
+    target_lsn: u64,
+    ops: Vec<ShardWriteOp>,
+}
+
+struct ShipQueue {
+    jobs: VecDeque<ShipJob>,
+    stop_and_drain: bool,
+}
+
+struct AsyncShipper {
+    queue: Arc<(Mutex<ShipQueue>, Condvar)>,
+    join: JoinHandle<()>,
+}
+
 pub(crate) struct ShardedState {
-    pub(crate) coordinator: Coordinator,
+    /// Owned inline when `max_inflight_epochs == 0` (sync mode); moved into the background
+    /// shipper thread by `start_shipper` when `max_inflight_epochs > 0`.
+    pub(crate) coordinator: Option<Coordinator>,
     pub(crate) tc_log: TcLog,
     pub(crate) conflict_table: ConflictTable,
     pub(crate) current_lsn: u64,
 }
 
 pub(crate) struct ShardedBackend {
-    /// Latest cluster-wide confirmed exclusive LSN visible to new transactions.
-    /// Published with `Release` only AFTER both TC redo log sync and `Coordinator::commit_block`
-    /// succeed.
-    pub(crate) confirmed_lsn: AtomicU64,
     pub(crate) num_shards: u32,
     pub(crate) partition: PartitionConfig,
+    pub(crate) max_inflight_epochs: usize,
+    pub(crate) overlay: Arc<TcOverlay>,
     pub(crate) read_pool: ShardReadPool,
     pub(crate) state: Mutex<ShardedState>,
+    shipper: OnceLock<AsyncShipper>,
     pub(crate) torn_tail_bytes_truncated: u64,
     pub(crate) torn_tail_reason: Option<TornTailReason>,
+}
+
+impl Drop for ShardedBackend {
+    fn drop(&mut self) {
+        if let Some(sh) = self.shipper.take() {
+            {
+                let (mu, cv) = &*sh.queue;
+                let mut q = mu.lock().unwrap_or_else(|e| e.into_inner());
+                q.stop_and_drain = true;
+                cv.notify_all();
+            }
+            let _ = sh.join.join();
+            // Run one final opportunistic TC redo-log GC up to the last shard-confirmed LSN.
+            let confirmed = self.overlay.dc_confirmed_lsn();
+            if let Ok(mut st) = self.state.lock()
+                && let Err(e) = st.tc_log.confirm_and_gc(confirmed)
+            {
+                log_tc_gc_error(&e);
+            }
+        }
+    }
+}
+
+/// Publish fail-stop poison from the background shipper into `commit_mu` and `poisoned` strictly
+/// BEFORE waking any backpressured leader waiting on `TcOverlay`, preserving the first poison
+/// reason recorded on the engine.
+fn poison_from_shipper(
+    commit_mu: &Mutex<CommitQueue>,
+    poisoned: &AtomicBool,
+    overlay: &TcOverlay,
+    reason: &str,
+) {
+    let msg = {
+        let mut q = commit_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if q.poisoned.is_none() {
+            q.poisoned = Some(reason.to_string());
+        }
+        poisoned.store(true, Ordering::Release);
+        q.poisoned.clone().unwrap()
+    };
+    overlay.mark_poisoned(&msg);
 }
 
 impl ShardedBackend {
@@ -111,6 +196,7 @@ impl ShardedBackend {
         sharded_cfg.validate()?;
         let num_shards = u32::try_from(sharded_cfg.cluster.endpoints.len()).unwrap();
         let partition = sharded_cfg.cluster.partition;
+        let max_inflight_epochs = sharded_cfg.max_inflight_epochs;
 
         let mut tc_log = TcLog::open(
             tc_wal_dir,
@@ -186,24 +272,141 @@ impl ShardedBackend {
         .map_err(|e| TxError::Storage(ramdb::Error::Io(e)))?;
 
         Ok(Self {
-            confirmed_lsn: AtomicU64::new(current_lsn),
             num_shards,
             partition,
+            max_inflight_epochs,
+            overlay: Arc::new(TcOverlay::new(current_lsn, max_inflight_epochs)),
             read_pool,
             state: Mutex::new(ShardedState {
-                coordinator,
+                coordinator: Some(coordinator),
                 tc_log,
                 conflict_table,
                 current_lsn,
             }),
+            shipper: OnceLock::new(),
             torn_tail_bytes_truncated,
             torn_tail_reason,
         })
     }
 
+    /// Launch the background redo shipper thread when `max_inflight_epochs > 0`.
+    /// Must be called once during `TxEngine::open_sharded` before returning the engine to callers.
+    pub(crate) fn start_shipper(
+        &self,
+        commit_mu: Arc<Mutex<CommitQueue>>,
+        poisoned: Arc<AtomicBool>,
+    ) -> Result<()> {
+        if self.max_inflight_epochs == 0 {
+            return Ok(());
+        }
+        let mut coordinator = self
+            .state
+            .lock()
+            .unwrap()
+            .coordinator
+            .take()
+            .expect("coordinator must be present before starting shipper");
+
+        let queue = Arc::new((
+            Mutex::new(ShipQueue {
+                jobs: VecDeque::new(),
+                stop_and_drain: false,
+            }),
+            Condvar::new(),
+        ));
+        let q_worker = Arc::clone(&queue);
+        let overlay = Arc::clone(&self.overlay);
+
+        let join = thread::Builder::new()
+            .name("ramdb-tx-ship".into())
+            .spawn(move || {
+                // RAII guard ensures any unexpected unwind poisons both the engine and the overlay
+                // (unblocking any backpressured commit leader) without holding an Arc<EngineInner>.
+                struct ShipperGuard {
+                    commit_mu: Arc<Mutex<CommitQueue>>,
+                    poisoned: Arc<AtomicBool>,
+                    overlay: Arc<TcOverlay>,
+                    disarmed: bool,
+                }
+                impl Drop for ShipperGuard {
+                    fn drop(&mut self) {
+                        if !self.disarmed {
+                            poison_from_shipper(
+                                &self.commit_mu,
+                                &self.poisoned,
+                                &self.overlay,
+                                "async redo shipper panicked",
+                            );
+                        }
+                    }
+                }
+                let mut guard = ShipperGuard {
+                    commit_mu: Arc::clone(&commit_mu),
+                    poisoned: Arc::clone(&poisoned),
+                    overlay: Arc::clone(&overlay),
+                    disarmed: false,
+                };
+
+                loop {
+                    let job = {
+                        let (mu, cv) = &*q_worker;
+                        let mut q = mu.lock().unwrap();
+                        loop {
+                            if let Some(j) = q.jobs.pop_front() {
+                                break Some(j);
+                            }
+                            if q.stop_and_drain {
+                                break None;
+                            }
+                            q = cv.wait(q).unwrap();
+                        }
+                    };
+                    let Some(job) = job else {
+                        break;
+                    };
+
+                    match coordinator.commit_block(&job.ops, false) {
+                        Ok(committed_lsn) => {
+                            assert_eq!(
+                                committed_lsn, job.target_lsn,
+                                "async shipper committed unexpected LSN"
+                            );
+                            overlay.confirm_dc_epoch(committed_lsn);
+                        }
+                        Err(e) => {
+                            let reason = format!(
+                                "async shard commit_block failed at LSN {}: {e}",
+                                job.target_lsn
+                            );
+                            poison_from_shipper(&commit_mu, &poisoned, &overlay, &reason);
+                            break;
+                        }
+                    }
+                }
+
+                guard.disarmed = true;
+            })
+            .map_err(|e| TxError::Storage(ramdb::Error::Io(e)))?;
+
+        self.shipper
+            .set(AsyncShipper { queue, join })
+            .ok()
+            .expect("async shipper already started");
+        Ok(())
+    }
+
     #[inline]
-    pub(crate) fn latest_lsn(&self) -> u64 {
-        self.confirmed_lsn.load(Ordering::Acquire)
+    pub(crate) fn snapshot(&self) -> Arc<OverlaySnapshot> {
+        self.overlay.snapshot()
+    }
+
+    #[inline]
+    pub(crate) fn lsns(&self) -> (u64, u64) {
+        self.overlay.lsns()
+    }
+
+    pub(crate) fn mark_poisoned(&self, reason: &str) {
+        self.overlay.mark_poisoned(reason);
     }
 
     /// Validate that a single transaction's write set fits within per-shard wire limits
@@ -239,6 +442,24 @@ impl ShardedBackend {
         batches_committed: &AtomicU64,
     ) -> BatchExecution {
         let mut st = self.state.lock().unwrap();
+
+        // In async shipping mode, apply backpressure BEFORE OCC validation so we fail fast if
+        // the background shipper poisoned the engine and never stamp ConflictTable on a blocked
+        // or failed batch.
+        if self.max_inflight_epochs > 0
+            && let Err(reason) = self.overlay.wait_for_inflight_room()
+        {
+            let replies = batch
+                .into_iter()
+                .map(|i| (i.reply, TxDecision::Committed))
+                .collect();
+            return BatchExecution::Fatal {
+                replies,
+                deferred: Vec::new(),
+                reason,
+                uncertain: false,
+            };
+        }
 
         let Some(target_lsn) = st.current_lsn.checked_add(1) else {
             let replies = batch
@@ -332,13 +553,29 @@ impl ShardedBackend {
             };
         }
 
-        let ops: Vec<ShardWriteOp> = coalesced
-            .into_iter()
-            .map(|(key, val)| match val {
-                Some(value) => ShardWriteOp::Put { key, value },
-                None => ShardWriteOp::Remove { key },
-            })
-            .collect();
+        let is_async = self.max_inflight_epochs > 0;
+        let (ops, overlay_writes) = if is_async {
+            let ops: Vec<ShardWriteOp> = coalesced
+                .iter()
+                .map(|(key, val)| match val {
+                    Some(value) => ShardWriteOp::Put {
+                        key: key.clone(),
+                        value: value.clone(),
+                    },
+                    None => ShardWriteOp::Remove { key: key.clone() },
+                })
+                .collect();
+            (ops, Some(coalesced))
+        } else {
+            let ops: Vec<ShardWriteOp> = coalesced
+                .into_iter()
+                .map(|(key, val)| match val {
+                    Some(value) => ShardWriteOp::Put { key, value },
+                    None => ShardWriteOp::Remove { key },
+                })
+                .collect();
+            (ops, None)
+        };
 
         // Step 1: Durably persist the deterministic epoch to the TC redo log BEFORE shipping to
         // any shard (zero-2PC durability point).
@@ -351,15 +588,46 @@ impl ShardedBackend {
             };
         }
 
-        // Step 2: Ship epoch to all N shards in 1 RTT + 1 local fsync per shard.
-        // Any error here leaves the epoch durable in TC redo log (replayed on next open_sharded),
-        // so validated callers receive CommitUnknown and the engine fail-stops.
-        match st.coordinator.commit_block(&ops, false) {
+        if let Some(overlay_writes) = overlay_writes {
+            // Step 2 (Async Deuteronomy path): install epoch into the short-horizon MVCC overlay
+            // BEFORE waking committed callers, enqueue async shard shipping, and GC TC redo log
+            // ONLY up to the last shard-confirmed LSN.
+            st.current_lsn = target_lsn;
+            self.overlay.publish_tc_epoch(target_lsn, overlay_writes);
+            {
+                let sh = self.shipper.get().expect("async shipper must be started");
+                let (mu, cv) = &*sh.queue;
+                let mut q = mu.lock().unwrap();
+                q.jobs.push_back(ShipJob { target_lsn, ops });
+                cv.notify_one();
+            }
+
+            let confirmed = self.overlay.dc_confirmed_lsn();
+            if let Err(e) = st.tc_log.confirm_and_gc(confirmed) {
+                log_tc_gc_error(&e);
+            }
+
+            tx_committed.fetch_add(validated_count, Ordering::Relaxed);
+            batches_committed.fetch_add(1, Ordering::Relaxed);
+
+            return BatchExecution::Success {
+                committed_lsn: Some(target_lsn),
+                replies,
+                deferred,
+            };
+        }
+
+        // Step 2 (Sync path): ship epoch to all N shards inline before waking callers.
+        match st
+            .coordinator
+            .as_mut()
+            .expect("sync mode owns coordinator inline")
+            .commit_block(&ops, false)
+        {
             Ok(committed_lsn) => {
                 debug_assert_eq!(committed_lsn, target_lsn);
                 st.current_lsn = committed_lsn;
-                // Publish confirmed_lsn BEFORE returning so woken callers strictly linearize.
-                self.confirmed_lsn.store(committed_lsn, Ordering::Release);
+                self.overlay.advance_sync_lsn(committed_lsn);
 
                 if let Err(e) = st.tc_log.confirm_and_gc(committed_lsn) {
                     log_tc_gc_error(&e);

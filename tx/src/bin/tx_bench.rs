@@ -22,6 +22,7 @@ struct Args {
     duration_secs: u64,
     accounts: usize,
     full_fsync: bool,
+    async_epochs: usize,
     dir: Option<PathBuf>,
 }
 
@@ -33,6 +34,7 @@ fn parse_args() -> Args {
         duration_secs: 3,
         accounts: 10_000,
         full_fsync: false,
+        async_epochs: 0,
         dir: None,
     };
     let mut it = std::env::args().skip(1);
@@ -53,6 +55,7 @@ fn parse_args() -> Args {
             "--secs" => args.duration_secs = it.next().unwrap().parse().unwrap(),
             "--accounts" => args.accounts = it.next().unwrap().parse().unwrap(),
             "--full-fsync" => args.full_fsync = true,
+            "--async-epochs" => args.async_epochs = it.next().unwrap().parse().unwrap(),
             "--dir" => args.dir = Some(PathBuf::from(it.next().unwrap())),
             other => {
                 eprintln!("unknown arg: {other}");
@@ -274,11 +277,12 @@ fn main() {
                     coordinator_epoch: 0,
                 };
                 init_shard(&sdir, meta, db_cfg.clone()).unwrap();
+                let ring_capacity = args.async_epochs.saturating_add(64).max(256);
                 let srv = ShardServer::start(
                     &sdir,
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                     db_cfg.clone(),
-                    256,
+                    ring_capacity,
                 )
                 .unwrap();
                 endpoints.push(srv.local_addr());
@@ -295,12 +299,18 @@ fn main() {
             let mut sharded_cfg = ShardedTxConfig::new(cluster_cfg);
             sharded_cfg.full_fsync = args.full_fsync;
             sharded_cfg.read_pool_conns_per_shard = args.threads.max(16);
+            sharded_cfg.max_inflight_epochs = args.async_epochs;
 
             let engine = TxEngine::open_sharded(dir.join("tc-wal"), sharded_cfg, tx_cfg).unwrap();
             seed_accounts(&engine, args.accounts);
             println!(
-                "tx_bench sharded ({} shards): threads={}, secs={}, accounts={}, full_fsync={}",
-                args.shards, args.threads, args.duration_secs, args.accounts, args.full_fsync
+                "tx_bench sharded ({} shards, async_epochs={}): threads={}, secs={}, accounts={}, full_fsync={}",
+                args.shards,
+                args.async_epochs,
+                args.threads,
+                args.duration_secs,
+                args.accounts,
+                args.full_fsync
             );
             run_workload("rw-disjoint", &engine, args.threads, dur, args.accounts, 0);
             run_workload("rw-hot-64", &engine, args.threads, dur, hot_accounts, 0);

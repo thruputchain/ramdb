@@ -867,6 +867,8 @@ fn sharded_mid_commit_shard_failure_returns_commit_unknown_and_replays_on_reopen
     let mut cluster = TestCluster::start("mid-commit-fail", 2, 64);
     let tc_dir = cluster.tc_dir();
 
+    // Default sync mode (`max_inflight_epochs = 0`) surfaces shard failure synchronously as
+    // `CommitUnknown` on the committing caller.
     {
         let engine =
             TxEngine::open_sharded(&tc_dir, cluster.sharded_tx_cfg(), TxConfig::default()).unwrap();
@@ -977,4 +979,325 @@ fn sharded_get_many_splits_oversized_response_at_same_lsn() {
 
     drop(engine);
     srv.shutdown();
+}
+
+#[test]
+fn sharded_async_shipper_failure_poisons_and_replays_all_acked_epochs() {
+    let mut cluster = TestCluster::start("async-ship-fail", 2, 64);
+    let tc_dir = cluster.tc_dir();
+
+    let mut acked_lsns = Vec::new();
+    {
+        let mut scfg = cluster.sharded_tx_cfg();
+        // Single in-flight slot forces the second post-failure commit into wait_for_inflight_room()
+        // until the async shipper poisons the engine.
+        scfg.max_inflight_epochs = 1;
+        let engine = TxEngine::open_sharded(&tc_dir, scfg, TxConfig::default()).unwrap();
+        engine.transact(|tx| tx.put(b"seed", b"v0")).unwrap();
+        // Wait for LSN 1 to confirm on both shards AND evict from the TC overlay before killing shard 1.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while engine.stats().dc_confirmed_lsn < 1 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.stats().dc_confirmed_lsn, 1);
+        assert_eq!(cluster.probe_lsns(), vec![1, 1]);
+
+        // Shut down shard 1 so subsequent TC-acked epochs cannot be shipped to shards.
+        if let Some(s) = cluster.servers[1].take() {
+            s.shutdown();
+        }
+
+        // Submit commits: any commit that returns Ok(lsn) is durably in TcLog and MUST survive
+        // recovery, while the async shipper failure must poison the engine promptly.
+        for i in 1..=8u64 {
+            let mut tx = match engine.begin() {
+                Ok(tx) => tx,
+                Err(TxError::EnginePoisoned(_)) => break,
+                Err(other) => panic!("unexpected begin error: {other:?}"),
+            };
+            let k = format!("acked-{i}");
+            let v = format!("val-{i}");
+            tx.put(k.as_bytes(), v.as_bytes()).unwrap();
+            match tx.commit() {
+                Ok(lsn) => acked_lsns.push((lsn, k, v)),
+                Err(TxError::EnginePoisoned(_)) => break,
+                Err(other) => panic!("unexpected commit error: {other:?}"),
+            }
+            if engine.stats().poisoned {
+                break;
+            }
+        }
+        assert!(
+            !acked_lsns.is_empty(),
+            "expected at least one TC-acked epoch before async shipper poisoned engine"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !engine.stats().poisoned && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            engine.stats().poisoned,
+            "async shipper failure must poison engine"
+        );
+        assert!(matches!(engine.begin(), Err(TxError::EnginePoisoned(_))));
+    }
+
+    // Restart both shards and reopen: every TC-acked epoch MUST replay cleanly to both shards.
+    cluster.restart_all();
+    let recovered =
+        TxEngine::open_sharded(&tc_dir, cluster.sharded_tx_cfg(), TxConfig::default()).unwrap();
+    let last_acked = acked_lsns.last().unwrap().0;
+    assert_eq!(recovered.stats().current_lsn, last_acked);
+    assert_eq!(cluster.probe_lsns(), vec![last_acked, last_acked]);
+
+    let mut ro = recovered.begin().unwrap();
+    assert_eq!(ro.get(b"seed").unwrap(), Some(b"v0".to_vec()));
+    for (_, k, v) in acked_lsns {
+        assert_eq!(ro.get(k.as_bytes()).unwrap(), Some(v.into_bytes()));
+    }
+    ro.commit().unwrap();
+}
+
+#[test]
+fn sharded_async_tombstone_and_pinned_overlay_with_explicit_snapshot_expired() {
+    let cluster = TestCluster::start("async-overlay-exp", 2, 2);
+    let mut scfg = cluster.sharded_tx_cfg();
+    scfg.max_inflight_epochs = 16;
+    let engine = TxEngine::open_sharded(cluster.tc_dir(), scfg, TxConfig::default()).unwrap();
+
+    // Seed two keys at LSN 1 and wait for the TC overlay to observe dc_confirmed_lsn == 1
+    // (guaranteeing `unchanged` has been evicted from the TC overlay and lives only in DC).
+    engine
+        .transact(|tx| {
+            tx.put(b"unchanged", b"base")?;
+            tx.put(b"to-delete", b"alive")
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while engine.stats().dc_confirmed_lsn < 1 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.stats().dc_confirmed_lsn, 1);
+
+    // Delete `to-delete` and immediately verify get / get_with / get_many all observe the
+    // tombstone (even while still in the TC overlay before shard shipping finishes).
+    engine.transact(|tx| tx.remove(b"to-delete")).unwrap();
+    {
+        let mut ro = engine.begin().unwrap();
+        assert_eq!(ro.get(b"to-delete").unwrap(), None);
+        assert!(!ro.get_with(b"to-delete", |v| v.is_some()).unwrap());
+        assert_eq!(
+            ro.get_many(&[b"unchanged", b"to-delete"]).unwrap(),
+            vec![Some(b"base".to_vec()), None]
+        );
+        ro.commit().unwrap();
+    }
+
+    // Pin a long-lived reader at LSN 2, then advance 6 commits and wait for dc_confirmed_lsn to
+    // catch up so the shard ReadView ring (capacity 2) evicts the pinned dc_base.
+    let mut pinned = engine.begin().unwrap();
+    for i in 0..6u64 {
+        engine
+            .transact(|tx| tx.put(format!("churn-{i}").as_bytes(), b"x"))
+            .unwrap();
+    }
+    let target = engine.stats().current_lsn;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while engine.stats().dc_confirmed_lsn < target && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(engine.stats().dc_confirmed_lsn, target);
+
+    // Unchanged key absent from pinned's overlay MUST fail explicitly with SnapshotExpired
+    // (never silently advancing to a newer shard ReadView).
+    assert!(matches!(
+        pinned.get(b"unchanged"),
+        Err(TxError::SnapshotExpired)
+    ));
+    assert!(matches!(pinned.commit(), Err(TxError::TxPoisoned)));
+}
+
+#[test]
+fn sharded_async_lagged_tc_log_gc_preserves_unshipped_segments_across_reopen() {
+    let mut cluster = TestCluster::start("async-lagged-gc", 2, 64);
+    let tc_dir = cluster.tc_dir();
+    let payload = vec![b'z'; 5 * 1024];
+
+    {
+        let mut scfg = cluster.sharded_tx_cfg();
+        scfg.max_inflight_epochs = 16;
+        scfg.tc_log_segment_bytes = 4096;
+        let engine = TxEngine::open_sharded(&tc_dir, scfg, TxConfig::default()).unwrap();
+
+        // Commit LSN 1 and wait for shard confirmation + overlay eviction.
+        engine.transact(|tx| tx.put(b"seed", b"v0")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while engine.stats().dc_confirmed_lsn < 1 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.stats().dc_confirmed_lsn, 1);
+
+        // Shut down shard 1 so no further epochs can be confirmed on shards.
+        if let Some(s) = cluster.servers[1].take() {
+            s.shutdown();
+        }
+
+        // Commit a 5 KiB epoch (LSN 2), which exceeds tc_log_segment_bytes=4096 and forces
+        // 0.tlog to roll over to a new segment. Because dc_confirmed_lsn is still 1,
+        // confirm_and_gc(1) MUST keep 0.tlog on disk (both inline and on Drop).
+        let mut tx = engine.begin().unwrap();
+        tx.put(b"big-unshipped", &payload).unwrap();
+        let lsn2 = tx.commit().unwrap();
+        assert_eq!(lsn2, 2);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !engine.stats().poisoned && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.stats().poisoned);
+        assert_eq!(engine.stats().dc_confirmed_lsn, 1);
+    }
+
+    // Even after clean Drop + final opportunistic GC, 0.tlog (containing unshipped LSN 2)
+    // must still exist on disk.
+    assert!(
+        tc_dir.join("0.tlog").exists(),
+        "0.tlog containing unshipped LSN 2 must not be GC'd before shard confirmation"
+    );
+
+    // Restart both shards and reopen: LSN 2 must replay cleanly from the preserved 0.tlog,
+    // and once both shards confirm LSN 2, startup GC can reclaim 0.tlog.
+    cluster.restart_all();
+    let mut scfg = cluster.sharded_tx_cfg();
+    scfg.tc_log_segment_bytes = 4096;
+    let recovered = TxEngine::open_sharded(&tc_dir, scfg, TxConfig::default()).unwrap();
+    assert_eq!(recovered.stats().current_lsn, 2);
+    assert_eq!(recovered.stats().dc_confirmed_lsn, 2);
+    assert_eq!(cluster.probe_lsns(), vec![2, 2]);
+
+    let mut ro = recovered.begin().unwrap();
+    assert_eq!(ro.get(b"seed").unwrap(), Some(b"v0".to_vec()));
+    assert_eq!(ro.get(b"big-unshipped").unwrap(), Some(payload));
+    ro.commit().unwrap();
+}
+
+#[test]
+fn sharded_async_backpressure_conservation_and_linearizability() {
+    let cluster = TestCluster::start("async-backpressure", 4, 256);
+    let mut scfg = cluster.sharded_tx_cfg();
+    // Tiny in-flight cap forces repeated leader backpressure + shipper wakeups.
+    scfg.max_inflight_epochs = 2;
+    let tx_cfg = TxConfig {
+        conflict_table_slots: 128,
+        max_retries: 256,
+        ..TxConfig::default()
+    };
+    let engine = TxEngine::open_sharded(cluster.tc_dir(), scfg, tx_cfg).unwrap();
+
+    const ACCOUNTS: usize = 16;
+    const INITIAL_BAL: u64 = 1_000;
+    const EXPECTED_TOTAL: u64 = ACCOUNTS as u64 * INITIAL_BAL;
+
+    engine
+        .transact(|tx| {
+            for i in 0..ACCOUNTS {
+                let k = format!("acct-{i:02}");
+                tx.put(k.as_bytes(), &encode_u64(INITIAL_BAL))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let audits = Arc::new(AtomicU64::new(0));
+    let mut auditor_handles = Vec::new();
+    for _ in 0..2 {
+        let eng = engine.clone();
+        let done_flag = Arc::clone(&done);
+        let audit_cnt = Arc::clone(&audits);
+        auditor_handles.push(thread::spawn(move || {
+            let keys: Vec<Vec<u8>> = (0..ACCOUNTS)
+                .map(|i| format!("acct-{i:02}").into_bytes())
+                .collect();
+            let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            while !done_flag.load(Ordering::Relaxed) {
+                let mut tx = eng.begin().unwrap();
+                match tx.get_many(&key_refs) {
+                    Ok(vals) => {
+                        let sum: u64 = vals.iter().map(|v| decode_u64(v.as_ref().unwrap())).sum();
+                        assert_eq!(sum, EXPECTED_TOTAL, "async overlay conservation violated");
+                        tx.commit().unwrap();
+                        audit_cnt.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(TxError::SnapshotExpired) => continue,
+                    Err(e) => panic!("unexpected async auditor error: {e:?}"),
+                }
+            }
+        }));
+    }
+
+    const WORKERS: usize = 8;
+    const TRANSFERS: usize = 60;
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let mut workers = Vec::with_capacity(WORKERS);
+    for tid in 0..WORKERS {
+        let eng = engine.clone();
+        let bar = Arc::clone(&barrier);
+        workers.push(thread::spawn(move || {
+            bar.wait();
+            let mut rng = (tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for _ in 0..TRANSFERS {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let from = (rng as usize) % ACCOUNTS;
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let mut to = (rng as usize) % ACCOUNTS;
+                if to == from {
+                    to = (to + 1) % ACCOUNTS;
+                }
+                let amt = ((rng >> 32) % 25) + 1;
+                let fk = format!("acct-{from:02}");
+                let tk = format!("acct-{to:02}");
+                eng.transact(|tx| {
+                    let vals = tx.get_many(&[fk.as_bytes(), tk.as_bytes()])?;
+                    let fb = decode_u64(vals[0].as_ref().unwrap());
+                    let tb = decode_u64(vals[1].as_ref().unwrap());
+                    if fb >= amt {
+                        tx.put(fk.as_bytes(), &encode_u64(fb - amt))?;
+                        tx.put(tk.as_bytes(), &encode_u64(tb + amt))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }));
+    }
+
+    for w in workers {
+        w.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    for a in auditor_handles {
+        a.join().unwrap();
+    }
+
+    assert!(audits.load(Ordering::Relaxed) > 0);
+    let expected_lsn = engine.stats().current_lsn;
+    // Clean drop drains the async shipper so all 4 shards reach expected_lsn.
+    drop(engine);
+    assert_eq!(cluster.probe_lsns(), vec![expected_lsn; 4]);
+
+    let reopened = TxEngine::open_sharded(
+        cluster.tc_dir(),
+        cluster.sharded_tx_cfg(),
+        TxConfig::default(),
+    )
+    .unwrap();
+    let mut ro = reopened.begin().unwrap();
+    let mut sum = 0u64;
+    for i in 0..ACCOUNTS {
+        let k = format!("acct-{i:02}");
+        sum += decode_u64(&ro.get(k.as_bytes()).unwrap().unwrap());
+    }
+    assert_eq!(sum, EXPECTED_TOTAL);
 }

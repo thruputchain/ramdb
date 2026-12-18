@@ -18,6 +18,7 @@ mod commit;
 mod conflict;
 mod error;
 mod local;
+mod overlay;
 mod sharded;
 mod tc_log;
 
@@ -41,10 +42,11 @@ use crate::commit::{
 };
 use crate::conflict::ConflictTable;
 use crate::local::{CachePadded, LocalBackend};
+use crate::overlay::OverlaySnapshot;
 use crate::sharded::ShardedBackend;
 
 pub use crate::error::{Result, TxError};
-pub use crate::sharded::ShardedTxConfig;
+pub use crate::sharded::{DEFAULT_MAX_INFLIGHT_EPOCHS, ShardedTxConfig};
 
 /// Configuration for [`TxEngine`].
 #[derive(Clone, Debug)]
@@ -106,6 +108,10 @@ impl TxConfig {
 pub struct TxStats {
     /// Current durable exclusive LSN visible to new transactions.
     pub current_lsn: u64,
+    /// Highest exclusive LSN durably confirmed across all storage shards (equals `current_lsn` in
+    /// local mode and in synchronous sharded mode; lags `current_lsn` by at most
+    /// `max_inflight_epochs` during pipelined async shipping).
+    pub dc_confirmed_lsn: u64,
     /// Total read-write transactions durably committed since open.
     pub tx_committed: u64,
     /// Total read-only transactions committed via the zero-fsync fast path since open.
@@ -132,7 +138,7 @@ enum Backend {
 
 enum TxSnapshot {
     Local(Arc<ReadView>),
-    Sharded(u64),
+    Sharded(Arc<OverlaySnapshot>),
 }
 
 struct EngineInner {
@@ -142,13 +148,13 @@ struct EngineInner {
     torn_tail_bytes_truncated: u64,
     torn_tail_reason: Option<TornTailReason>,
     /// Mirrors `commit_mu.poisoned.is_some()` for lock-free `begin()` checks.
-    poisoned: AtomicBool,
+    poisoned: Arc<AtomicBool>,
     /// Lock hierarchy (outer -> inner; locks on separate branches are never nested):
-    /// - `backend` -> `latest_view`
-    /// - `backend` -> `inflight_snap` -> `snapshot_state`
-    /// - `commit_mu` (leaf lock; never nested with `backend`, `latest_view`, or `ReplySlot.mu`)
+    /// - Local: `backend.state` -> `latest_view`; `backend.state` -> `inflight_snap` -> `snapshot_state`
+    /// - Sharded: `backend.state` -> `overlay.mu` -> `overlay.latest`; `backend.state` -> `shipper.queue`
+    /// - `commit_mu` (never nested with backend locks, `overlay.mu`, or `ReplySlot.mu`)
     /// - `ReplySlot.mu` (leaf lock)
-    commit_mu: Mutex<CommitQueue>,
+    commit_mu: Arc<Mutex<CommitQueue>>,
     backend: Backend,
     tx_committed: AtomicU64,
     tx_read_only_committed: CachePadded<AtomicU64>,
@@ -214,14 +220,21 @@ impl EngineInner {
         (msg, stranded)
     }
 
-    /// Record fail-stop poison observed on a non-leader read path (for example `ReadAtError::Fenced`)
-    /// without disturbing an active leader's ownership of `leader_active`.
+    /// Record fail-stop poison observed on a non-leader path (such as `ReadAtError::Fenced`)
+    /// without disturbing an active leader's ownership of `leader_active`, preserving the first
+    /// poison reason recorded on the engine.
     fn poison_from_reader(&self, reason: &str) {
-        let mut q = self.commit_mu.lock().unwrap_or_else(|e| e.into_inner());
-        if q.poisoned.is_none() {
-            q.poisoned = Some(reason.to_string());
+        let msg = {
+            let mut q = self.commit_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if q.poisoned.is_none() {
+                q.poisoned = Some(reason.to_string());
+            }
+            self.poisoned.store(true, Ordering::Release);
+            q.poisoned.clone().unwrap()
+        };
+        if let Backend::Sharded(ref sharded) = self.backend {
+            sharded.mark_poisoned(&msg);
         }
-        self.poisoned.store(true, Ordering::Release);
     }
 
     fn map_sharded_read_err(&self, err: ReadAtError) -> TxError {
@@ -467,13 +480,13 @@ impl TxEngine {
             key_hasher: RandomState::new(),
             torn_tail_bytes_truncated: db_stats.torn_tail_bytes_truncated,
             torn_tail_reason: db_stats.torn_tail_reason,
-            poisoned: AtomicBool::new(false),
-            commit_mu: Mutex::new(CommitQueue {
+            poisoned: Arc::new(AtomicBool::new(false)),
+            commit_mu: Arc::new(Mutex::new(CommitQueue {
                 leader_active: false,
                 in_flight_followers: 0,
                 pending: VecDeque::new(),
                 poisoned: None,
-            }),
+            })),
             backend: Backend::Local(LocalBackend::new(
                 db,
                 current_lsn,
@@ -497,6 +510,12 @@ impl TxEngine {
     /// Recovery fences all shards, checks TC redo log bounds strictly before any shard is
     /// truncated, and deterministically replays any epochs logged in `tc_wal_dir` beyond the
     /// cluster's common LSN before accepting new transactions.
+    ///
+    /// By default (`ShardedTxConfig::max_inflight_epochs == 0`), commits wait synchronously for
+    /// shard confirmation and reads are shard-fenced. Setting `max_inflight_epochs > 0` enables
+    /// pipelined async redo shipping + short-horizon TC MVCC overlay; see
+    /// [`ShardedTxConfig::max_inflight_epochs`] for single-TC exclusivity and shard ring sizing
+    /// requirements.
     pub fn open_sharded(
         tc_wal_dir: impl AsRef<Path>,
         sharded_cfg: ShardedTxConfig,
@@ -509,19 +528,23 @@ impl TxEngine {
         let torn_tail_bytes_truncated = backend.torn_tail_bytes_truncated;
         let torn_tail_reason = backend.torn_tail_reason;
 
+        let commit_mu = Arc::new(Mutex::new(CommitQueue {
+            leader_active: false,
+            in_flight_followers: 0,
+            pending: VecDeque::new(),
+            poisoned: None,
+        }));
+        let poisoned = Arc::new(AtomicBool::new(false));
+        backend.start_shipper(Arc::clone(&commit_mu), Arc::clone(&poisoned))?;
+
         let inner = Arc::new(EngineInner {
             cfg: tx_cfg,
             max_item_bytes,
             key_hasher: RandomState::new(),
             torn_tail_bytes_truncated,
             torn_tail_reason,
-            poisoned: AtomicBool::new(false),
-            commit_mu: Mutex::new(CommitQueue {
-                leader_active: false,
-                in_flight_followers: 0,
-                pending: VecDeque::new(),
-                poisoned: None,
-            }),
+            poisoned,
+            commit_mu,
             backend: Backend::Sharded(backend),
             tx_committed: AtomicU64::new(0),
             tx_read_only_committed: CachePadded(AtomicU64::new(0)),
@@ -534,11 +557,17 @@ impl TxEngine {
     }
 
     /// Begin a new strictly serializable transaction pinned at the latest durably committed LSN.
+    ///
+    /// In disaggregated sharded mode with async shipping, atomically pins `(read_ts, dc_base)`
+    /// together with the short-horizon MVCC overlay covering `(dc_base, read_ts]`. Read-only
+    /// transactions have zero OCC conflicts, but keys absent from the overlay are served from
+    /// shard `ReadView`s at `dc_base` and return [`TxError::SnapshotExpired`] if the shard ring
+    /// evicts `dc_base` while the transaction stays open.
     pub fn begin(&self) -> Result<Tx> {
         self.inner.check_not_poisoned()?;
         let snapshot = match self.inner.backend {
             Backend::Local(ref local) => TxSnapshot::Local(local.snapshot_view()),
-            Backend::Sharded(ref sharded) => TxSnapshot::Sharded(sharded.latest_lsn()),
+            Backend::Sharded(ref sharded) => TxSnapshot::Sharded(sharded.snapshot()),
         };
         Ok(Tx {
             engine: Arc::clone(&self.inner),
@@ -594,13 +623,20 @@ impl TxEngine {
 
     /// Return a point-in-time snapshot of transaction engine statistics.
     pub fn stats(&self) -> TxStats {
-        let (current_lsn, last_snapshot_error) = match self.inner.backend {
-            Backend::Local(ref local) => (local.latest_lsn(), local.last_snapshot_error()),
-            Backend::Sharded(ref sharded) => (sharded.latest_lsn(), None),
+        let (current_lsn, dc_confirmed_lsn, last_snapshot_error) = match self.inner.backend {
+            Backend::Local(ref local) => {
+                let lsn = local.latest_lsn();
+                (lsn, lsn, local.last_snapshot_error())
+            }
+            Backend::Sharded(ref sharded) => {
+                let (cur, dc) = sharded.lsns();
+                (cur, dc, None)
+            }
         };
         let poisoned = self.inner.poisoned.load(Ordering::Acquire);
         TxStats {
             current_lsn,
+            dc_confirmed_lsn,
             tx_committed: self.inner.tx_committed.load(Ordering::Relaxed),
             tx_read_only_committed: self.inner.tx_read_only_committed.0.load(Ordering::Relaxed),
             tx_conflicts: self.inner.tx_conflicts.load(Ordering::Relaxed),
@@ -638,7 +674,7 @@ impl Tx {
     pub fn read_lsn(&self) -> u64 {
         match self.snapshot {
             Some(TxSnapshot::Local(ref v)) => v.lsn(),
-            Some(TxSnapshot::Sharded(lsn)) => lsn,
+            Some(TxSnapshot::Sharded(ref snap)) => snap.read_ts,
             None => 0,
         }
     }
@@ -661,11 +697,14 @@ impl Tx {
         self.read_hashes.push(h);
         match self.snapshot.as_ref().unwrap() {
             TxSnapshot::Local(view) => Ok(view.get(key)),
-            TxSnapshot::Sharded(lsn) => {
+            TxSnapshot::Sharded(snap) => {
+                if let Some(ov_entry) = snap.lookup(key) {
+                    return Ok(ov_entry.map(|s| s.to_vec()));
+                }
                 let Backend::Sharded(ref sharded) = self.engine.backend else {
                     unreachable!();
                 };
-                match sharded.get_at(*lsn, key) {
+                match sharded.get_at(snap.dc_base, key) {
                     Ok(v) => Ok(v),
                     Err(e) => {
                         self.poisoned = true;
@@ -702,11 +741,14 @@ impl Tx {
                     Ok(cb.take().unwrap()(None))
                 }
             }
-            TxSnapshot::Sharded(lsn) => {
+            TxSnapshot::Sharded(snap) => {
+                if let Some(ov_entry) = snap.lookup(key) {
+                    return Ok(f(ov_entry));
+                }
                 let Backend::Sharded(ref sharded) = self.engine.backend else {
                     unreachable!();
                 };
-                match sharded.get_at(*lsn, key) {
+                match sharded.get_at(snap.dc_base, key) {
                     Ok(val) => Ok(f(val.as_deref())),
                     Err(e) => {
                         self.poisoned = true;
@@ -719,8 +761,8 @@ impl Tx {
 
     /// Read multiple keys at this transaction's snapshot in order.
     ///
-    /// In sharded mode, all keys not satisfied from the local write set are fetched in a single
-    /// parallel cross-shard `GetAt` round trip.
+    /// In sharded mode, keys not satisfied from the local write set or short-horizon TC overlay
+    /// are fetched in a single pipelined cross-shard `GetAtFenced` round trip at `dc_base`.
     pub fn get_many(&mut self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
         if self.poisoned {
             return Err(TxError::TxPoisoned);
@@ -755,7 +797,7 @@ impl Tx {
                 }
                 Ok(out)
             }
-            TxSnapshot::Sharded(lsn) => {
+            TxSnapshot::Sharded(snap) => {
                 let Backend::Sharded(ref sharded) = self.engine.backend else {
                     unreachable!();
                 };
@@ -767,12 +809,16 @@ impl Tx {
                         out[idx] = entry.clone();
                     } else {
                         self.read_hashes.push(self.engine.hash_key(k));
-                        remote_indices.push(idx);
-                        remote_keys.push(k);
+                        if let Some(ov_entry) = snap.lookup(k) {
+                            out[idx] = ov_entry.map(|s| s.to_vec());
+                        } else {
+                            remote_indices.push(idx);
+                            remote_keys.push(k);
+                        }
                     }
                 }
                 if !remote_keys.is_empty() {
-                    let vals = match sharded.get_multi_at(*lsn, &remote_keys) {
+                    let vals = match sharded.get_multi_at(snap.dc_base, &remote_keys) {
                         Ok(v) => v,
                         Err(e) => {
                             self.poisoned = true;
