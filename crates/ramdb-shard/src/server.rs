@@ -249,7 +249,7 @@ impl ServerInner {
         })
     }
 
-    fn status_from(st: &WriterState) -> Result<ShardStatus, Response> {
+    fn status_from(&self, st: &WriterState) -> Result<ShardStatus, Response> {
         let Some(ref db) = st.db else {
             return Err(Response::Err {
                 code: ErrorCode::Unavailable,
@@ -262,6 +262,8 @@ impl ServerInner {
             current_lsn: s.current_lsn,
             oldest_recoverable_lsn: s.oldest_recoverable_lsn,
             max_snapshot_end_lsn: s.max_snapshot_end_lsn,
+            max_item_bytes: u32::try_from(self.db_cfg.max_item_bytes)
+                .expect("validated max_item_bytes fits in u32"),
         })
     }
 
@@ -326,7 +328,7 @@ impl ServerInner {
         match req {
             BorrowedRequest::Probe => {
                 let st = self.writer.lock().unwrap();
-                ServerReply::Response(match Self::status_from(&st) {
+                ServerReply::Response(match self.status_from(&st) {
                     Ok(status) => Response::ProbeOk(status),
                     Err(e) => e,
                 })
@@ -396,7 +398,7 @@ impl ServerInner {
                     .store(updated.coordinator_epoch, Ordering::Release);
                 self.active_session_id.store(session_id, Ordering::Release);
 
-                ServerReply::Response(match Self::status_from(&st) {
+                ServerReply::Response(match self.status_from(&st) {
                     Ok(status) => Response::HelloOk(status),
                     Err(e) => e,
                 })

@@ -209,10 +209,29 @@ impl ShardedBackend {
         let torn_tail_bytes_truncated = tc_log.torn_tail_bytes_truncated;
         let torn_tail_reason = tc_log.torn_tail_reason;
 
-        // Fence all N shards and verify TC-log recovery bounds strictly BEFORE any ahead shard
-        // is truncated and BEFORE any deferred TC log truncation is applied to disk.
-        let mut coordinator =
-            Coordinator::connect_and_recover_with_check(sharded_cfg.cluster.clone(), |statuses| {
+        // Check shard max_item_bytes BEFORE Hello (read-only Probe), then fence all N shards and
+        // verify TC-log recovery bounds strictly BEFORE any ahead shard is truncated and BEFORE
+        // any deferred TC log mutation is applied to disk.
+        let tc_max_item_bytes = sharded_cfg.max_item_bytes;
+        let mut invalid_arg: Option<String> = None;
+        let coord_res = Coordinator::connect_and_recover_with_hooks(
+            sharded_cfg.cluster.clone(),
+            |probed, _new_epoch| {
+                let min_shard_max = probed
+                    .iter()
+                    .map(|s| s.max_item_bytes as usize)
+                    .min()
+                    .unwrap_or(0);
+                if tc_max_item_bytes > min_shard_max {
+                    let msg = format!(
+                        "ShardedTxConfig::max_item_bytes ({tc_max_item_bytes}) exceeds minimum shard max_item_bytes ({min_shard_max})"
+                    );
+                    invalid_arg = Some(msg.clone());
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+                }
+                Ok(())
+            },
+            |statuses| {
                 let common_lsn = statuses.iter().map(|s| s.current_lsn).min().unwrap_or(0);
                 let max_lsn = statuses.iter().map(|s| s.current_lsn).max().unwrap_or(0);
                 if max_lsn > tc_wal_lsn {
@@ -232,8 +251,17 @@ impl ShardedBackend {
                     ));
                 }
                 Ok(())
-            })
-            .map_err(|e| TxError::Storage(ramdb::Error::Io(e)))?;
+            },
+        );
+        let mut coordinator = match coord_res {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(msg) = invalid_arg {
+                    return Err(TxError::InvalidArgument(msg));
+                }
+                return Err(TxError::Storage(ramdb::Error::Io(e)));
+            }
+        };
 
         // Apply any deferred TC log mutations and fsync recovered segments BEFORE shard replay.
         tc_log.finalize_after_fence()?;

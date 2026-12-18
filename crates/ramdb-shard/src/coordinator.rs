@@ -231,13 +231,31 @@ impl Coordinator {
     /// shards have been fenced with `Hello` and checked for height skew and rollback floor,
     /// and strictly BEFORE any ahead shard is truncated.
     ///
-    /// Returning `Err` from `pre_truncate` aborts recovery without modifying any shard.
+    /// Returning `Err` from `pre_truncate` aborts recovery before any `Truncate` RPC is sent
+    /// (`Hello` has already persisted the new coordinator epoch on each shard).
     pub fn connect_and_recover_with_check<F>(
         cfg: ClusterConfig,
         pre_truncate: F,
     ) -> io::Result<Self>
     where
         F: FnOnce(&[ShardStatus]) -> io::Result<()>,
+    {
+        Self::connect_and_recover_with_hooks(cfg, |_, _| Ok(()), pre_truncate)
+    }
+
+    /// Like [`Coordinator::connect_and_recover_with_check`], additionally invoking `pre_hello`
+    /// with `(probed_statuses, new_epoch)` after read-only `Probe` verification across all `N`
+    /// shards and strictly BEFORE sending `Hello(new_epoch)`.
+    ///
+    /// Returning `Err` from `pre_hello` aborts recovery without modifying any shard.
+    pub fn connect_and_recover_with_hooks<F1, F2>(
+        cfg: ClusterConfig,
+        pre_hello: F1,
+        pre_truncate: F2,
+    ) -> io::Result<Self>
+    where
+        F1: FnOnce(&[ShardStatus], u64) -> io::Result<()>,
+        F2: FnOnce(&[ShardStatus]) -> io::Result<()>,
     {
         let num_shards = u32::try_from(cfg.endpoints.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many shards"))?;
@@ -276,6 +294,7 @@ impl Coordinator {
             },
         );
 
+        let mut probed_statuses = Vec::with_capacity(conns.len());
         let mut max_epoch = 0u64;
         for (idx, res) in probed.into_iter().enumerate() {
             let st = res?;
@@ -297,6 +316,7 @@ impl Coordinator {
                 ));
             }
             max_epoch = max_epoch.max(st.meta.coordinator_epoch);
+            probed_statuses.push(st);
         }
 
         // Phase 2: Fence ALL N shards with `new_epoch = max_epoch + 1` in parallel.
@@ -305,6 +325,7 @@ impl Coordinator {
         let new_epoch = max_epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("coordinator_epoch overflow"))?;
+        pre_hello(&probed_statuses, new_epoch)?;
         let fenced = fanout_conns(&mut conns, vec![(); cfg.endpoints.len()], |conn, ()| {
             let req = Request::Hello {
                 cluster_id: cfg.cluster_id,

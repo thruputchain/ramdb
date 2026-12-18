@@ -1301,3 +1301,90 @@ fn sharded_async_backpressure_conservation_and_linearizability() {
     }
     assert_eq!(sum, EXPECTED_TOTAL);
 }
+
+#[test]
+fn sharded_open_rejects_tc_max_item_bytes_exceeding_shard_limit() {
+    let root = TempDir::new("max-item-mismatch");
+    let small_db_cfg = Config {
+        lock_shards: 16,
+        max_item_bytes: 4096,
+        full_fsync: false,
+        ..Config::default()
+    };
+    let part = PartitionConfig {
+        seed_k0: 7,
+        seed_k1: 11,
+        prefix_len: 0,
+    };
+    let mut servers = Vec::new();
+    let mut endpoints = Vec::new();
+    for sid in 0..2u32 {
+        let sdir = root.path().join(format!("shard-{sid}"));
+        init_shard(
+            &sdir,
+            ShardMeta {
+                cluster_id: 42,
+                shard_id: sid,
+                num_shards: 2,
+                topology_gen: 1,
+                partition: part,
+                coordinator_epoch: 0,
+            },
+            small_db_cfg.clone(),
+        )
+        .unwrap();
+        let srv = ShardServer::start(
+            &sdir,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            small_db_cfg.clone(),
+            16,
+        )
+        .unwrap();
+        endpoints.push(srv.local_addr());
+        servers.push(srv);
+    }
+
+    let cluster_cfg = ClusterConfig {
+        cluster_id: 42,
+        topology_gen: 1,
+        partition: part,
+        endpoints,
+        connect_timeout: Duration::from_secs(5),
+        io_timeout: Duration::from_secs(10),
+    };
+    let tc_dir = root.path().join("tc-wal");
+
+    // Default ShardedTxConfig has max_item_bytes = 65536 > shard's 4096: must fail with
+    // InvalidArgument before writing TC_META or any .tlog file and before fencing shards.
+    let mut bad_cfg = ShardedTxConfig::new(cluster_cfg.clone());
+    bad_cfg.full_fsync = false;
+    assert_eq!(bad_cfg.max_item_bytes, 65536);
+    let err = match TxEngine::open_sharded(&tc_dir, bad_cfg, TxConfig::default()) {
+        Ok(_) => panic!("expected open_sharded to reject oversized TC max_item_bytes"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, TxError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err:?}"
+    );
+    assert!(!tc_dir.join("TC_META").exists());
+    assert!(!tc_dir.join("0.tlog").exists());
+
+    // Opening with matching max_item_bytes succeeds and catches oversized writes at Tx::put.
+    let mut ok_cfg = ShardedTxConfig::new(cluster_cfg);
+    ok_cfg.max_item_bytes = 4096;
+    ok_cfg.full_fsync = false;
+    let engine = TxEngine::open_sharded(&tc_dir, ok_cfg, TxConfig::default()).unwrap();
+    let mut tx = engine.begin().unwrap();
+    assert!(matches!(
+        tx.put(b"k", &vec![b'x'; 5000]),
+        Err(TxError::LimitExceeded(_))
+    ));
+    drop(tx);
+    engine.transact(|tx| tx.put(b"k", b"fits")).unwrap();
+    drop(engine);
+
+    for srv in servers {
+        srv.shutdown();
+    }
+}

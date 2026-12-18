@@ -117,6 +117,8 @@ pub struct ShardStatus {
     pub current_lsn: u64,
     pub oldest_recoverable_lsn: u64,
     pub max_snapshot_end_lsn: u64,
+    /// Shard's configured `ramdb::Config::max_item_bytes` write ceiling.
+    pub max_item_bytes: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,6 +421,7 @@ fn push_status(dst: &mut Vec<u8>, st: &ShardStatus) {
     dst.extend_from_slice(&st.current_lsn.to_le_bytes());
     dst.extend_from_slice(&st.oldest_recoverable_lsn.to_le_bytes());
     dst.extend_from_slice(&st.max_snapshot_end_lsn.to_le_bytes());
+    dst.extend_from_slice(&st.max_item_bytes.to_le_bytes());
 }
 
 fn read_status(c: &mut Cursor<'_>) -> io::Result<ShardStatus> {
@@ -427,11 +430,13 @@ fn read_status(c: &mut Cursor<'_>) -> io::Result<ShardStatus> {
     let current_lsn = c.read_u64()?;
     let oldest_recoverable_lsn = c.read_u64()?;
     let max_snapshot_end_lsn = c.read_u64()?;
+    let max_item_bytes = c.read_u32()?;
     Ok(ShardStatus {
         meta,
         current_lsn,
         oldest_recoverable_lsn,
         max_snapshot_end_lsn,
+        max_item_bytes,
     })
 }
 
@@ -910,7 +915,7 @@ pub(crate) fn write_response_into<W: Write>(
     resp: &Response,
 ) -> io::Result<()> {
     let payload_len = match resp {
-        Response::ProbeOk(_) | Response::HelloOk(_) => 64 + 8 + 8 + 8,
+        Response::ProbeOk(_) | Response::HelloOk(_) => 64 + 8 + 8 + 8 + 4,
         Response::ApplyOk { .. } => 8,
         Response::TruncateOk { .. } => 16,
         Response::GetAtOk { values } => {
@@ -1074,6 +1079,7 @@ mod tests {
             current_lsn: 42,
             oldest_recoverable_lsn: 10,
             max_snapshot_end_lsn: 40,
+            max_item_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES as u32,
         }
     }
 

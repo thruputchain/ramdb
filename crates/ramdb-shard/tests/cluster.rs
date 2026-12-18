@@ -591,6 +591,7 @@ fn poisoned_connection_fails_fast_after_read_timeout() {
                     current_lsn: 1,
                     oldest_recoverable_lsn: 0,
                     max_snapshot_end_lsn: 0,
+                    max_item_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES as u32,
                 }),
                 Request::Hello {
                     coordinator_epoch, ..
@@ -604,6 +605,7 @@ fn poisoned_connection_fails_fast_after_read_timeout() {
                         current_lsn: 1,
                         oldest_recoverable_lsn: 0,
                         max_snapshot_end_lsn: 0,
+                        max_item_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES as u32,
                     })
                 }
                 Request::GetAt { .. } => {
