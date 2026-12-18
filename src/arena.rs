@@ -465,12 +465,15 @@ mod tests {
     #[test]
     fn segment_pool_concurrent_stress() {
         let pool = SegmentPool::new();
+        let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|s| {
             for t in 0..8usize {
                 let p = Arc::clone(&pool);
+                let b = &barrier;
                 s.spawn(move || {
-                    // Hold 32 segments per thread (256 total > MAX_WARM_SEGMENTS = 128) so
-                    // concurrent madvise_release, cold_chunks reuse, and chunk munmap all run.
+                    // Synchronize all 8 threads while each holds 32 segments (256 total >
+                    // MAX_WARM_SEGMENTS = 128) so concurrent madvise_release, cold_chunks
+                    // reuse, and chunk munmap deterministically run every round.
                     for round in 0..8usize {
                         let mut held = Vec::with_capacity(32);
                         for j in 0..32usize {
@@ -480,6 +483,7 @@ mod tests {
                             seg[4096] = marker.wrapping_add(1);
                             held.push((seg, marker));
                         }
+                        b.wait();
                         for (seg, marker) in &held {
                             assert_eq!(seg[0], *marker);
                             assert_eq!(seg[4096], marker.wrapping_add(1));
