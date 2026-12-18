@@ -22,6 +22,7 @@ use crate::os::{
 
 const DEFAULT_HEAD_CHUNK_CAP: usize = 256 * 1024;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+const SYNC_HISTORY: usize = 128;
 
 /// Timing and byte breakdown of a completed [`crate::Database::sync`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -115,7 +116,7 @@ struct QueueState {
     io_error: Option<StoredIoError>,
     synced_lsn: u64,
     writer_stats: SyncStats,
-    last_sync_stats: Option<SyncStats>,
+    recent_syncs: VecDeque<SyncStats>,
     #[cfg(test)]
     worker_busy: bool,
     #[cfg(test)]
@@ -324,7 +325,6 @@ impl WalWriter {
                 io_error: None,
                 synced_lsn: start_lsn,
                 writer_stats: SyncStats::default(),
-                last_sync_stats: None,
                 #[cfg(test)]
                 worker_busy: false,
                 #[cfg(test)]
@@ -333,6 +333,11 @@ impl WalWriter {
                 commit_waiters: 0,
                 #[cfg(test)]
                 space_waiters: 0,
+                recent_syncs: if collect_sync_stats {
+                    VecDeque::with_capacity(SYNC_HISTORY)
+                } else {
+                    VecDeque::new()
+                },
             }),
             worker_cv: Condvar::new(),
             commit_cv: Condvar::new(),
@@ -442,7 +447,20 @@ impl WalWriter {
     }
 
     pub fn last_sync_stats(&self) -> Option<SyncStats> {
-        self.shared.queue_mu.lock().unwrap().last_sync_stats
+        self.shared
+            .queue_mu
+            .lock()
+            .unwrap()
+            .recent_syncs
+            .back()
+            .copied()
+    }
+
+    pub fn recent_syncs(&self) -> Vec<SyncStats> {
+        let mut samples = Vec::with_capacity(SYNC_HISTORY);
+        let queue = self.shared.queue_mu.lock().unwrap();
+        samples.extend(queue.recent_syncs.iter().copied());
+        samples
     }
 
     #[inline]
@@ -603,7 +621,10 @@ impl WalWriter {
             stats.crc += crc_dur;
             stats.drain = drain_dur;
             stats.total = t_start.unwrap().elapsed();
-            st.last_sync_stats = Some(stats);
+            if st.recent_syncs.len() == SYNC_HISTORY {
+                st.recent_syncs.pop_front();
+            }
+            st.recent_syncs.push_back(stats);
         }
 
         Ok(target_lsn)

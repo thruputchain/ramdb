@@ -2099,10 +2099,13 @@ impl ShardedMap {
     }
 
     pub fn len(&self) -> usize {
+        self.shard_items().sum()
+    }
+
+    pub fn shard_items(&self) -> impl ExactSizeIterator<Item = usize> {
         self.shards
             .iter()
             .map(|s| s.live_len.load(Ordering::Relaxed))
-            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2422,14 +2425,23 @@ impl ShardedMap {
     }
 
     pub fn for_each_at_tagged(&self, view_lsn: u64, mut f: impl FnMut(&[u8], u8, &[u8])) {
+        for index in 0..self.shard_count() {
+            self.for_each_shard_at_tagged(index, view_lsn, &mut f);
+        }
+    }
+
+    pub fn for_each_shard_at_tagged(
+        &self,
+        index: usize,
+        view_lsn: u64,
+        mut f: impl FnMut(&[u8], u8, &[u8]),
+    ) {
         self.assert_not_in_callback();
-        for slot in &self.shards {
-            let table = slot.lock.read().unwrap();
-            #[cfg(debug_assertions)]
-            let _cb = self.enter_callback();
-            for (k, tag, v) in table.iter_at(view_lsn) {
-                f(k, tag, v);
-            }
+        let table = self.shards[index].lock.read().unwrap();
+        #[cfg(debug_assertions)]
+        let _cb = self.enter_callback();
+        for (k, tag, v) in table.iter_at(view_lsn) {
+            f(k, tag, v);
         }
     }
 
@@ -3034,10 +3046,9 @@ impl ShardedMap {
             .sum()
     }
 
-    /// Arena observability for tests:
+    /// Aggregate counters from independently sampled shards:
     /// `(checked_out_segments, mapped_chunks, total_live_bytes, total_used_bytes, relocated_bytes)`.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn arena_stats(&self) -> (usize, usize, usize, usize, u64) {
         let m = self.memory_stats();
         (

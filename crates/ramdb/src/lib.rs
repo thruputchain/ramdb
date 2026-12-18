@@ -83,14 +83,14 @@ pub(crate) mod wal;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use error::{Error, Result};
 pub use format::DEFAULT_MAX_ITEM_BYTES;
 pub use map::MemoryStats;
-pub use recovery::{TornTailReason, VerifyReport};
+pub use recovery::{SnapshotFile, TornTailReason, VerifyReport, WalFile};
 pub use snapshot::{SnapshotStats, SnapshotWriter};
 pub use wal::SyncStats;
 
@@ -232,6 +232,19 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Independent samples of the segment arenas, hash shards and database directory.
+#[derive(Debug)]
+pub struct StorageStats {
+    /// Memory use across shards and the shared pool.
+    pub memory: MemoryStats,
+    /// Live item counts in shard order, including pending writes.
+    pub shard_items: Vec<usize>,
+    /// Completed snapshot files in ascending end LSN order.
+    pub snapshots: Vec<SnapshotFile>,
+    /// WAL files in ascending start LSN order.
+    pub wals: Vec<WalFile>,
 }
 
 /// Snapshot of runtime statistics exposed by [`Database::stats`].
@@ -408,6 +421,41 @@ impl Inner {
         let mut st = mu.lock().unwrap();
         st.gc_requested = true;
         cv.notify_one();
+    }
+
+    fn stats(&self) -> DbStats {
+        let snapshot_in_progress = self.snapshot_running.load(Ordering::Acquire);
+        let (active_read_views, oldest_active_view_lsn) = self.tracker.stats();
+        let (max_snapshot_end_lsn, min_retained_lsn) = {
+            let r = self.retention.lock().unwrap();
+            (r.max_snapshot_end_lsn, r.min_retained_lsn)
+        };
+        let (snapshot_failures, last_snapshot_error) = {
+            let st = self
+                .snapshot_failure_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (st.failures, st.last_error.clone())
+        };
+        DbStats {
+            items: self.map.len(),
+            current_lsn: self.tracker.committed_lsn(),
+            max_snapshot_end_lsn,
+            oldest_recoverable_lsn: self.oldest_recoverable_lsn.load(Ordering::Relaxed),
+            min_retained_lsn,
+            wal_bytes_written: self.wal.bytes_out(),
+            wal_bytes_queued: self.wal.bytes_queued(),
+            snapshot_bytes_written: self.snap_bytes_out.load(Ordering::Relaxed),
+            wal_writeback_errors: self.wal.writeback_errors(),
+            snapshot_in_progress,
+            snapshot_failures,
+            last_snapshot_error,
+            active_read_views,
+            oldest_active_view_lsn,
+            retained_old_versions: self.map.retained_old_versions(),
+            torn_tail_bytes_truncated: self.torn_tail_bytes_truncated,
+            torn_tail_reason: self.torn_tail_reason,
+        }
     }
 
     fn request_cleanup(&self) {
@@ -770,6 +818,21 @@ impl ReadView {
     pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
         self.map.for_each_at_tagged(self.view_lsn, f);
     }
+
+    /// Number of disjoint partitions covering all records in this view.
+    pub fn scan_partition_count(&self) -> usize {
+        self.map.shard_count()
+    }
+
+    /// Visit one partition at this view's committed LSN, in unspecified order.
+    /// The callback runs under a shard read lock and must not re-enter the database.
+    ///
+    /// # Panics
+    /// Panics if `partition >= self.scan_partition_count()`.
+    pub fn scan_partition_tagged(&self, partition: usize, f: impl FnMut(&[u8], u8, &[u8])) {
+        self.map
+            .for_each_shard_at_tagged(partition, self.view_lsn, f);
+    }
 }
 
 /// Cloneable, thread-safe read handle (`Send + Sync`) usable concurrently with writes and `sync()`.
@@ -779,15 +842,62 @@ impl ReadView {
 /// **durable committed** state without touching any global mutex. For multi-key atomic
 /// consistency across calls, pin a [`ReadView`] via [`Reader::snapshot`].
 ///
-/// Holds only references to the in-memory map and version tracker (not `WalWriter` or `LOCK`),
-/// so a surviving `Reader` never delays WAL shutdown or `LOCK` release when `Database` is dropped.
+/// Only the map and version tracker stay alive after the database closes.
+/// A surviving reader does not delay WAL shutdown or directory lock release.
 #[derive(Clone)]
 pub struct Reader {
     map: Arc<ShardedMap>,
     tracker: Arc<VersionTracker>,
+    database: Weak<Inner>,
 }
 
 impl Reader {
+    /// Return up to 128 published syncs in commit order since open.
+    /// Returns `None` after close or when [`Config::collect_sync_stats`] is disabled.
+    pub fn recent_syncs(&self) -> Option<Vec<SyncStats>> {
+        let inner = self.open_database()?;
+        if !inner.cfg.collect_sync_stats {
+            return None;
+        }
+        let mut samples = inner.wal.recent_syncs();
+        let committed = self.tracker.committed_lsn();
+        samples.retain(|s| s.lsn <= committed);
+        Some(samples)
+    }
+
+    fn open_database(&self) -> Option<Arc<Inner>> {
+        let inner = self.database.upgrade()?;
+        if inner.bg_wakeup.0.lock().unwrap().stop {
+            return None;
+        }
+        Some(inner)
+    }
+
+    /// Sample each shard under a short read lock and list file metadata.
+    /// Returns `None` after close. Concurrent file cleanup can cause an I/O error.
+    pub fn storage_stats(&self) -> Result<Option<StorageStats>> {
+        let Some(inner) = self.open_database() else {
+            return Ok(None);
+        };
+        let (snapshots, wals) = recovery::list_db_files(&inner.dir)?;
+        let memory = self.map.memory_stats();
+        if inner.bg_wakeup.0.lock().unwrap().stop {
+            return Ok(None);
+        }
+        Ok(Some(StorageStats {
+            memory,
+            shard_items: self.map.shard_items().collect(),
+            snapshots,
+            wals,
+        }))
+    }
+
+    /// Sample runtime counters while the database is open. Fields can change independently.
+    /// As with [`Database::stats`], the item count includes pending writes.
+    pub fn stats(&self) -> Option<DbStats> {
+        Some(self.open_database()?.stats())
+    }
+
     /// Pin a consistent multi-key [`ReadView`] at the current committed LSN.
     pub fn snapshot(&self) -> ReadView {
         let view_lsn = self.tracker.pin_view();
@@ -1317,6 +1427,7 @@ impl Database {
         Reader {
             map: Arc::clone(&self.inner.map),
             tracker: Arc::clone(&self.inner.tracker),
+            database: Arc::downgrade(&self.inner),
         }
     }
 
@@ -1861,39 +1972,7 @@ impl Database {
 
     /// Return a point-in-time snapshot of runtime metrics.
     pub fn stats(&self) -> DbStats {
-        let snapshot_in_progress = self.inner.snapshot_running.load(Ordering::Acquire);
-        let (active_read_views, oldest_active_view_lsn) = self.inner.tracker.stats();
-        let (max_snapshot_end_lsn, min_retained_lsn) = {
-            let r = self.inner.retention.lock().unwrap();
-            (r.max_snapshot_end_lsn, r.min_retained_lsn)
-        };
-        let (snapshot_failures, last_snapshot_error) = {
-            let st = self
-                .inner
-                .snapshot_failure_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (st.failures, st.last_error.clone())
-        };
-        DbStats {
-            items: self.inner.map.len(),
-            current_lsn: self.inner.wal.current_lsn(),
-            max_snapshot_end_lsn,
-            oldest_recoverable_lsn: self.inner.oldest_recoverable_lsn.load(Ordering::Relaxed),
-            min_retained_lsn,
-            wal_bytes_written: self.inner.wal.bytes_out(),
-            wal_bytes_queued: self.inner.wal.bytes_queued(),
-            wal_writeback_errors: self.inner.wal.writeback_errors(),
-            snapshot_bytes_written: self.inner.snap_bytes_out.load(Ordering::Relaxed),
-            snapshot_in_progress,
-            snapshot_failures,
-            last_snapshot_error,
-            active_read_views,
-            oldest_active_view_lsn,
-            retained_old_versions: self.inner.map.retained_old_versions(),
-            torn_tail_bytes_truncated: self.inner.torn_tail_bytes_truncated,
-            torn_tail_reason: self.inner.torn_tail_reason,
-        }
+        self.inner.stats()
     }
 
     /// Return a point-in-time memory and arena breakdown across all shards and the shared
