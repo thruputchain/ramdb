@@ -6,7 +6,7 @@
 //! On restart, verifies that recovered state matches the exact deterministic state
 //! for the recovered LSN, and that recovered LSN >= last acknowledged LSN.
 //!
-//! Usage: crash_test DIRECTORY [CYCLES]
+//! Usage: `crash_test DIRECTORY [CYCLES]`
 
 use std::env;
 use std::fs::{self, OpenOptions};

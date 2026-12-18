@@ -265,7 +265,7 @@ impl WalWriter {
         };
 
         // Synchronously create & sync the initial WAL file so open-time disk errors surface immediately.
-        let initial_file = create_wal_file(dir, start_lsn, full_fsync)?;
+        let (initial_file, initial_salt) = create_wal_file(dir, start_lsn, full_fsync)?;
 
         let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
@@ -309,7 +309,7 @@ impl WalWriter {
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("ramdb-wal".into())
-            .spawn(move || write_worker(worker_shared, initial_file))
+            .spawn(move || write_worker(worker_shared, initial_file, initial_salt))
             .map_err(Error::Io)?;
 
         Ok(Self {
@@ -512,9 +512,10 @@ impl Drop for WalWriter {
     }
 }
 
-fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File> {
+fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<(File, u64)> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    let file_salt = crate::os::random_u64()?;
     let path = dir.join(DbFileName::wal_name(begin_lsn));
     #[cfg(test)]
     crate::os::fault::check_open()?;
@@ -528,15 +529,16 @@ fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File>
     let hdr = FileHeader {
         kind: FileKind::Wal,
         begin_lsn,
+        file_salt,
     }
     .encode();
     write_all_vectored(&file, &[&hdr])?;
     sync_file(&file, full_fsync)?;
     sync_dir(dir, full_fsync)?;
-    Ok(file)
+    Ok((file, file_salt))
 }
 
-fn write_worker(shared: Arc<Shared>, mut file: File) {
+fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
     #[cfg(test)]
     struct WorkerExitGuard<'a>(&'a Shared);
     #[cfg(test)]
@@ -590,6 +592,7 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                         && let Err(err) = flush_chunks(
                             &shared,
                             &file,
+                            file_salt,
                             &mut pending_chunks,
                             &mut pending_headers,
                             &mut batch_chunk_crcs,
@@ -622,13 +625,14 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                         chunk_count,
                         chunks_crc: crc32c(&crc_bytes),
                     }
-                    .encode_frame();
+                    .encode_frame(file_salt);
 
                     // Already pushed pending_chunks' CRCs above, so pass empty dummy vec for extra CRCs.
                     let mut dummy_crcs = Vec::new();
                     if let Err(err) = flush_chunks(
                         &shared,
                         &file,
+                        file_salt,
                         &mut pending_chunks,
                         &mut pending_headers,
                         &mut dummy_crcs,
@@ -682,8 +686,9 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                     // Roll over WAL file if threshold exceeded.
                     if file_bytes >= shared.file_size_threshold {
                         match create_wal_file(&shared.dir, synced_lsn, shared.full_fsync) {
-                            Ok(next_file) => {
+                            Ok((next_file, next_salt)) => {
                                 file = next_file;
+                                file_salt = next_salt;
                                 file_bytes = FILE_HEADER_SIZE as u64;
                                 last_synced_file_bytes = FILE_HEADER_SIZE as u64;
                                 shared
@@ -725,6 +730,7 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
 fn flush_chunks(
     shared: &Shared,
     file: &File,
+    file_salt: u64,
     pending_chunks: &mut Vec<SealedChunk>,
     pending_headers: &mut Vec<[u8; FRAME_HEADER_SIZE]>,
     batch_chunk_crcs: &mut Vec<u32>,
@@ -754,7 +760,7 @@ fn flush_chunks(
                 payload_len: chunk.data.len() as u32,
                 payload_crc: chunk.payload_crc,
             }
-            .encode(),
+            .encode(file_salt),
         );
     }
 

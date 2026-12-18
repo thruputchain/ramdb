@@ -57,7 +57,7 @@ See [inventory](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb/exa
 - [Repository overview & benchmarks](https://github.com/thruputchain/ramdb)
 - [The RamDB Religion](https://github.com/thruputchain/ramdb/blob/main/docs/religion.md)
 - [Architecture, lock order, MVCC/GC & failure contract](https://github.com/thruputchain/ramdb/blob/main/docs/architecture.md)
-- [On-disk format (v1) & torn-tail rules](https://github.com/thruputchain/ramdb/blob/main/docs/storage-format.md)
+- [On-disk format (v2) & torn-tail rules](https://github.com/thruputchain/ramdb/blob/main/docs/storage-format.md)
 - [`ramdb-shard`](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-shard/README.md): zero-2PC multi-process / multi-host sharded layer
 - [`ramdb-tx`](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-tx/README.md): Deuteronomy-style strictly serializable transaction layer
 

@@ -59,6 +59,7 @@ pub struct SnapshotWriter {
     tmp_path: PathBuf,
     final_path: PathBuf,
     file: fs::File,
+    file_salt: u64,
     end_lsn: u64,
     max_item_bytes: usize,
     full_fsync: bool,
@@ -143,6 +144,7 @@ impl SnapshotWriter {
         exclusive_tmp: bool,
         lock: Option<DirLock>,
     ) -> Result<Self> {
+        let file_salt = crate::os::random_u64()?;
         let tmp_path = dir.join(DbFileName::snapshot_tmp_name(end_lsn));
         let final_path = dir.join(DbFileName::snapshot_name(end_lsn));
 
@@ -162,6 +164,7 @@ impl SnapshotWriter {
         let hdr = FileHeader {
             kind: FileKind::Snapshot,
             begin_lsn: 0,
+            file_salt,
         }
         .encode();
         if let Err(e) = write_all_vectored(&file, &[&hdr]) {
@@ -175,6 +178,7 @@ impl SnapshotWriter {
             tmp_path,
             final_path,
             file,
+            file_salt,
             end_lsn,
             max_item_bytes,
             full_fsync,
@@ -299,7 +303,7 @@ impl SnapshotWriter {
             chunk_count,
             chunks_crc: crc32c(&crc_bytes),
         }
-        .encode_frame();
+        .encode_frame(self.file_salt);
 
         if let Err(e) = write_all_vectored(&self.file, &[&commit_frame]) {
             self.poisoned = true;
@@ -335,7 +339,7 @@ impl SnapshotWriter {
             payload_len: self.chunk_buf.len() as u32,
             payload_crc,
         }
-        .encode();
+        .encode(self.file_salt);
         if let Err(e) = write_all_vectored(&self.file, &[&fhdr, &self.chunk_buf]) {
             self.poisoned = true;
             return Err(Error::Io(e));
@@ -534,6 +538,194 @@ mod tests {
         assert_eq!(reopened.stats().current_lsn, 1);
         assert_eq!(reopened.get(b"k").as_deref(), Some(b"val".as_slice()));
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_failures_surface_in_stats_and_backoff_snapshot_recommended() {
+        let dir = fresh_dir("snap-backoff");
+        let guard = FaultGuard::disarmed();
+
+        let wal_threshold = 2048u64;
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_write_ahead_bytes: 0,
+            wal_file_threshold: wal_threshold,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+
+        let mut seq = 0u64;
+        let mut commit_bytes = |db: &mut Database, val_len: usize| {
+            seq += 1;
+            let val = vec![(seq & 0xFF) as u8; val_len];
+            db.put(format!("k{seq}").as_bytes(), &val).unwrap();
+            db.sync().unwrap();
+        };
+
+        // Advance WAL past the normal threshold (4 * 2048 = 8192 B).
+        while !db.snapshot_recommended() {
+            commit_bytes(&mut db, 512);
+        }
+        assert_eq!(db.stats().snapshot_failures, 0);
+        assert_eq!(db.stats().last_snapshot_error, None);
+
+        // Deterministically fail only the snapshot's FileHeader write without racing WAL
+        // rollover: pause `ramdb-snap` at `snapshot_gate`, wait for `ramdb-wal` to settle,
+        // arm a zero-skip write fault, then release the gate.
+        let trigger_failed_snapshot = |db: &mut Database, guard: &FaultGuard, errno: i32| {
+            use std::sync::{Arc, Condvar, Mutex};
+
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            db.set_snapshot_gate(Some(Arc::clone(&gate)));
+            let epoch = db.begin_epoch();
+            let (_lsn, snap) = epoch.sync_and_snapshot().unwrap();
+            {
+                let (mu, cv) = &*gate;
+                let mut st = mu.lock().unwrap();
+                while !st.0 {
+                    st = cv.wait(st).unwrap();
+                }
+            }
+            db.wait_for_background_idle();
+            guard.set(Some(FaultSpec::FailWrite {
+                skip: 0,
+                partial_bytes: None,
+                raw_os_error: errno,
+            }));
+            {
+                let (mu, cv) = &*gate;
+                let mut st = mu.lock().unwrap();
+                st.1 = true;
+                cv.notify_all();
+            }
+            let err = snap.wait().unwrap_err();
+            guard.set(None);
+            db.set_snapshot_gate(None);
+            match err {
+                Error::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(errno)),
+                other => panic!("expected Error::Io({errno}), got {other:?}"),
+            }
+        };
+
+        // Failure #1 -> backoff = 1 * wal_file_threshold (2048 B).
+        trigger_failed_snapshot(&mut db, &guard, libc::ENOSPC);
+        let st1 = db.stats();
+        assert_eq!(st1.snapshot_failures, 1);
+        assert!(
+            st1.last_snapshot_error.is_some(),
+            "last_snapshot_error must be populated after failure #1"
+        );
+        assert!(
+            !db.snapshot_recommended(),
+            "snapshot_recommended must back off immediately after failure #1"
+        );
+
+        let before_1 = db.stats().wal_bytes_written;
+        let mut commits_1 = 0u64;
+        while !db.snapshot_recommended() {
+            commit_bytes(&mut db, 256);
+            commits_1 += 1;
+            assert!(commits_1 < 64, "backoff #1 never cleared");
+        }
+        let delta_1 = db.stats().wal_bytes_written - before_1;
+        assert!(
+            commits_1 >= 4,
+            "expected several commits during 1x backoff, got {commits_1} (payload delta={delta_1})"
+        );
+
+        // Failure #2 -> backoff = 2 * wal_file_threshold (4096 B).
+        trigger_failed_snapshot(&mut db, &guard, libc::EIO);
+        let st2 = db.stats();
+        assert_eq!(st2.snapshot_failures, 2);
+        assert!(st2.last_snapshot_error.is_some());
+        assert!(!db.snapshot_recommended());
+
+        let before_2 = db.stats().wal_bytes_written;
+        let mut commits_2 = 0u64;
+        while !db.snapshot_recommended() {
+            commit_bytes(&mut db, 256);
+            commits_2 += 1;
+            assert!(commits_2 < 128, "backoff #2 never cleared");
+        }
+        let delta_2 = db.stats().wal_bytes_written - before_2;
+        assert!(
+            commits_2 > commits_1,
+            "expected 2x backoff ({commits_2} commits, {delta_2}B) > 1x backoff ({commits_1} commits, {delta_1}B)"
+        );
+
+        // Failure #3 -> backoff = 4 * wal_file_threshold (8192 B, reaches normal threshold cap).
+        trigger_failed_snapshot(&mut db, &guard, libc::ENOSPC);
+        let st3 = db.stats();
+        assert_eq!(st3.snapshot_failures, 3);
+        assert!(st3.last_snapshot_error.is_some());
+        assert!(!db.snapshot_recommended());
+
+        let mut commits_3 = 0u64;
+        while !db.snapshot_recommended() {
+            commit_bytes(&mut db, 256);
+            commits_3 += 1;
+            assert!(commits_3 < 256, "backoff #3 never cleared");
+        }
+        assert!(
+            commits_3 > commits_2,
+            "expected 4x backoff ({commits_3} commits) > 2x backoff ({commits_2} commits)"
+        );
+
+        // Failure #4 -> 8 * wal_file_threshold exceeds threshold, so backoff stays capped at
+        // threshold (same order as #3, NOT doubling to 2x #3).
+        trigger_failed_snapshot(&mut db, &guard, libc::EIO);
+        assert_eq!(db.stats().snapshot_failures, 4);
+        assert!(!db.snapshot_recommended());
+        let mut commits_4 = 0u64;
+        while !db.snapshot_recommended() {
+            commit_bytes(&mut db, 256);
+            commits_4 += 1;
+            assert!(commits_4 < 256, "capped backoff #4 never cleared");
+        }
+        assert!(
+            commits_4 <= commits_3 + 2,
+            "expected failure #4 backoff ({commits_4} commits) to stay capped near #3 ({commits_3} commits)"
+        );
+
+        // A subsequent successful snapshot preserves monotonic `snapshot_failures`, clears
+        // `last_snapshot_error`, and resets backoff back to 1x on any future failure.
+        let (_lsn, snap) = db.sync_and_snapshot().unwrap();
+        let snap_stats = snap.wait().unwrap();
+        let st_ok = db.stats();
+        assert_eq!(st_ok.snapshot_failures, 4);
+        assert_eq!(st_ok.last_snapshot_error, None);
+        assert!(!db.snapshot_recommended());
+
+        // Advance past the post-snapshot threshold, trigger one failure, and confirm the
+        // backoff reset to 1x (`wal_file_threshold`) rather than staying at the capped level.
+        while !db.snapshot_recommended() {
+            commit_bytes(&mut db, 512);
+        }
+        trigger_failed_snapshot(&mut db, &guard, libc::ENOSPC);
+        assert_eq!(db.stats().snapshot_failures, 5);
+        assert!(db.stats().last_snapshot_error.is_some());
+        assert!(!db.snapshot_recommended());
+        let mut commits_after_reset = 0u64;
+        while !db.snapshot_recommended() {
+            commit_bytes(&mut db, 256);
+            commits_after_reset += 1;
+            assert!(
+                commits_after_reset < 128,
+                "post-reset backoff never cleared"
+            );
+        }
+        // Only assert strictly below commits_2 if the post-snapshot threshold stayed >= 2x wal_threshold
+        // (it is max(4 * 2048, snap_stats.bytes_written) >= 8192).
+        assert!(snap_stats.bytes_written > 0);
+        assert!(
+            commits_after_reset < commits_2,
+            "expected post-success failure backoff ({commits_after_reset} commits) to reset below 2x ({commits_2} commits)"
+        );
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

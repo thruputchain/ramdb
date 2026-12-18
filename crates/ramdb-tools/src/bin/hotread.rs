@@ -1,7 +1,7 @@
 //! Concurrent read scaling benchmark: single hot key vs spread keys across
 //! 1, 8, 16, 32, and 64 reader threads.
 //!
-//! Usage: hotread NEW_DIRECTORY [SECONDS_PER_STEP]
+//! Usage: `hotread NEW_DIRECTORY [SECONDS_PER_STEP]`
 
 use std::env;
 use std::fs;

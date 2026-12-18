@@ -1,6 +1,6 @@
-# RamDB On-Disk Format (v1)
+# RamDB On-Disk Format (v2)
 
-This document specifies the versioned v1 binary format used by RamDB (`ramdb`) for write-ahead logs (`.log`) and full snapshots (`.snap`). All multi-byte integers are little-endian. All checksums are CRC32C (Castagnoli, polynomial `0x82F63B78`). See [docs/architecture.md](architecture.md) for the durability and failure contract, and [docs/testing.md](testing.md) for crash simulation and format fuzzing.
+This document specifies the versioned v2 binary format used by RamDB (`ramdb`) for write-ahead logs (`.log`) and full snapshots (`.snap`). All multi-byte integers are little-endian. All checksums are CRC32C (Castagnoli, polynomial `0x82F63B78`). See [docs/architecture.md](architecture.md) for the durability and failure contract, and [docs/testing.md](testing.md) for crash simulation and format fuzzing.
 
 > **Status:** Pre-1.0 format. Backward compatibility is not guaranteed until v1.0.
 
@@ -19,25 +19,26 @@ A `ramdb` directory contains:
 
 Only exact canonical base-10 regular files are recognized (`format!("{lsn}.log")`, `format!("{end_lsn}.snap")`). Non-regular files (such as symlinks or subdirectories), non-canonical aliases with leading zeros (`00.log`, `01.snap`), and temporary files are ignored during recovery and verification. Read-write open (`Database::open` / `open_truncate`) unlinks leftover `__*.snap.tmp` files and calls `sync_dir`.
 
-## File Header (24 Bytes)
+## File Header (32 Bytes)
 
-Every `.log` and `.snap` file starts with a 24-byte checksummed header:
+Every `.log` and `.snap` file starts with a 32-byte checksummed header:
 
 ```text
 Offset  Size  Field        Description
 ------  ----  -----------  ----------------------------------------------------
-0       8     magic        b"RAMDB\0\x01\0" (6-byte tag + u16 LE version 1)
+0       8     magic        b"RAMDB\0\x02\0" (6-byte tag + u16 LE version 2)
 8       1     file_kind    1 = Wal, 2 = Snapshot
 9       3     reserved     Must be [0, 0, 0]
 12      8     begin_lsn    WAL: starting LSN (must match filename); Snapshot: 0
-20      4     header_crc   CRC32C of bytes [0..20]
+20      8     file_salt    Per-file OS-random u64 salt binding frame/commit CRCs
+28      4     header_crc   CRC32C of bytes [0..28]
 ```
 
-Any mismatch in magic, `file_kind`, reserved bytes, `begin_lsn`, or `header_crc` is rejected as `Error::Corruption` (with the sole exception of a valid partial prefix or all-zero trailing empty WAL file with `begin_lsn == cur_lsn`; see [Recovery Rules](#recovery-and-torn-tail-rules)).
+Files whose 6-byte magic tag matches `b"RAMDB\0"` with a version other than `2` are rejected with `Error::UnsupportedVersion { found }`. Any other mismatch in magic, `file_kind`, reserved bytes, `begin_lsn`, or `header_crc` is rejected as `Error::Corruption` (with the sole exception of a valid partial prefix or all-zero trailing empty WAL file with `begin_lsn == cur_lsn`; see [Recovery Rules](#recovery-and-torn-tail-rules)).
 
 ## Frame Stream
 
-After the 24-byte `FileHeader`, a file contains a contiguous sequence of frames. Each frame begins with a 16-byte checksummed header followed immediately by `payload_len` payload bytes.
+After the 32-byte `FileHeader`, a file contains a contiguous sequence of frames. Each frame begins with a 16-byte checksummed header followed immediately by `payload_len` payload bytes.
 
 ### Frame Header (16 Bytes)
 
@@ -47,11 +48,11 @@ Offset  Size  Field        Description
 0       1     frame_kind   1 = DataChunk, 2 = Commit
 1       3     reserved     Must be [0, 0, 0]
 4       4     payload_len  DataChunk: 1..=4 MiB; Commit: 16
-8       4     payload_crc  CRC32C of the payload bytes
-12      4     header_crc   CRC32C of bytes [0..12]
+8       4     payload_crc  DataChunk: CRC32C(payload); Commit: CRC32C_append(file_salt >> 32, payload)
+12      4     header_crc   CRC32C_append(file_salt as u32, bytes [0..12])
 ```
 
-Checksumming the frame header independently allows recovery to detect length-field bitflips before allocating a payload buffer.
+Checksumming the frame header independently allows recovery to detect length-field bitflips before allocating a payload buffer. Mixing independent 32-bit halves of `file_salt` into `header_crc` and `Commit` `payload_crc` prevents untrusted `DataChunk` value bytes from forging a valid `Commit` frame during torn-tail scanning.
 
 ### `DataChunk` Payload (`frame_kind = 1`)
 
@@ -97,7 +98,7 @@ Offset  Size  Field        Description
 2. The WAL writer thread emits `DataChunk` frames and the `Commit` frame via `writev(2)`.
 3. The WAL writer calls `sync_file` (`fdatasync(2)` on Linux, `fcntl(F_FULLFSYNC)` or `fsync(2)` on macOS, `fsync(2)` elsewhere).
 4. Only after sync succeeds does `Database::sync()` advance `committed_lsn` in memory.
-5. On initial open and whenever the active WAL file reaches `wal_file_threshold`, the WAL writer creates `{synced_lsn}.log` with `O_NOFOLLOW`, writes its 24-byte `FileHeader`, calls `sync_file` on the new file, and calls `sync_dir` on the database directory.
+5. On initial open and whenever the active WAL file reaches `wal_file_threshold`, the WAL writer creates `{synced_lsn}.log` with `O_NOFOLLOW`, writes its 32-byte `FileHeader` (with a fresh OS-random `file_salt`), calls `sync_file` on the new file, and calls `sync_dir` on the database directory.
 
 ### Online Full Snapshot (`sync_and_snapshot()`)
 1. `sync()` durably commits `end_lsn` and pins an MVCC `ReadView` at `end_lsn`.
@@ -114,7 +115,7 @@ On `Database::open` (and `open_at_lsn` / `open_truncate` / `verify` / `verify_re
 2. **WAL chain continuity:** Replay WAL files covering `cur_lsn` upward. Every WAL file in the recovery chain must begin at `begin_lsn <= cur_lsn` (no missing middle WAL), commits inside each file must increment `expected_file_lsn` strictly by 1 with no duplicates or skips, and a WAL file may not repeat a commit `>= snap_end_lsn` already applied from an earlier WAL. Under full verification (`verify`, `verify_with_config`, `verify_recoverable`), every snapshot and every retained WAL file is validated: consecutive WALs must satisfy `wal.begin_lsn == prev_wal_end_lsn` (no gaps or overlaps), retained WALs must start at `<= newest_snapshot.end_lsn` (older snapshots with `end_lsn < first_wal.begin_lsn` from an interrupted cleanup are still CRC-checked, ignored by `oldest_recoverable_lsn` / `open_at_lsn` / `open_truncate`, and removed on the next cleanup; multiple snapshots cannot exist with zero WALs), and the final WAL must end at `>= max_snapshot_end_lsn`.
 3. **Bounded-memory parallel replay:** Committed chunks accumulate in a contiguous wave arena (flushed at 32 MiB or 65,536 chunks), and an uncommitted single-epoch batch caches up to 32 MiB or 65,536 chunks before spilling to two-pass offset replay (re-reading chunks from disk in 32 MiB / 65,536-chunk waves and re-verifying CRC32C after `Commit` validates). Peak raw payload memory stays bounded (~64 MiB plus bounded per-chunk and 16-byte per-record index metadata for the active wave) regardless of database or epoch size. Set `Config::recovery_threads` to cap or disable (`1`) worker threads during recovery and verification.
 4. **Torn tails (final WAL file only):**
-   - On the final WAL file with `begin_lsn == cur_lsn`, a partial `< 24`-byte header that is all-zero or an exact prefix of the expected WAL `FileHeader`, or a `>= 24`-byte file that is entirely all-zero, is accepted (including by `verify`) and truncated to 0 bytes on writable `Database::open`. Non-prefix corrupt header bytes or non-zero bytes after an all-zero file header return `Error::Corruption`.
+   - On the final WAL file with `begin_lsn == cur_lsn`, a partial `< 32`-byte header that is all-zero or a valid v2 header prefix of the expected WAL `FileHeader`, or a `>= 32`-byte file that is entirely all-zero, is accepted (including by `verify`) and truncated to 0 bytes on writable `Database::open`. Non-prefix corrupt header bytes or non-zero bytes after an all-zero file header return `Error::Corruption`.
    - On `Database::open`, `open_at_lsn`, and `verify_recoverable`, any truncated, zero-filled, or CRC/chunk-mismatch uncommitted tail after `last_commit_off` on the **final** WAL file — including an out-of-order sector write where `Commit(E)` landed ahead of a zeroed or corrupt `DataChunk` header/payload of the same un-fsynced epoch `E` — is treated as a torn write **only if no valid `Commit` frame for a subsequent epoch (`lsn > expected_file_lsn`) appears later in that file** (a structurally valid `Commit` with non-contiguous `commit.lsn != expected_file_lsn` is always `Error::Corruption`). On writable `Database::open`, the tail is truncated back to `last_commit_off`, synced via `sync_file`, reported via `DbStats::torn_tail_bytes_truncated` / `torn_tail_reason`, and logged once (best-effort) to `stderr`.
    - `Database::verify` stays strict: it accepts clean EOF truncation or an all-zero trailing region, and rejects any non-zero trailing garbage or bad header/payload/commit CRC with `Error::Corruption`.
    - `Database::verify_recoverable` provides a read-only post-crash check: it validates every snapshot, every non-final WAL, and full below-snapshot WAL continuity strictly while applying the same final-WAL torn-tail rule as `Database::open`, returning `VerifyReport { loaded_lsn, torn_tail_bytes, torn_tail_reason }` without mutating files on disk.

@@ -7,6 +7,7 @@ use std::io;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Errors returned by `ramdb` operations.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
     /// Caller supplied an invalid configuration parameter, key, or LSN.
@@ -25,7 +26,18 @@ pub enum Error {
     /// Underlying filesystem or OS I/O error.
     Io(io::Error),
     /// On-disk WAL or snapshot file failed checksum or structural validation.
-    Corruption(String),
+    Corruption {
+        /// Diagnostic message describing the corruption.
+        message: String,
+        /// Highest exclusive LSN verified before the corruption point that
+        /// [`crate::Database::open_truncate`] can recover to, if known.
+        recoverable_lsn: Option<u64>,
+    },
+    /// On-disk WAL or snapshot file uses an unsupported format version.
+    UnsupportedVersion {
+        /// Format version found in the file header.
+        found: u16,
+    },
     /// Another exclusive operation (such as a full snapshot) is already running.
     Busy,
     /// Database directory is currently locked by another process or handle.
@@ -53,7 +65,30 @@ impl Error {
 
     /// Construct an [`Error::Corruption`] with a diagnostic message.
     pub fn corruption(msg: impl Into<String>) -> Self {
-        Self::Corruption(msg.into())
+        Self::Corruption {
+            message: msg.into(),
+            recoverable_lsn: None,
+        }
+    }
+
+    /// Construct an [`Error::Corruption`] that also reports the highest exclusive LSN
+    /// verified before the corruption point (usable with [`crate::Database::open_truncate`]).
+    pub fn corruption_recoverable(msg: impl Into<String>, recoverable_lsn: u64) -> Self {
+        Self::Corruption {
+            message: msg.into(),
+            recoverable_lsn: Some(recoverable_lsn),
+        }
+    }
+
+    /// For [`Error::Corruption`], return the highest exclusive LSN that
+    /// [`crate::Database::open_truncate`] can recover to, if known.
+    pub fn recoverable_lsn(&self) -> Option<u64> {
+        match self {
+            Self::Corruption {
+                recoverable_lsn, ..
+            } => *recoverable_lsn,
+            _ => None,
+        }
     }
 }
 
@@ -71,7 +106,22 @@ impl fmt::Display for Error {
             ),
             Self::NoMemory => f.write_str("out of memory"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
-            Self::Corruption(msg) => write!(f, "data corruption: {msg}"),
+            Self::Corruption {
+                message,
+                recoverable_lsn: Some(lsn),
+            } => write!(
+                f,
+                "data corruption (recoverable via open_truncate up to LSN {lsn}): {message}"
+            ),
+            Self::Corruption {
+                message,
+                recoverable_lsn: None,
+            } => write!(f, "data corruption: {message}"),
+            Self::UnsupportedVersion { found } => write!(
+                f,
+                "unsupported format version {found} (supported: {})",
+                crate::format::FORMAT_VERSION
+            ),
             Self::Busy => f.write_str("operation already in progress"),
             Self::Locked => f.write_str("database directory is locked by another process"),
             Self::NotFound => f.write_str("target not found"),

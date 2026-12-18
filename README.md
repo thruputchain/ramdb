@@ -93,7 +93,7 @@ See [inventory](crates/ramdb/examples/inventory.rs) for a report that spans a co
 | [examples/README.md](examples/README.md) | Runnable examples for all three crates |
 | [docs/religion.md](docs/religion.md) | Systems beliefs, engineering contract (invariants & boundaries), and open architectural directions |
 | [docs/architecture.md](docs/architecture.md) | Architecture, lock hierarchy, durability & failure contract, segment pool & memory layout, MVCC/GC proof, online snapshots, `ramdb::live`, and `unsafe` audit |
-| [docs/storage-format.md](docs/storage-format.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
+| [docs/storage-format.md](docs/storage-format.md) | Versioned v2 binary format specification, salted CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites (`ramdb`, `ramdb-shard`, `ramdb-tx`) and aged-churn measurements |
 | [docs/testing.md](docs/testing.md) | CI matrix, deterministic I/O fault injection, parser/recovery fuzzers, `SIGKILL` crash oracles, and full dev commands |
 | [crates/ramdb/](crates/ramdb/) | Core storage engine, integration tests, and I/O fault tests |
