@@ -67,7 +67,7 @@ impl ErrorCode {
     }
 }
 
-/// One write operation inside an [`Request::ApplyBlock`] batch.
+/// One write operation inside a [`Request::ApplyBlock`] batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
     Put { key: Vec<u8>, value: Vec<u8> },
@@ -174,7 +174,7 @@ fn read_frame_checked<R: Read, F: FnOnce(u8, usize) -> io::Result<()>>(
     let mut got = 0usize;
     while got < 4 {
         match r.read(&mut len_buf[got..]) {
-            Ok(0) if got == 0 => return Ok(FrameRead::Eof), // clean EOF
+            Ok(0) if got == 0 => return Ok(FrameRead::Eof),
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -308,7 +308,7 @@ fn checked_u32_len(len: usize) -> io::Result<u32> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "field length exceeds u32::MAX"))
 }
 
-/// Encode a `Request` to bytes (returns error if it exceeds `MAX_FRAME_BYTES`).
+/// Write and flush a framed `Request` (returns error if it exceeds `MAX_FRAME_BYTES`).
 pub fn write_request<W: Write>(w: &mut W, req: &Request) -> io::Result<()> {
     let payload_len = match req {
         Request::Probe => 0usize,

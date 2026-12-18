@@ -7,10 +7,12 @@
 //! 3. Streams every live `(key, tag, value)` from each source at `target_lsn` via
 //!    `Database::open_at_lsn`, checking every key belongs to that source under the old partition,
 //!    and routes it into `N` fresh target directories (`SnapshotWriter` for `target_lsn >= 1`,
-//!    or `init_shard` for `target_lsn == 0`) with `topology_gen + 1`.
-//! 4. Reopens EVERY target shard read-only (`Database::open_at_lsn`), verifies exact total
-//!    live item count AND exact XOR-of-SipHash content digest against exported data, and
-//!    atomically publishes `GENERATION_MANIFEST` only after all targets pass verification.
+//!    or an empty LSN-0 `Database` for `target_lsn == 0`) with `topology_gen + 1`, deferring
+//!    `SHARD_META` until verification succeeds.
+//! 4. Verifies every target (`Database::verify_with_config`) and reopens it read-only
+//!    (`Database::open_at_lsn`), checks exact total live item count and XOR-of-SipHash content
+//!    digest, then publishes target `SHARD_META` files and `GENERATION_MANIFEST` (rolling back
+//!    `SHARD_META` if publication fails).
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -356,8 +358,8 @@ pub fn reshard_offline(
         }
     }
 
-    // Independent verification pass: reopen EVERY target read-only via `open_at_lsn`,
-    // check `len()` sum (catches accidental duplicates!) and XOR content digest.
+    // Independent verification pass: validate each target with `verify_with_config`, reopen
+    // read-only via `open_at_lsn`, and check total `len()` (catches duplicates) and XOR digest.
     let mut verified_items = 0u64;
     let mut verified_digest = 0u64;
     for (tid, dst_root) in target_roots.iter().enumerate() {

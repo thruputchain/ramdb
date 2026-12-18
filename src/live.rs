@@ -43,7 +43,7 @@ pub enum PartitionOp<'a> {
 /// - **Uncommitted visibility:** Reads observe mutations as soon as the writer updates the
 ///   target shard, before [`crate::Database::sync`] completes. Unlike [`crate::Reader`] and
 ///   [`crate::ReadView`], `LatestReader` provides no snapshot isolation across keys.
-/// - **Ignores database poison:** If a dirty [`crate::Epoch`] or a failed
+/// - **Ignores database poison:** If a WAL I/O error, a dirty [`crate::Epoch`], or a failed
 ///   [`crate::Database::apply_parallel`] / [`crate::Database::apply_partitions`] call poisons
 ///   the parent [`crate::Database`], `LatestReader` still reads whatever in-memory mutations
 ///   occurred prior to failure. Embedders that publish uncommitted state through `LatestReader`

@@ -465,7 +465,7 @@ fn record_workload(seed: u64) -> (Vec<TraceEvent>, Config) {
         );
     }
 
-    // Phase 2: open_truncate mid-history (LSN 4), then commit new branched epochs (5', 6', 7')
+    // Phase 2: open_truncate mid-history (LSN 4), then commit new branched epochs (5', 6', 7', 8')
     // and clear min_retained_lsn to trigger two-phase snapshot + WAL cleanup on snapshot at 7'.
     drop(db.take());
     let trunc_target = 4u64;

@@ -24,7 +24,7 @@ pub struct VersionTracker {
     /// Atomic mirror of `ViewsState::committed_lsn` for global-mutex-free single-key `Reader::get`.
     committed_lsn: AtomicU64,
     /// Monotonic lower bound on all active and future view LSNs (`min(committed_lsn, oldest_active)`).
-    /// Any version whose head has `head.lsn < fast_gc_safe_lsn` has dead `prev` history.
+    /// Any entry whose head has `entry.lsn < fast_gc_safe_lsn` has dead `prev` history.
     fast_gc_safe_lsn: AtomicU64,
     mu: Mutex<ViewsState>,
     gc_notify: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -44,14 +44,16 @@ impl VersionTracker {
         }
     }
 
-    /// Read current `committed_lsn`. Callers relying on GC protection MUST call this
-    /// while holding the target shard's read lock.
+    /// Read current `committed_lsn`. Callers relying on GC protection MUST call this while
+    /// holding the target shard's read lock (blocking shard GC while `Acquire` pairs with
+    /// `advance_committed`'s `Release`).
     #[inline]
     pub fn committed_lsn(&self) -> u64 {
         self.committed_lsn.load(Ordering::Acquire)
     }
 
-    /// Monotonic safe-reuse bound for writers holding a shard write lock.
+    /// Monotonically non-decreasing safe-reuse bound (`min(committed_lsn, oldest_active)`).
+    /// Safe to load before or under a shard write lock (an earlier load is strictly conservative).
     /// Strict `<` check only: if `entry.lsn < fast_gc_safe_lsn()`, `entry.prev` is dead.
     #[inline]
     pub fn fast_gc_safe_lsn(&self) -> u64 {
@@ -64,6 +66,8 @@ impl VersionTracker {
             let mut st = self.mu.lock().unwrap();
             debug_assert!(new_lsn >= st.committed_lsn);
             st.committed_lsn = new_lsn;
+            // `committed_lsn` MUST be published before `fast_gc_safe_lsn` so no writer can
+            // prune `entry.prev` before a reader acquiring the shard read lock sees `new_lsn`.
             self.committed_lsn.store(new_lsn, Ordering::Release);
             self.fast_gc_safe_lsn
                 .store(st.fast_gc_safe(), Ordering::Release);
@@ -138,7 +142,6 @@ pub fn any_view_in_range(active_views: &[u64], older_lsn: u64, newer_lsn: u64) -
     if active_views.is_empty() || older_lsn >= newer_lsn {
         return false;
     }
-    // Find first element strictly greater than `older_lsn`.
     let idx = active_views.partition_point(|&v| v <= older_lsn);
     idx < active_views.len() && active_views[idx] <= newer_lsn
 }

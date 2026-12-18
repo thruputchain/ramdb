@@ -28,20 +28,20 @@ pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
     crc32c_sw(crc, data)
 }
 
-// SAFETY: Caller must verify ARMv8 `crc` target feature is enabled at runtime.
+/// # Safety
+/// Caller must verify the ARMv8 `crc` target feature is enabled at runtime.
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "crc")]
 unsafe fn crc32c_aarch64(crc: u32, mut data: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
 
     let mut c = !crc;
-    // Align to 8 bytes for fast u64 loads.
+    // Advance to an 8-byte boundary so the aligned `u64::read` calls below are sound.
     while !data.is_empty() && (data.as_ptr() as usize & 7) != 0 {
         c = __crc32cb(c, data[0]);
         data = &data[1..];
     }
 
-    // Process 32 bytes per iteration (4 x u64 unrolled).
     while data.len() >= 32 {
         let p = data.as_ptr();
         // SAFETY: `data.len() >= 32` and `p` is 8-byte aligned.
@@ -80,13 +80,15 @@ unsafe fn crc32c_aarch64(crc: u32, mut data: &[u8]) -> u32 {
     !c
 }
 
-// SAFETY: Caller must verify x86_64 `sse4.2` target feature is enabled at runtime.
+/// # Safety
+/// Caller must verify the x86_64 `sse4.2` target feature is enabled at runtime.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_x86_64(crc: u32, mut data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
 
     let mut c = (!crc) as u64;
+    // Advance to an 8-byte boundary so the aligned `u64::read` calls below are sound.
     while !data.is_empty() && (data.as_ptr() as usize & 7) != 0 {
         c = _mm_crc32_u8(c as u32, data[0]) as u64;
         data = &data[1..];

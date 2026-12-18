@@ -452,9 +452,9 @@ fn rest_is_zero<R: Read>(r: &mut R) -> std::io::Result<bool> {
 ///
 /// - `target_lsn`: if `Some(t)`, stop cleanly once `cur_lsn == t` (failing with `Error::NotFound`
 ///   if the files on disk cannot reach `t`).
-/// - `truncate_tail`: if `true`, truncates and syncs any valid uncommitted tail on the last WAL file,
-///   and syncs the last recovered WAL file to guarantee prior commits are durable.
-///   If `false` (`verify` / `open_at_lsn`), opens every file read-only and leaves tails untouched.
+/// - `truncate_tail`: if `true`, truncates and syncs any uncommitted or tolerated torn/corrupt
+///   tail on the last WAL file, and syncs the last recovered WAL file so prior commits are durable.
+///   If `false` (`verify` / `verify_recoverable` / `open_at_lsn`), opens every file read-only.
 /// - `verify_all`: if `true`, validates every snapshot and WAL file in `dir`, not just the active
 ///   recovery suffix.
 /// - `tolerate_final_tail`: if `true`, treats a torn or corrupt tail on the final WAL file (with
@@ -504,6 +504,7 @@ pub(crate) fn recover(
         .find(|s| target_lsn.is_none_or(|t| s.end_lsn <= t));
 
     if let Some(snap) = chosen_snap {
+        // In verify-only mode, `verify_all` above already validated every snapshot.
         if !(verify_all && map.is_none()) {
             load_snapshot_file(dir, snap, max_item_bytes, max_threads, &mut map)?;
         }
@@ -901,6 +902,7 @@ fn load_wal_file(
             wal.name
         )));
     }
+    // A freshly rolled trailing WAL whose i_size persisted before its header/data blocks on power loss.
     if is_last_file
         && wal.begin_lsn == *cur_lsn
         && fhdr_raw.iter().all(|&b| b == 0)
@@ -1630,10 +1632,10 @@ pub(crate) fn cleanup_stale_temp_files(dir: &Path, full_fsync: bool) -> Result<u
 /// Durably discard every commit at or after `target_lsn` from `dir` (for `open_truncate`).
 ///
 /// Validates all truncation offsets on remaining WAL files FIRST before mutating or
-/// deleting any files, then deletes snapshots with `end_lsn > target_lsn` and WAL files
-/// with `begin_lsn >= target_lsn` newest-first (keeping `0.log` when `target_lsn == 0` so
-/// it is truncated in-place rather than unlinked, syncing the directory after each unlink),
-/// and truncates remaining WAL files immediately after their last commit `< target_lsn`.
+/// deleting any files, then deletes snapshots past `target_lsn` (and stale snapshots below
+/// `oldest_recoverable`) and WAL files with `begin_lsn >= target_lsn` newest-first (keeping
+/// `0.log` when `target_lsn == 0` so it is truncated in-place rather than unlinked, syncing the
+/// directory after each unlink), and truncates (if needed) and syncs every kept WAL file.
 pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Result<()> {
     let (snaps, wals) = list_db_files(dir)?;
 
@@ -1691,6 +1693,9 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
     Ok(())
 }
 
+/// Scan a WAL for the byte offset immediately after the last commit `< target_lsn`.
+/// Tolerates torn/corrupt trailing frames on `is_last_wal` because `open_truncate` validates
+/// `< target_lsn` via `recover` first and truncates past `keep_off`.
 fn bytes_below_lsn(
     path: &Path,
     expected_begin_lsn: u64,

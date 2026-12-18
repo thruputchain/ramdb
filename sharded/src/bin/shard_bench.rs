@@ -68,7 +68,7 @@ impl BenchShard {
         }
         self.killed = true;
         let pid = self.child.id() as libc::pid_t;
-        // SAFETY: `pid` is our live child process.
+        // SAFETY: `pid` is our live child process; `self.killed` prevents signalling after `wait()`.
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }

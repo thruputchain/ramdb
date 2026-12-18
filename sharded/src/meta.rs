@@ -1,4 +1,4 @@
-//! Deterministic key partitioning, durable `SHARD_META`, and generation manifest storage.
+//! Deterministic key partitioning, durable `SHARD_META`, `SHARD_LOCK`, and directory sync helpers.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -44,8 +44,9 @@ impl PartitionConfig {
     }
 
     /// Hash a `(key, tag, value)` record into a 64-bit digest for offline reshard verification.
-    /// Tag zero preserves the original digest. Append nonzero tags after the
-    /// length-prefixed value so the optional byte cannot alias a length field.
+    ///
+    /// Appends `[tag]` only when `tag != 0` (after the length-prefixed value so the optional byte
+    /// cannot alias a length field), keeping untagged records identical to [`Self::record_digest`].
     #[inline]
     pub fn record_digest_tagged(&self, key: &[u8], tag: u8, value: &[u8]) -> u64 {
         let mut h = SipHasher24::new(self.seed_k0, self.seed_k1);

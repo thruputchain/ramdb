@@ -98,15 +98,16 @@ const MAX_APPLY_WORKERS: usize = 32;
 /// Configuration for opening a `Database`.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Target heap budget in bytes (informational in v1 safe map backend).
+    /// Informational heap budget hint (currently unused; segment memory grows dynamically).
     pub heap_bytes: usize,
-    /// Initial bucket capacity hint (rounded up to a power of 2).
+    /// Initial total item capacity hint distributed across `lock_shards` (rounded up per shard
+    /// to a power-of-two slot table sized for 7/8 max load; max `2^32`).
     pub initial_buckets: usize,
     /// Number of lock shards (must be a power of 2; default scales with parallelism, capped at 4096).
     pub lock_shards: usize,
     /// Number of WAL write heads (must be a power of 2; default 8..=64).
     pub write_heads: usize,
-    /// Reserved for future background compaction/slab backends (unused in v1).
+    /// Reserved for future multi-threaded compaction (currently unused).
     pub compaction_threads: usize,
     /// Roll over to a new `.log` file after reaching this many bytes.
     pub wal_file_threshold: u64,
@@ -115,11 +116,12 @@ pub struct Config {
     pub wal_write_ahead_bytes: usize,
     /// Collect detailed per-phase timing breakdown in `SyncStats`.
     pub collect_sync_stats: bool,
-    /// Best-effort huge pages on Linux (reserved for future slab backend).
+    /// Reserved/unused (the 64 KiB segment pool disables Linux Transparent Huge Pages via
+    /// `MADV_NOHUGEPAGE` to avoid 2 MiB fault amplification).
     pub huge_pages: bool,
     /// On macOS: `true` (default) uses `fcntl(F_FULLFSYNC)` for power-loss durability;
-    /// `false` uses `fsync(2)` (useful for benchmarks or matching C++ ramdb / RocksDB defaults).
-    /// Ignored on Linux, which always uses `fdatasync(2)`.
+    /// `false` uses `fsync(2)` (useful for benchmarks without power-loss durability).
+    /// Ignored on Linux (`fdatasync(2)`) and other Unix platforms (`fsync(2)`).
     pub full_fsync: bool,
     /// Write-path logical maximum item size enforced on `put`, `put_tagged`,
     /// `SnapshotWriter::put`, and `SnapshotWriter::put_tagged`
@@ -130,7 +132,8 @@ pub struct Config {
     /// via [`Database::open_at_lsn`] or [`Database::open_truncate`] (`None` disables the floor).
     pub min_retained_lsn: Option<u64>,
     /// Maximum worker threads used during parallel recovery and verification (`0` = auto up to 16;
-    /// `1` forces single-threaded inline recovery/verification with zero thread spawning).
+    /// `1` forces single-threaded inline recovery/verification; non-zero values are capped at 64
+    /// and rounded down to a power of 2).
     pub recovery_threads: usize,
 }
 
@@ -221,7 +224,7 @@ pub struct DbStats {
     pub active_read_views: usize,
     /// Lowest committed LSN pinned by any active [`ReadView`], if any.
     pub oldest_active_view_lsn: Option<u64>,
-    /// Number of historical MVCC version nodes currently retained in memory.
+    /// Number of historical MVCC version nodes and retained tombstone heads in memory.
     pub retained_old_versions: usize,
     /// Trailing WAL bytes truncated from a torn or corrupt final tail during [`Database::open`]
     /// (`0` after a clean open or [`Database::open_truncate`]).
@@ -261,7 +264,10 @@ pub(crate) struct Inner {
     wal: WalWriter,
 
     snapshot_running: AtomicBool,
+    /// Guarded by `cleanup_mu`; set after a failed cleanup so the next pass syncs the directory
+    /// before unlinking additional files.
     cleanup_dir_sync_dirty: AtomicBool,
+    /// Lock order: `cleanup_mu -> retention`.
     retention: Mutex<RetentionState>,
     oldest_recoverable_lsn: AtomicU64,
     wal_bytes_at_open: u64,
@@ -372,6 +378,7 @@ impl Inner {
 
     #[inline]
     fn mark_epoch_mutated(&self) {
+        // Avoid dirtying the cache line after the first write; Release pairs with Acquire in drop/reap.
         if !self.epoch_mutated.load(Ordering::Relaxed) {
             self.epoch_mutated.store(true, Ordering::Release);
         }
@@ -382,7 +389,9 @@ impl Inner {
         self.validate_key_val(key, val)?;
         let hash = self.map.hash_key(key);
 
-        // Lock handoff: WriteHead -> ShardWriteLock (drop WriteHead before mutating shard).
+        // Lock coupling (`WriteHead -> ShardWriteLock`): concurrent writers to the same key share
+        // both locks, so WAL append order and shard mutation order always match. Drop `WriteHead`
+        // before mutating the shard.
         let mut head = self.wal.lock_head(hash);
         head.append_put(tag, key, val)?;
         self.mark_epoch_mutated();
@@ -400,6 +409,7 @@ impl Inner {
         self.validate_key(key)?;
         let hash = self.map.hash_key(key);
 
+        // Same `WriteHead -> ShardWriteLock` lock coupling as `put_internal`.
         let mut head = self.wal.lock_head(hash);
         head.append_remove(key)?;
         self.mark_epoch_mutated();
@@ -1045,7 +1055,8 @@ impl Database {
         })
     }
 
-    /// Returns `true` if a key/value pair fits within [`DEFAULT_MAX_ITEM_BYTES`].
+    /// Returns `true` if a non-empty key (`<= u16::MAX` bytes) and value fit within
+    /// [`DEFAULT_MAX_ITEM_BYTES`].
     pub const fn item_fits(key_len: usize, val_len: usize) -> bool {
         format::item_fits(key_len, val_len, DEFAULT_MAX_ITEM_BYTES)
     }
@@ -1211,6 +1222,8 @@ impl Database {
             }
         }
 
+        // Isolate `epoch_mutated` across `f` so an early failure before `f` writes does not
+        // poison the DB due to earlier uncommitted writes in the same epoch.
         let had_prior_mutations = self.inner.epoch_mutated.swap(false, Ordering::AcqRel);
         let mut guard = ApplyBatchGuard {
             inner: &self.inner,
@@ -1388,7 +1401,7 @@ impl Database {
             return Ok((end_lsn, SnapshotHandle::ready(Err(Error::Busy))));
         }
 
-        // Join any previous finished snapshot thread cleanly.
+        // Reap the previous snapshot thread handle (`snapshot_running` cleared before thread exit).
         if let Some(prev) = self.snapshot_thread.take() {
             let _ = prev.join();
         }
@@ -1453,6 +1466,7 @@ impl Database {
                             let mut r = thread_inner.retention.lock().unwrap();
                             r.max_snapshot_end_lsn = r.max_snapshot_end_lsn.max(end_lsn);
                         }
+                        // Published to `snapshot_recommended()` via `snapshot_running` Release/Acquire.
                         thread_inner
                             .covered_wal_bytes
                             .store(wal_bytes_at_sync, Ordering::Relaxed);
@@ -1612,7 +1626,7 @@ impl Drop for Database {
             let _ = h.join();
         }
         // 3. Synchronously shut down and join the WAL worker BEFORE releasing `DirLock`
-        //    (even if detached `Reader` or `ReadView` handles survive).
+        //    (even if detached `Reader`, `ReadView`, or `LatestReader` handles survive).
         self.inner.wal.shutdown();
     }
 }

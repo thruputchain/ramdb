@@ -5,11 +5,11 @@
 //!   database stays well below Linux's default `vm.max_map_count` (65,530).
 //! - Sets `MADV_NOHUGEPAGE` on Linux so small shards fault only the 4 KiB pages they write
 //!   rather than triggering 2 MiB Transparent Huge Page fault amplification.
-//! - Returned segments bypass `glibc` `malloc` completely: up to `MAX_WARM_SEGMENTS` stay warm
-//!   for zero-syscall reuse, excess segments release physical pages back to the OS via `madvise`
+//! - Returned segments bypass the system allocator: up to `MAX_WARM_SEGMENTS` stay warm for
+//!   zero-syscall reuse, excess segments release physical pages back to the OS via `madvise`
 //!   (`MADV_DONTNEED` on Linux, `MADV_FREE` on macOS) outside the pool lock, and fully cold
-//!   4 MiB chunks are unmapped in O(1) time via `munmap` so both `VmRSS` and `VmSize` shrink.
-//! - All `unsafe` OS calls are isolated in this leaf module; `src/map.rs` stays 100% safe Rust.
+//!   4 MiB chunks above `MIN_RETAINED_CHUNKS` are unmapped in O(1) time via `munmap`.
+//! - All arena `unsafe` memory/OS calls are isolated in this leaf module; `src/map.rs` stays 100% safe Rust.
 
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -20,8 +20,8 @@ use crate::error::{Error, Result};
 
 /// Fixed size of each payload segment leased to a shard (64 KiB).
 pub const SEGMENT_BYTES: usize = 64 * 1024;
-/// Maximum single record size stored inside a 64 KiB segment (32 KiB).
-/// Larger records (up to 4 MiB on recovery) use a fallback allocation.
+/// Maximum single aligned record size stored inside a 64 KiB segment (32 KiB).
+/// Larger records (up to `format::MAX_CHUNK_BYTES`, 4 MiB) use a fallback allocation.
 pub const MAX_SEGMENT_RECORD_BYTES: usize = 32 * 1024;
 
 #[cfg(not(miri))]
@@ -31,7 +31,7 @@ const CHUNK_BYTES: usize = SEGS_PER_CHUNK * SEGMENT_BYTES;
 /// Warm segment cache kept faulted across the whole database (128 * 64 KiB = 8 MiB max).
 #[cfg(not(miri))]
 const MAX_WARM_SEGMENTS: usize = 128;
-/// Keep at least this many cold 4 MiB chunks mapped before unmapping empty chunks.
+/// Keep at least this many total 4 MiB chunks mapped before unmapping a fully cold chunk.
 #[cfg(not(miri))]
 const MIN_RETAINED_CHUNKS: usize = 1;
 
@@ -42,6 +42,9 @@ struct SegRef {
     slot: u8,
 }
 
+/// Every slot `0..64` is in exactly one state: checked out, warm (`warm_mask`), or cold
+/// (`cold_mask`), with `(warm_mask & cold_mask) == 0` and
+/// `checked_out + warm_mask.count_ones() + cold_mask.count_ones() == 64`.
 #[cfg(not(miri))]
 struct Chunk {
     base: NonNull<u8>,
@@ -137,7 +140,9 @@ impl SegmentPool {
                 debug_assert_ne!(c.warm_mask & bit, 0);
                 c.warm_mask &= !bit;
                 c.checked_out += 1;
-                // SAFETY: `sr.slot < SEGS_PER_CHUNK`, so offset stays within the 4 MiB chunk.
+                // SAFETY: `sr.slot < SEGS_PER_CHUNK`, so `[ptr, ptr + SEGMENT_BYTES)` stays
+                // within the live `CHUNK_BYTES` mapping; incrementing `checked_out` transfers
+                // exclusive ownership of this slot and pins the chunk against `munmap`.
                 let ptr = unsafe {
                     NonNull::new_unchecked(
                         c.base.as_ptr().add(usize::from(sr.slot) * SEGMENT_BYTES),
@@ -166,7 +171,9 @@ impl SegmentPool {
                 let bit = 1u64 << slot;
                 c.cold_mask &= !bit;
                 c.checked_out += 1;
-                // SAFETY: `slot < SEGS_PER_CHUNK`, so offset stays within the 4 MiB chunk.
+                // SAFETY: `slot < SEGS_PER_CHUNK`, so `[ptr, ptr + SEGMENT_BYTES)` stays within
+                // the live `CHUNK_BYTES` mapping; incrementing `checked_out` transfers exclusive
+                // ownership of this slot and pins the chunk against `munmap`.
                 let ptr = unsafe {
                     NonNull::new_unchecked(c.base.as_ptr().add(usize::from(slot) * SEGMENT_BYTES))
                 };
@@ -227,6 +234,7 @@ impl SegmentPool {
         let bit = 1u64 << slot;
         // Try fast warm-cache return without any syscall.
         {
+            // Return cleanly on poisoned mutex so `Segment::drop` never double-panics.
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
@@ -249,6 +257,7 @@ impl SegmentPool {
 
         let mut unmap_base: Option<NonNull<u8>> = None;
         {
+            // Return cleanly on poisoned mutex so `Segment::drop` never double-panics.
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
@@ -331,8 +340,8 @@ impl Deref for Segment {
         }
         #[cfg(not(miri))]
         {
-            // SAFETY: `self.ptr` points to an exclusively-owned, valid `SEGMENT_BYTES` mapping
-            // that remains mapped for the entire lifetime of `self` (`self.pool` keeps it alive).
+            // SAFETY: `self.ptr` points to an exclusively-owned, OS-initialized (anonymous `mmap` /
+            // `madvise`) `SEGMENT_BYTES` mapping kept alive by `self.pool` and `checked_out > 0`.
             unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), SEGMENT_BYTES) }
         }
     }
@@ -347,7 +356,7 @@ impl DerefMut for Segment {
         }
         #[cfg(not(miri))]
         {
-            // SAFETY: `&mut self` guarantees exclusive access to this `SEGMENT_BYTES` mapping.
+            // SAFETY: `&mut self` guarantees exclusive access to this OS-initialized `SEGMENT_BYTES` mapping.
             unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), SEGMENT_BYTES) }
         }
     }

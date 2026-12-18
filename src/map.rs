@@ -11,7 +11,7 @@
 //!   traffic. Variable-size writes bump-allocate into `fresh_head`; the cost-benefit cleaner
 //!   rescues survivors into `survivor_head` to reinforce a bimodal segment utilization distribution.
 //! - Historical values `<= 32` bytes live inline in `OldVersion`; larger historical values use the
-//!   same `ShardArena` segments (bypassing `glibc` `malloc` completely for all `<= 32 KiB` items).
+//!   same `ShardArena` segments (bypassing the system allocator for all `<= 32 KiB` aligned records).
 //! - Background GC sweeps only shards marked in `dirty_shards`, reclaiming dead history,
 //!   compacting fragmented segments, and returning empty segments to `SegmentPool` (`madvise`).
 
@@ -46,6 +46,11 @@ const MAX_WARM_OLD_VERSIONS_PER_SHARD: usize = 2048;
 
 /// 12-byte self-describing segment record header:
 /// `[0..4] owner: u32 | [4..6] key_len: u16 | [6..8] reserved: u16 | [8..12] val_len: u32`
+///
+/// `owner` back-pointer encoding for O(1) cleaner relocation:
+/// - `owner < OWNER_OLD_BIT`: `ShardTable::slots[owner]` (updated on `rehash_to`).
+/// - `(owner & OWNER_OLD_BIT) != 0 && owner != OWNER_DEAD`: `ShardTable::old_versions[owner & !OWNER_OLD_BIT]` (`key_len == 0`).
+/// - `OWNER_DEAD`: freed record skipped by the cleaner.
 const REC_HEADER_BYTES: usize = 12;
 const OWNER_DEAD: u32 = u32::MAX;
 const OWNER_OLD_BIT: u32 = 1 << 31;
@@ -118,7 +123,7 @@ struct ShardArena {
     /// Set to `true` when `fresh_head` rolls over to a new segment, hinting the caller to run
     /// one bounded incremental cleaning step once `Entry`/`OldVersion` pointers are consistent.
     clean_hint: bool,
-    /// Fallback storage for rare payloads > `MAX_SEGMENT_RECORD_BYTES` (32 KiB..4 MiB).
+    /// Fallback storage for records > `MAX_SEGMENT_RECORD_BYTES` (live: `key || val`; old: `val`).
     large_items: Vec<Option<Box<[u8]>>>,
     free_large_ids: Vec<u32>,
     relocated_bytes: u64,
@@ -508,7 +513,6 @@ impl ShardArena {
                 self.survivor_head = None;
                 self.drop_segment(seg_idx);
             } else {
-                // Closed segment is 100% dead: return immediately to SegmentPool with 0 memcpy!
                 self.drop_segment(seg_idx);
             }
         }
@@ -535,14 +539,8 @@ impl ShardArena {
         s
     }
 
-    /// Pick the highest cost-benefit closed segment to clean:
-    /// `score = ((dead_bytes * age_weight) / (live_bytes + 4096))`.
-    ///
-    /// Uses per-segment utilization thresholds (no shard-wide gate, so cold survivor segments
-    /// never block cleaning dead fresh segments):
-    /// - Foreground (`background == false`): `< 50%` live (guarantees `<= 1.0x` copy WA).
-    /// - Background (`background == true`): `< 65%` live (reclaims dead fresh and sparse heads
-    ///   while leaving densely packed survivor segments undisturbed).
+    /// Pick the highest cost-benefit closed segment under the per-segment live threshold
+    /// (no shard-wide gate, so dense cold survivors never block cleaning dead fresh segments).
     fn pick_victim_segment(&self, background: bool) -> Option<u32> {
         let active_heads =
             usize::from(self.fresh_head.is_some()) + usize::from(self.survivor_head.is_some());
@@ -584,8 +582,8 @@ impl ShardArena {
         best_idx
     }
 
-    /// Release empty active heads and close heavily fragmented (`< 25%` live) active heads during
-    /// background GC so the cleaner rescues their survivors and frees the 64 KiB segments.
+    /// Drop empty active heads and close sparse half-written active heads during background GC
+    /// so the cleaner can rescue their survivors and return the segments.
     fn maybe_close_sparse_heads(&mut self) {
         if let Some(idx) = self.fresh_head {
             let (live, woff) = {
@@ -613,7 +611,7 @@ impl ShardArena {
         }
     }
 
-    /// Release all empty segments and shrink metadata vectors when the shard has zero live items.
+    /// Release all empty segments and shrink metadata vectors when no live bytes remain.
     fn release_if_empty(&mut self) {
         debug_assert_eq!(self.total_live_bytes, 0);
         if let Some(idx) = self.fresh_head.take() {
@@ -718,13 +716,14 @@ struct ShardTable {
     occupied: usize,
     /// `occupied` + `CTRL_TOMBSTONE` slots (for open-addressing load-factor rehash).
     used: usize,
-    /// Uncommitted live key count (`!entry.is_removed()`).
+    /// Latest live key count including uncommitted writes (`!entry.is_removed()`).
     live_len: usize,
     /// Count of retained `OldVersion` nodes + retained `removed` tombstone heads in this shard.
     retained_count: usize,
     shard_shift: u32,
+    /// Key hashes with pending MVCC history or tombstones (deduplicated via `ENTRY_FLAG_IN_DIRTY_LIST`).
     dirty_hashes: Vec<u64>,
-    /// Minimum head LSN among entries currently queued in `dirty_hashes` (`u64::MAX` if empty).
+    /// Conservative lower bound on head LSNs queued in `dirty_hashes` (`u64::MAX` if empty).
     oldest_dirty_lsn: u64,
     /// Per-shard contiguous slab of `OldVersion` nodes indexed by `Entry::prev` / `OldVersion::prev`.
     old_versions: Vec<OldVersion>,
@@ -967,7 +966,6 @@ impl ShardTable {
                 off += stride;
             }
             debug_assert_eq!(copied_bytes, victim.live_bytes);
-            // `victim` drops here -> returns 64 KiB segment to `SegmentPool`.
         }
     }
 
@@ -1051,6 +1049,7 @@ impl ShardTable {
             while new_ctrl[idx] != CTRL_EMPTY {
                 idx = (idx + 1) & mask;
             }
+            // Keep segment record back-pointers in sync with the new slot index.
             self.arena.set_owner(entry.seg_id, entry.off, idx as u32);
             new_ctrl[idx] = h2;
             new_slots[idx] = Some(entry);
@@ -1184,6 +1183,8 @@ impl ShardTable {
                     let e = self.slots[idx].as_ref().unwrap();
                     (e.lsn, e.tag, e.prev, e.seg_id, e.off, e.key_len)
                 };
+                // With strict `old_lsn < fast_gc_safe_lsn`, every active and future reader has
+                // `view_lsn > old_lsn` and stops at `old_lsn`, so `old_prev` and its tail are dead.
                 let can_reuse_prev = old_lsn < fast_gc_safe_lsn && old_prev != NO_OLD_VERSION;
 
                 if can_reuse_prev {
@@ -1278,6 +1279,7 @@ impl ShardTable {
             if e.is_removed() {
                 return false;
             }
+            // Inserted in this uncommitted epoch with no history: invisible to all committed readers.
             e.lsn == write_lsn && e.prev == NO_OLD_VERSION
         };
 
@@ -1433,6 +1435,7 @@ impl ShardTable {
             self.free_old.extend(0..warm_cap as u32);
             self.free_old.shrink_to(warm_cap);
         } else if self.old_versions.len() > warm_cap {
+            // Live `prev` links index `old_versions` directly, so only trailing free slots can pop.
             let orig_len = self.old_versions.len();
             while self.old_versions.len() > warm_cap
                 && self
@@ -1513,6 +1516,8 @@ fn prune_chain(
     while cur != NO_OLD_VERSION {
         let node_lsn = old_versions[cur as usize].lsn;
         let next = old_versions[cur as usize].prev;
+        // A shadowed version at `node_lsn` is visible to view `v` iff `v in (node_lsn, newer_lsn]`.
+        // Unregistered/future readers have `v >= gc_committed`; pinned views are checked directly.
         let needed =
             newer_lsn >= gc_committed || any_view_in_range(active_views, node_lsn, newer_lsn);
         if needed {
@@ -1533,6 +1538,7 @@ fn prune_chain(
     dropped
 }
 
+// Pad to 128 bytes to avoid false sharing across 64B/128B cache lines and adjacent prefetchers.
 #[repr(align(128))]
 struct ShardSlot {
     lock: RwLock<ShardTable>,
@@ -1618,7 +1624,7 @@ impl ShardedMap {
         let bit = 1u64 << (shard_idx % 64);
         self.dirty_shards[word].fetch_or(bit, Ordering::Release);
     }
-    // --- Latest (uncommitted-inclusive) reads for Database ---
+    // --- Latest (uncommitted-inclusive) reads for Database, ReadOnlyDatabase, and LatestReader ---
 
     #[inline]
     pub fn get_latest(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -1706,6 +1712,8 @@ impl ShardedMap {
     }
 
     // --- Global-mutex-free committed single-key reads for Reader ---
+    // Invariant: `tracker.committed_lsn()` must be loaded AFTER acquiring `shards[idx].lock.read()`
+    // so GC cannot prune versions visible to `view_lsn` before the read lock is held.
 
     #[inline]
     pub fn get_committed(&self, key: &[u8], tracker: &VersionTracker) -> Option<Vec<u8>> {
@@ -1928,13 +1936,11 @@ impl ShardedMap {
     /// contiguous `arena` buffer in parallel while preserving exact sequential per-key ordering
     /// across all chunks and records.
     ///
-    /// Stage 1 splits `chunks` into `S` contiguous slices across up to 16 workers. Each worker
-    /// verifies chunk CRCs, validates record framing, hashes keys, and appends compact 16-byte
-    /// `RecordRef` entries into `W` flat worker-partitioned vectors (`S * W <= 256` vectors total).
-    /// Because each Stage 1 worker processes its contiguous chunk slice in ascending order,
-    /// iterating `t = 0..S` in Stage 2 preserves exact global ascending chunk and offset order.
-    /// Stage 2 splits `self.shards` via `chunks_mut` (zero locks, zero atomics) and applies
-    /// every record belonging to each worker's disjoint shard slice.
+    /// Stage 1 splits `chunks` into contiguous slices across `W` workers (`recovery_worker_count`).
+    /// Each worker verifies chunk CRCs, validates record framing, hashes keys, and appends compact
+    /// `RecordRef` entries into `W` flat worker-partitioned vectors. Because each Stage 1 worker
+    /// processes its slice in ascending order, Stage 2 preserves exact global ascending chunk and
+    /// offset order while applying disjoint shard slices via `chunks_mut` (zero locks).
     pub(crate) fn apply_recovery_wave(
         &mut self,
         arena: &[u8],
@@ -2151,6 +2157,9 @@ impl ShardedMap {
     pub fn gc_dirty_shards(&self, gc_committed: u64, active_views: &[u64]) -> usize {
         let mut total_reclaimed = 0usize;
 
+        // `swap(0, AcqRel)` runs before `slot.lock.write()`, pairing with writers' `fetch_or(Release)`
+        // under `slot.lock.write()`: any concurrent write either precedes `swap(0)` (seen under the
+        // lock) or follows it (leaves the bit set for the next sweep).
         for (word_idx, word) in self.dirty_shards.iter().enumerate() {
             let mut bits = word.swap(0, Ordering::AcqRel);
             while bits != 0 {
@@ -2642,10 +2651,9 @@ mod tests {
         assert!(shard.arena.seg_count < segs_before);
         assert!(shard.arena.pick_victim_segment(true).is_none());
 
-        // Now exercise sparse `survivor_head`: put 45 x 4 KiB records across ~3 segments, delete
-        // 2 out of every 3 keys (leaving ~33% live per segment) so the cleaner rescues ~10 keys
-        // (~40 KiB) into `survivor_head`, then delete 9 of those surviving keys so `survivor_head`
-        // has write_off >= 32 KiB and <25% live.
+        // Sparse `survivor_head`: put 45 x 4 KiB records across ~3 segments, delete 2 of every 3
+        // keys so the cleaner rescues 15 survivors into `survivor_head`, then delete 13 of them so
+        // `survivor_head` closes and compacts on the next background GC pass.
         let mut shard2 = ShardTable::with_capacity(64, 0, Arc::clone(&pool));
         for i in 0..45u64 {
             let k = format!("s-{i:04}");

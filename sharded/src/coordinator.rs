@@ -6,7 +6,7 @@
 //!   fences all shards with `coordinator_epoch = max_seen + 1`, validates height skew `<= 1`
 //!   and rollback floor `oldest_recoverable_lsn <= common_lsn`, and rolls back ahead shards
 //!   via `Truncate`.
-//! - Commits deterministic blocks in 1 RTT + 1 local `fdatasync` per shard (no 2PC).
+//! - Commits deterministic blocks in 1 RTT + 1 local fsync per shard (no 2PC).
 //!   Callers MUST persist the block to their durable consensus/block log BEFORE calling
 //!   [`Coordinator::commit_block`].
 //! - Serves globally consistent cross-shard reads at `lsn <= confirmed_lsn` via `GetAt`.

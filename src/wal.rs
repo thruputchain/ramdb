@@ -171,8 +171,8 @@ impl Shared {
         if st.io_error.is_none() {
             st.io_error = Some(StoredIoError::from_io(err));
         }
-        // Publish `poisoned` only after `io_error` is populated so Acquire readers of
-        // `poisoned` always observe the stored OS errno under `queue_mu`.
+        // Set `poisoned` while still holding `queue_mu` after storing `io_error` so any thread
+        // observing `poisoned == true` is guaranteed to see `Some(io_error)` once it locks `queue_mu`.
         self.poisoned.store(true, Ordering::Release);
         self.commit_cv.notify_all();
         self.space_cv.notify_all();
@@ -486,7 +486,7 @@ fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<File>
         .write(true)
         .create(true)
         .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW) // Refuse to follow symlinks at `{begin_lsn}.log`.
         .open(&path)?;
     trace_file_created(&path, &file);
     let hdr = FileHeader {
@@ -524,8 +524,8 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
             match item {
                 WorkItem::Chunk(chunk) => {
                     pending_chunks.push(chunk);
-                    // Flush pending chunks when we hit the end of local_q (so write-ahead writes eagerly)
-                    // or when pending batch gets large.
+                    // Flush eagerly at the end of `local_q` for write-ahead, or at 31 chunks so
+                    // `31 * 2 + 1 = 63` iovecs stay within `MAX_IOV` (64) in one `writev(2)`.
                     let should_flush = local_q.is_empty() || pending_chunks.len() >= 31;
                     if should_flush
                         && let Err(err) = flush_chunks(
@@ -603,6 +603,9 @@ fn write_worker(shared: Arc<Shared>, mut file: File) {
                     }
 
                     let synced_lsn = lsn + 1;
+                    // Publish before waking `sync()` and before post-commit rollover adds
+                    // `FILE_HEADER_SIZE` to `disk_bytes_out`, so `sync_and_snapshot` sees exact
+                    // WAL bytes covered by this commit.
                     shared.synced_disk_bytes.store(
                         shared.disk_bytes_out.load(Ordering::Relaxed),
                         Ordering::Release,
@@ -1006,7 +1009,7 @@ mod tests {
         });
         guard.set(None);
 
-        // Low threshold so LSN 2 triggers a rollover immediately after commit sync.
+        // Low threshold so LSN 1 triggers a rollover immediately after commit sync.
         let cfg = Config {
             lock_shards: 16,
             write_heads: 4,

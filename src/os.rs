@@ -7,9 +7,8 @@ use crate::error::{Error, Result};
 
 /// Durable file sync.
 ///
-/// On Linux, uses `fdatasync(2)`.
-/// On macOS, uses `fcntl(F_FULLFSYNC)` when `full_fsync` is true, or plain `fsync(2)`
-/// when false (matching C++ ramdb and RocksDB `-DHAVE_FULLFSYNC=OFF` benchmark parity).
+/// Uses `fdatasync(2)` on Linux, `fcntl(F_FULLFSYNC)` (when `full_fsync` is true) or `fsync(2)`
+/// on macOS, and `fsync(2)` on other Unix platforms.
 pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
     #[cfg(test)]
     fault::check_sync_file()?;
@@ -106,7 +105,7 @@ pub(crate) fn trace_file_opened(path: &Path, file: &File) {
     let _ = (path, file);
 }
 
-/// Sync a directory entry table to durable storage.
+/// Sync a directory entry table to durable storage (`F_FULLFSYNC`/`fsync` on macOS, `fsync` elsewhere).
 pub fn sync_dir(dir: &Path, full_fsync: bool) -> io::Result<()> {
     #[cfg(test)]
     fault::check_sync_dir()?;
@@ -214,7 +213,7 @@ pub fn create_dir_exclusive_durable(dir: &Path, full_fsync: bool) -> io::Result<
     fs::canonicalize(&abs)
 }
 
-/// Advisory exclusive process lock held for the lifetime of a `Database`.
+/// Advisory exclusive process lock held for the lifetime of a `Database` or `SnapshotWriter`.
 pub struct DirLock {
     file: File,
 }
@@ -326,8 +325,9 @@ fn write_all_vectored_limited(
             break;
         }
 
-        // SAFETY: iovs[..count] point to valid immutable byte slices in `slices` for the
-        // duration of this syscall, and `fd` is an open writable descriptor.
+        // SAFETY: `fd` is a valid open descriptor borrowed from `file`; `iovs[..count]`
+        // (`count <= MAX_IOV`) point to live byte slices in `slices`, and `writev` only reads
+        // through `iov_base`.
         let n = unsafe { libc::writev(fd, iovs.as_ptr(), count as libc::c_int) };
         if n < 0 {
             let err = io::Error::last_os_error();

@@ -1,7 +1,7 @@
 //! Multi-connection TCP shard daemon (`ShardServer`) owning one `ramdb::Database`.
 //!
 //! Safety invariants:
-//! - Explicit initialization (`init_shard`) is separate from opening (`ShardServer::open`);
+//! - Explicit initialization (`init_shard`) is separate from opening (`ShardServer::start`);
 //!   a missing or wiped shard directory fails loudly instead of creating an empty DB.
 //! - All `Probe`, `Hello`, `ApplyBlock`, and `Truncate` operations serialize through a single
 //!   `WriterState` mutex so fencing, LSN reporting, and rollback never race admitted writes.
@@ -40,7 +40,8 @@ const DB_SUBDIR: &str = "db";
 pub const MAX_EPOCH_JUMP: u64 = 1_000_000;
 /// Default maximum simultaneous client TCP connections accepted by a `ShardServer`.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
-/// Default idle read timeout for non-writer TCP connections (reaps dead/idle peers).
+/// Default per-connection socket read timeout. Reaps idle non-writer connections and any
+/// connection that stalls mid-frame; quiet active writer connections stay open across frame boundaries.
 pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum `ApplyBlock` frame size buffered on a connection that does not hold the active writer session.
 const MAX_UNAUTH_APPLY_FRAME_BYTES: usize = 64 * 1024;
@@ -143,7 +144,9 @@ struct ServerInner {
     active_conns: Mutex<Vec<(u64, Arc<TcpStream>)>>,
     max_connections: usize,
     idle_read_timeout: Duration,
+    // Lock-free mirror of `WriterState::active_session` (`0` = none) for pre-alloc/timeout checks.
     active_session_id: AtomicU64,
+    // Monotonic session IDs starting at 1 (`0` is reserved for "no active writer").
     next_session_id: AtomicU64,
     unavailable: AtomicBool,
     stop: AtomicBool,
@@ -452,8 +455,7 @@ impl ServerInner {
                 let want_snap = if force_snapshot || db.snapshot_recommended() {
                     if !db.stats().snapshot_in_progress {
                         if let Some(prev) = st.inflight_snap.take() {
-                            // `db` borrow ends after this branch; wait() is non-blocking here
-                            // because `snapshot_in_progress` is already false.
+                            // `snapshot_in_progress` is already false, so `wait()` only awaits result publication.
                             match prev.wait() {
                                 Ok(_) => st.last_snapshot_error = None,
                                 Err(e) => {
@@ -739,8 +741,8 @@ impl ShardServer {
         )
     }
 
-    /// Open an initialized shard at `shard_root` with explicit connection cap and
-    /// idle read timeout for non-writer connections.
+    /// Open an initialized shard at `shard_root` with explicit connection cap and socket read
+    /// timeout (reaping idle non-writer peers and mid-frame stalls).
     pub fn start_with_limits(
         shard_root: impl AsRef<Path>,
         bind_addr: SocketAddr,
@@ -803,7 +805,7 @@ impl ShardServer {
         if self.inner.stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Wake blocking accept() and unblock every active connection reader immediately.
+        // Wake `accept_loop`'s `poll()` immediately and shut down every active connection.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         {
             let conns = self.inner.active_conns.lock().unwrap();

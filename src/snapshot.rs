@@ -3,8 +3,8 @@
 //!
 //! For online snapshots (`write_snapshot_from_view`), `ReadView` pins the exact committed
 //! state at `end_lsn`, each shard is staged into an owned buffer under its read lock,
-//! the read lock is released before any disk I/O, and the `ReadView` is dropped as soon
-//! as scanning finishes (before `fdatasync` + atomic `rename` + `sync_dir`).
+//! the read lock is released before any disk I/O, and the `ReadView` is dropped once scanning
+//! finishes (before final chunk flush, `Commit` frame, `sync_file`, atomic `rename`, and `sync_dir`).
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -146,6 +146,7 @@ impl SnapshotWriter {
 
         let mut opts = OpenOptions::new();
         opts.write(true);
+        // `create_new` for fresh `SnapshotWriter::create` dirs; truncate for retries in a locked DB dir.
         if exclusive_tmp {
             opts.create_new(true);
         } else {
@@ -267,7 +268,7 @@ impl SnapshotWriter {
         Ok(())
     }
 
-    /// Flush remaining records, write the checksummed `Commit` frame, `fdatasync`,
+    /// Flush remaining records, write the checksummed `Commit` frame, sync via `sync_file`,
     /// atomically rename `__{end_lsn}.snap.tmp` to `{end_lsn}.snap`, and sync the directory.
     pub fn finish(mut self) -> Result<SnapshotStats> {
         if self.poisoned {
@@ -369,14 +370,14 @@ pub fn write_snapshot_from_view(
     for shard_idx in 0..map.shard_count() {
         shard_staging.clear();
         // Copy this shard's visible records under the shard read lock, then release
-        // the lock immediately BEFORE doing any CRC or disk I/O!
+        // the lock before any CRC or disk I/O.
         let n_items = map.stage_shard_for_snapshot(shard_idx, end_lsn, &mut shard_staging);
         if !shard_staging.is_empty() {
             writer.append_encoded_records(&shard_staging, n_items)?;
         }
     }
 
-    // Scanning is done! Release the pinned MVCC view BEFORE flushing/syncing to disk.
+    // Release the pinned MVCC view before final flush, Commit frame, sync_file, rename, and sync_dir.
     drop(view);
 
     writer.finish()

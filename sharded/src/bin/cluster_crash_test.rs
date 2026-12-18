@@ -293,7 +293,7 @@ fn main() {
             acked_lsn = lsn;
         }
 
-        // On even cycles: kill victim shard(s) *during* an in-flight commit_block (producing
+        // On even cycles: kill one victim shard *during* an in-flight commit_block (producing
         // real partial commits across processes where surviving shards committed `target + 1`
         // and the killed shard stayed at `target`).
         let victim_a = cycle % 4;
@@ -305,7 +305,7 @@ fn main() {
                 if delay_us > 0 {
                     std::thread::sleep(Duration::from_micros(delay_us));
                 }
-                // SAFETY: `victim_pid` is our live child process.
+                // SAFETY: `victim_pid` is our live child process; `child.wait()` only runs after `killer.join()`.
                 unsafe {
                     libc::kill(victim_pid, libc::SIGKILL);
                 }
@@ -328,7 +328,7 @@ fn main() {
             let dir_a = procs[victim_a].dir.clone();
             procs[victim_a] = SpawnedShard::spawn(&shardd_bin, dir_a);
         } else {
-            // Odd cycles: kill 2 shards right after commit + live snapshot.
+            // Odd cycles: kill 2 shards right after commit (and recent snapshots).
             drop(coord);
             procs[victim_a].sigkill();
             procs[victim_b].sigkill();
@@ -361,7 +361,7 @@ fn main() {
         verify_cluster_balances(&mut coord, lsn, &expected_bal);
         lsn
     };
-    // Stop all 4 source shard processes cleanly before offline reshard.
+    // Terminate (SIGKILL) all 4 source shard processes before offline reshard.
     drop(procs);
 
     // Offline scale-out: 4 shards -> 8 shards at exact `final_gen0_lsn`!
