@@ -71,4 +71,4 @@ RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test -Zbuild-std --target x86_64-u
 MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test -p ramdb --lib arena::tests
 ```
 
-For benchmark commands (`qualify`, `churn`, `hotread`, `shard_bench`, `tx_bench`) and hardware results, see [docs/benchmarks.md](benchmarks.md).
+For benchmark commands (`qualify`, `churn`, `hotread`, `shard_bench`, `tx_bench`, `storage_probe`) and hardware results, see [docs/benchmarks.md](benchmarks.md).

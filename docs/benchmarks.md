@@ -10,6 +10,122 @@ All write numbers below measure **batched durable throughput** (one `fdatasync` 
 - **`hotread`**: continuous concurrent `Reader` lookups across 262,144 keys (spread keys vs. single hot key).
 - **`shard_bench`**: multi-process `ramdb-shard` cluster over TCP loopback with per-block parallel `ApplyBlock` and cross-shard `GetAt`.
 - **`tx_bench`**: `ramdb-tx` strictly serializable OCC transactions (`rw-disjoint` 2-account transfers across 10k accounts, `rw-hot-64` contended transfers across 64 accounts, `mixed-80-20`, and `ro-4key` zero-fsync reads) in fused local mode and 4-shard disaggregated mode (sync `async_epochs=0` vs pipelined `async_epochs=64`).
+- **`storage_probe`**: flush cost, write bandwidth and a RamDB epoch sweep on one directory. It prints the inputs of the [performance model](#storage-and-the-performance-model).
+
+## Storage and the performance model
+
+A durable commit has two parts: CPU work to apply and encode the writes, and a sync that makes the WAL durable. The CPU part costs about the same on every disk. The sync part depends on the storage under the WAL. It is the main reason the same build commits small transactions 27× faster on one disk than on another disk of the same host.
+
+### The model
+
+```text
+epoch time ≈ put (CPU) + sync
+sync       ≈ flush cost + WAL bytes per commit ÷ write bandwidth
+```
+
+- **Flush cost** is the time of one `fdatasync` after a small append. The device sets it: a drive with power-loss protection (PLP) can acknowledge a flush from its protected cache, and a drive without PLP must first write its cache to flash.
+- **Write bandwidth** is the sustained rate at which the device takes new data.
+- The two terms add. Count all WAL bytes of the commit. Write-ahead (`Config::wal_write_ahead_bytes`) moves the `write(2)` calls into the put phase, but RamDB does not start writeback early (no `sync_file_range`, no `O_DIRECT`). The bytes wait in the page cache, and the device transfer still happens inside `fdatasync`. Write-ahead hides syscall and copy cost, not device transfer.
+- **Break-even commit size** = flush cost × bandwidth. At this size the two terms are equal.
+- **Storage class.** Let r = WAL bytes per commit ÷ break-even. If r < 0.25, the workload is *flush-bound*: a sync costs about one flush, whatever the commit size. If r > 4, it is *bandwidth-bound*: sync time grows with the bytes. Between these, it is *mixed*.
+
+What each benchmark stresses:
+
+| Benchmark | WAL bytes per commit | Stresses |
+| --- | --- | --- |
+| `tx_bench` | ~1 KB per batch of ~16 transactions (assumed; the probe's `class_tx_batch` uses this size) | Flush cost. In 4-shard mode, 5 WALs (1 transaction-coordinator (TC) WAL + 4 shard WALs) flush on one device at the same time. |
+| `qualify` | 9.4 MB per epoch | Flush cost and bandwidth. The online snapshot (151 MB) is bandwidth. |
+| `churn` | 25.3 MB per epoch | Bandwidth. |
+| Reopen, verify, `hotread`, read-only `tx_bench` | none | CPU and memory. The same on every disk. |
+
+tmpfs has no device. `fdatasync` returns at once, and the probe's "bandwidth" is the memory-copy rate of `write(2)`. Write-ahead copies most bytes during the put phase, so sync copies only the tail. The model and the classes do not apply to tmpfs. On Linux tmpfs and ramfs, the probe prints `NA` for the break-even size, the classes and the predicted syncs. Use tmpfs to see the CPU ceiling.
+
+### Measure your disk
+
+`storage_probe NEW_DIR` measures the model inputs with the syscalls RamDB uses: `writev`, then `fdatasync` on Linux, or `fsync(2)` on macOS (`F_FULLFSYNC` with `--full-fsync`). RamDB's default `Config` uses `F_FULLFSYNC` on macOS; pass `--full-fsync` to measure that. The benchmarks and the probe default use `fsync(2)`. Point `NEW_DIR` at the volume that will hold the WAL. The probe creates `NEW_DIR`, writes about 2 GiB in it, and removes it at the end. A run takes 4–15 s on the disks below. `--quick` uses fewer samples and smaller sizes.
+
+1. **Flush cost:** append 4 KiB, then sync, 2,000 times. Each append grows the file, as RamDB's WAL appends do (no preallocation), so each sync also commits a size change.
+2. **Write + sync:** 64 KiB, 1 MiB, 8 MiB and 32 MiB, each written and then synced.
+3. **Sustained bandwidth:** 2 GiB in 1 MiB writes, one sync at the end. The data is random but repeats every 1 MiB, so storage that deduplicates or compresses shows a bandwidth that is too high.
+4. **Concurrent flush:** 5 files, one thread each, 4 KiB append + sync. This models 4-shard `ramdb-tx` on one device.
+5. **Epoch sweep:** a real `Database` commits 5 epochs at each size. It uses the default `Config`, except that `full_fsync` follows `--full-fsync` and sync statistics are on. The probe prints the measured sync next to the model's prediction.
+
+The probe prints one `key=value` line per metric on stdout, including the break-even size and the class of the three reference workloads. A human summary goes to stderr.
+
+### Three mounts on one host
+
+Same build and host as the Linux tables below (AMD EPYC 9554, Linux 6.18, ext4 on both block devices), 2026-12-18:
+
+| Mount | Device | Flush p50 / p99 | Bandwidth | Break-even | 5-file flush p50 / p99 | Class: `tx_bench` / `qualify` / `churn` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `md0` | 2× Samsung 990 PRO 4 TB, RAID0, no PLP | 5.57 / 6.90 ms | 4,033 MB/s | 22.4 MB | 9.80 / 17.0 ms | flush-bound / mixed / mixed |
+| PLP NVMe | Micron 7450 PRO 480 GB, PLP | 81 / 113 µs | 559 MB/s | 45 KB | 159 / 440 µs | flush-bound / bandwidth-bound / bandwidth-bound |
+| tmpfs | RAM | 2.4 / 5.2 µs | 3,475 MB/s (memory copy) | — | 2.4 / 5.7 µs | — |
+
+`md0` has a slow flush and high bandwidth. The PLP NVMe has a fast flush and modest bandwidth. Their break-even sizes differ by 500×.
+
+Epoch sweep, sync time per commit, measured / predicted:
+
+| Mount | 64 KiB | 1 MiB | 8 MiB | 32 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| `md0` | 5.94 / 5.58 ms | 6.62 / 5.83 ms | 8.17 / 7.65 ms | 16.0 / 13.9 ms |
+| PLP NVMe | 0.27 / 0.20 ms | 0.83 / 1.96 ms | 13.9 / 15.1 ms | 48.8 / 60.1 ms |
+| tmpfs | 0.09 ms | 0.40 ms | 0.58 ms | 0.47 ms |
+
+At 8 MiB and 32 MiB the prediction is within 25% of the measured sync on both block devices. The model is a first-order estimate. Measured sync can be lower than the prediction when the device or the kernel overlaps part of the transfer with other work: see the PLP NVMe at 1 MiB, and `md0` in `qualify` and `churn` below.
+
+### Workloads across the three mounts
+
+Each benchmark ran 3 times on each mount, with runs interleaved across mounts. Cells show the median of 3 runs (min–max). No run had more than 1.1 co-tenant cores.
+
+`qualify` (64 workers, `WA=16384`: 16 KiB write-ahead, `Config::wal_write_ahead_bytes`; 9.4 MB WAL per epoch):
+
+| Mount | Grow | Replace | Grow sync p50 | Replace sync p50 | Predicted sync | Snapshot | Total |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `md0` | 6.88M/s (6.39–7.36) | 7.10M/s (6.51–7.23) | 5.43 ms (5.29–6.88) | 5.35 ms (5.31–6.58) | 7.9 ms | 184 ms | 3.03 s |
+| PLP NVMe | 1.80M/s (1.61–4.08) | 2.94M/s (2.43–3.95) | 29.1 ms (12.5–36.1) | 17.0 ms (12.4–22.3) | 17.0 ms | 411 ms | 4.63 s |
+| tmpfs | 13.30M/s (13.16–13.32) | 13.79M/s (13.46–13.83) | 1.47 ms (1.41–1.51) | 1.21 ms (1.17–1.23) | — | 195 ms | 2.55 s |
+
+On `md0`, `qualify` is mixed: the 5.6 ms flush is the larger term, and 4 GB/s moves an epoch in about 2.3 ms. On the PLP NVMe it is bandwidth-bound: 9.4 MB at 559 MB/s takes about 17 ms. Throughput drops to less than half, and the snapshot takes twice as long. Here the disk with the slow flush wins. The PLP NVMe sync also moves from run to run (12–43 ms per epoch) on a quiet host, so read the range. On `md0` the measured sync is close to the flush cost alone, and the model over-predicts by about 50%. Treat the sum as an upper estimate there.
+
+`churn` (8 writers + 2 readers, 200 epochs, `WA=16384`, 25.3 MB WAL per epoch):
+
+| Mount | Put p50 | Put p95 | Sync p50 | Sync p95 | Predicted sync | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| `md0` | 12.88 ms (12.68–13.00) | 14.86 ms (14.78–15.05) | 7.76 ms (7.51–7.85) | 10.40 ms (9.40–11.13) | 11.8 ms | 5.14 s (5.04–5.16) |
+| PLP NVMe | 13.28 ms (13.28–13.36) | 14.14 ms (14.00–14.43) | 41.70 ms (37.35–41.84) | 52.33 ms (48.74–57.41) | 45.4 ms | 12.90 s (12.17–13.11) |
+| tmpfs | 13.40 ms (13.36–13.62) | 16.01 ms (15.95–16.25) | 0.31 ms (0.30–0.33) | 0.41 ms (0.40–0.46) | — | 3.65 s (3.65–3.67) |
+
+Put is CPU work and costs the same on all three mounts. Sync makes the difference: the PLP NVMe is bandwidth-bound, and a full run takes 2.5× as long as on `md0`.
+
+`tx_bench` (32 threads, 5 s, 10,000 accounts), tx/s (p50 latency):
+
+| Mode | Workload | `md0` | PLP NVMe | tmpfs |
+| --- | --- | --- | --- | --- |
+| Local (fused) | `rw-disjoint` | 3,698 (8.7 ms) | 100,421 (315 µs) | 161,802 (195 µs) |
+| Local (fused) | `rw-hot-64` | 2,729 (9.4 ms) | 72,769 (303 µs) | 105,374 (205 µs) |
+| 4-shard sync (`0`) | `rw-disjoint` | 1,172 (26.4 ms) | 40,049 (786 µs) | 65,014 (472 µs) |
+| 4-shard sync (`0`) | `rw-hot-64` | 1,020 (26.3 ms) | 29,335 (748 µs) | 47,061 (461 µs) |
+| 4-shard async (`64`) | `rw-disjoint` | 1,857 (16.8 ms) | 54,461 (572 µs) | 74,425 (421 µs) |
+| 4-shard async (`64`) | `rw-hot-64` | 1,175 (21.2 ms) | 32,940 (683 µs) | 55,148 (384 µs) |
+
+The spread was under 20% of the median for every row except local `rw-disjoint` on tmpfs (126,750–187,193 tx/s) and 4-shard async `rw-hot-64` on `md0` (1,005–1,275 tx/s). A commit of about 1 KB (assumed typical size) is far below break-even on both block devices, so flush cost sets the rate. The PLP NVMe runs local `rw-disjoint` 27× faster than `md0`. In 4-shard mode, 5 WALs share one device: on `md0` the 5-file flush p50 is 9.8 ms, against 5.6 ms for one file. Pipelined shipping (`tx_bench --async-epochs 64`, which sets `ShardedTxConfig::max_inflight_epochs`) overlaps TC and shard flushes. It adds 58% to `rw-disjoint` on `md0`, 36% on the PLP NVMe and 14% on tmpfs.
+
+### Tuning for your disk
+
+- Run `storage_probe` on the WAL volume. Compare your WAL bytes per commit with the break-even size.
+- **Flush-bound** (small commits, most often on drives without PLP): a sync costs about one flush, whatever the size. Put more work in each commit. Batch client writes and acknowledge them after one sync (see [group_commit.rs](../crates/ramdb/examples/group_commit.rs)), or use larger epochs. Both raise commit latency, because each write waits for the rest of its batch. On `md0`, a 64 KiB commit syncs in 5.9 ms and an 8 MiB commit in 8.2 ms.
+- **Bandwidth-bound** (large commits on a drive with modest bandwidth): sync time grows with the bytes, and larger epochs do not help per byte. Watch the WAL bytes per operation (value size and record overhead) and the snapshot size, because snapshots also write at the device bandwidth. Write-ahead does not shorten the device transfer. Shards on separate devices each get their own bandwidth.
+- **Several WALs on one device** share its flushes. Sharded `ramdb-tx` on one host pays this cost. Pipelined async mode (`ShardedTxConfig::max_inflight_epochs > 0`) overlaps the TC and shard flushes. It helps most when the flush cost is high. It is opt-in and has operational requirements, such as single-TC exclusivity and shard ring sizing: see [the `ramdb-tx` contract](../crates/ramdb-tx/README.md#concurrency--durability-contract) before you turn it on.
+- **tmpfs** shows the CPU ceiling. It is not durable. Use it to separate CPU cost from storage cost, not to hold production data.
+
+### Noise
+
+Host noise can look like a storage effect. The numbers above follow these rules. Follow them when you repeat the measurements:
+
+- Each benchmark runs 3 times per mount, interleaved across mounts to spread host drift. Tables show the median and the range.
+- Record co-tenant CPU for each run: the host busy CPU (user + nice + system + steal) from `/proc/stat` minus the benchmark's own CPU, over the run. Interrupt time is left out, because sharded `tx_bench` causes loopback softirq work that would read as co-tenant load. Runs with more than 2 co-tenant cores on average are not used.
+- Co-tenant CPU does not catch device-level variation. The PLP NVMe `qualify` sync moved between 12 and 43 ms per epoch from run to run with no other CPU or I/O load. Look at the range, not only the median.
 
 ## Linux — AMD EPYC 9554 (64c / 128t, Linux 6.18, `/dev/md0` ext4 `fdatasync`)
 
@@ -24,7 +140,7 @@ Because live KV records and `> 32 B` MVCC history up to 32 KiB live in `ramdb`'s
 | `qualify` 64w | glibc (default) | 3.25 / 3.39 ms | 6.06 / 6.56 ms | **7.04M / 6.58M/s** | 318 / 360 ms | 3.54 s | **424.2 MB** |
 | `qualify` 64w | jemalloc (ref) | 3.37 / 3.57 ms | 6.15 / 6.51 ms | 6.88M / 6.50M/s | 332 / 349 ms | 3.05 s | 671.6 MB |
 
-Hot-key overwrite on `qualify` is `0.58–0.80M ops/s`. Disk `fdatasync` floor on this volume is ~5–6 ms.
+Hot-key overwrite on `qualify` is `0.58–0.80M ops/s`. For the flush cost and bandwidth of this volume, see [Three mounts on one host](#three-mounts-on-one-host).
 
 ### `churn` — Mixed-Size Churn with Concurrent Readers & Online Snapshots
 
@@ -101,7 +217,7 @@ Caveats:
 
 ## Reproducing
 
-`qualify`, `churn`, and `hotread` require a fresh directory path (remove `/tmp/ramdb-*` before re-running):
+`qualify`, `churn`, `hotread`, and `storage_probe` require a fresh directory path (remove `/tmp/ramdb-*` before re-running). On many Linux hosts `/tmp` is tmpfs: to measure a disk, give a path on that disk.
 
 ```bash
 # qualify: NEW_DIR 0|16384 [WORKERS] (default 8)
@@ -120,4 +236,11 @@ cargo run --release -p ramdb-shard --bin shard_bench -- /tmp/ramdb-shard-bench 4
 # tx_bench: --mode local|sharded [--shards N] [--async-epochs N] [--threads N] [--secs N] [--dir NEW_DIR]
 cargo run --release -p ramdb-tx --bin tx_bench -- --mode local --threads 32 --secs 5
 cargo run --release -p ramdb-tx --bin tx_bench -- --mode sharded --shards 4 --async-epochs 64 --threads 32 --secs 5
+```
+
+To place a disk on the [performance model](#storage-and-the-performance-model), run `storage_probe` on it. To compare mounts, run `qualify` (64 workers, `WA=16384`), `churn` (200 rounds) and `tx_bench` (local, 4-shard sync and async, `--dir` on the mount) on each mount, and follow the [noise](#noise) rules.
+
+```bash
+# storage_probe: NEW_DIR [--full-fsync] [--quick]
+cargo run --release -p ramdb-tools --bin storage_probe -- /mnt/disk/ramdb-probe
 ```

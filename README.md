@@ -128,7 +128,7 @@ RamDB combines RAMCloud’s in-memory storage model with Silo’s epoch-based gr
 | [crates/ramdb/](crates/ramdb/) | Core storage engine, integration tests, and I/O fault tests |
 | [crates/ramdb-shard/README.md](crates/ramdb-shard/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, `ShardReadPool`, sizing guide, and offline resharding |
 | [crates/ramdb-tx/README.md](crates/ramdb-tx/README.md) | `ramdb-tx` Deuteronomy-style strictly serializable OCC transaction layer (`open_local` fused and `open_sharded` disaggregated with opt-in async redo shipping) |
-| [crates/ramdb-tools/](crates/ramdb-tools/) | Internal benchmark (`qualify`, `churn`, `hotread`) and `SIGKILL` crash-oracle (`crash_test`) binaries |
+| [crates/ramdb-tools/](crates/ramdb-tools/) | Internal benchmark (`qualify`, `churn`, `hotread`, `storage_probe`) and `SIGKILL` crash-oracle (`crash_test`) binaries |
 
 ```bash
 cargo test --workspace
