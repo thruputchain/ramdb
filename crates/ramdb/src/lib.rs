@@ -129,7 +129,11 @@ pub struct Config {
     /// the commit's `fdatasync`. The call can block the WAL thread while the device queue is
     /// full, which slows producers once write-ahead backpressure applies. Any error from the call
     /// poisons the WAL like a write error, including `ENOSYS`/`EPERM` from a sandbox that denies
-    /// it: set 0 there. No effect on other platforms. 0 disables.
+    /// it: leave it at 0 there. No effect on other platforms. 0 (the default) disables.
+    ///
+    /// Off by default: on a bandwidth-bound device, blocks that commit while a full snapshot is
+    /// writing had a slower tail with it on. See `docs/benchmarks.md#early-writeback`. 1 MiB is
+    /// the value measured there.
     pub wal_writeback_bytes: usize,
     /// Collect detailed per-phase timing breakdown in `SyncStats`.
     pub collect_sync_stats: bool,
@@ -164,7 +168,7 @@ impl Default for Config {
             write_heads,
             wal_file_threshold: DEFAULT_WAL_FILE_THRESHOLD,
             wal_write_ahead_bytes: 16 * 1024,
-            wal_writeback_bytes: 1024 * 1024,
+            wal_writeback_bytes: 0,
             collect_sync_stats: false,
             full_fsync: true,
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,

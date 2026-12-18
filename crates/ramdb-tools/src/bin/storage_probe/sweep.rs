@@ -46,10 +46,12 @@ pub fn epoch_sweep(
     sizes: &[u64],
     epochs: usize,
     full_fsync: bool,
+    writeback_bytes: usize,
 ) -> ramdb::Result<Vec<SweepRow>> {
     let cfg = Config {
         collect_sync_stats: true,
         full_fsync,
+        wal_writeback_bytes: writeback_bytes,
         ..Config::default()
     };
     let rows = Database::open(dir, cfg).and_then(|mut db| {
@@ -137,7 +139,7 @@ mod tests {
     #[test]
     fn sweep_reports_one_row_per_size_with_wal_bytes() {
         let dir = std::env::temp_dir().join(format!("storage-probe-sweep-{}", std::process::id()));
-        let rows = epoch_sweep(&dir, &[64 * 1024, 256 * 1024], 2, false).unwrap();
+        let rows = epoch_sweep(&dir, &[64 * 1024, 256 * 1024], 2, false, 0).unwrap();
         assert_eq!(rows.len(), 2);
         for r in &rows {
             assert_eq!(r.ops, r.target_bytes as usize / RECORD_BYTES);

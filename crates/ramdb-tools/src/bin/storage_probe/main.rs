@@ -3,13 +3,15 @@
 //! measured sync with the estimate from `model::predict_sync_s`: the flush cost
 //! plus the WAL transfer that early writeback did not overlap with the puts.
 //!
-//! Usage: storage_probe NEW_DIR [--full-fsync] [--quick]
+//! Usage: storage_probe NEW_DIR [--full-fsync] [--quick] [--writeback-bytes N]
 //!
 //! The probe creates NEW_DIR, writes only inside it and removes it at the end.
 //! It refuses a path that exists. On macOS the probe syncs with `fsync(2)`, as
 //! the benchmarks do; RamDB's default `Config` uses `F_FULLFSYNC`, and
 //! `--full-fsync` measures that. The flag has no effect elsewhere. `--quick`
-//! uses fewer samples and smaller sizes.
+//! uses fewer samples and smaller sizes. `--writeback-bytes N` sets
+//! `Config::wal_writeback_bytes` for the epoch sweep (default: the `Config` default, 0).
+//! It has an effect only on Linux.
 //!
 //! Stdout has one `key=value` line per metric. Scripts parse these names, so
 //! keep them stable. Units follow the suffix: `_us` microseconds, `_ms`
@@ -54,6 +56,7 @@ struct Args {
     dir: PathBuf,
     full_fsync: bool,
     quick: bool,
+    writeback_bytes: usize,
 }
 
 struct Params {
@@ -97,10 +100,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut dir = None;
     let mut full_fsync = false;
     let mut quick = false;
-    for arg in args.iter().skip(1) {
+    let mut writeback_bytes = ramdb::Config::default().wal_writeback_bytes;
+    let mut it = args.iter().skip(1);
+    while let Some(arg) = it.next() {
         match arg.as_str() {
             "--full-fsync" => full_fsync = true,
             "--quick" => quick = true,
+            "--writeback-bytes" => {
+                writeback_bytes = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--writeback-bytes needs a byte count")?;
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
             path if dir.is_none() => dir = Some(PathBuf::from(path)),
             extra => return Err(format!("unexpected argument {extra}")),
@@ -111,6 +122,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         dir,
         full_fsync,
         quick,
+        writeback_bytes,
     })
 }
 
@@ -149,6 +161,8 @@ struct Measured {
     bandwidth: Option<f64>,
     conc_p50: f64,
     conc_p99: f64,
+    /// `wal_writeback_bytes` the sweep ran with, 0 where early writeback does not apply.
+    writeback_bytes: usize,
     rows: Vec<SweepRow>,
 }
 
@@ -178,7 +192,7 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
     put("concurrent_flush_p50_us", us(m.conc_p50));
     put("concurrent_flush_p99_us", us(m.conc_p99));
 
-    put("wal_writeback_bytes", writeback_threshold().to_string());
+    put("wal_writeback_bytes", m.writeback_bytes.to_string());
 
     let bw = model_bandwidth(m, model_applies);
     let break_even = bw.map(|b| break_even_bytes(m.flush_p50, b));
@@ -229,16 +243,6 @@ fn predict_row(flush_s: f64, row: &SweepRow, bandwidth_bps: f64) -> f64 {
         })
         .collect();
     percentile(&mut preds, 50.0)
-}
-
-/// Early-writeback threshold the sweep runs with: the default `Config`, which only applies it on
-/// Linux.
-fn writeback_threshold() -> usize {
-    if cfg!(target_os = "linux") {
-        ramdb::Config::default().wal_writeback_bytes
-    } else {
-        0
-    }
 }
 
 /// Runs all phases and returns the stdout `key=value` pairs in print order.
@@ -329,7 +333,13 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
     let sizes: Vec<u64> = SIZES.iter().map(|&(_, s)| s).collect();
     let rows = phase(
         "epoch sweep",
-        sweep::epoch_sweep(&dir.join("sweep"), &sizes, p.sweep_epochs, ff),
+        sweep::epoch_sweep(
+            &dir.join("sweep"),
+            &sizes,
+            p.sweep_epochs,
+            ff,
+            args.writeback_bytes,
+        ),
     )?;
 
     let m = Measured {
@@ -340,6 +350,11 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
         bandwidth,
         conc_p50,
         conc_p99,
+        writeback_bytes: if cfg!(target_os = "linux") {
+            args.writeback_bytes
+        } else {
+            0
+        },
         rows,
     };
 
@@ -425,6 +440,14 @@ mod tests {
         assert!(a.quick && !a.full_fsync);
         assert!(parse_args(&["p".into()]).is_err());
         assert!(parse_args(&["p".into(), "/x".into(), "--bogus".into()]).is_err());
+        let a = parse_args(&[
+            "p".into(),
+            "/x".into(),
+            "--writeback-bytes".into(),
+            "4096".into(),
+        ]);
+        assert_eq!(a.unwrap().writeback_bytes, 4096);
+        assert!(parse_args(&["p".into(), "/x".into(), "--writeback-bytes".into()]).is_err());
     }
 
     fn measured(bandwidth: Option<f64>) -> Measured {
@@ -436,6 +459,7 @@ mod tests {
             bandwidth,
             conc_p50: 150e-6,
             conc_p99: 300e-6,
+            writeback_bytes: 0,
             rows: SIZES
                 .iter()
                 .map(|&(_, size)| SweepRow {
