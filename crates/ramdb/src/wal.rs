@@ -979,7 +979,13 @@ mod tests {
         let epoch = db.begin_epoch();
         put_chunks(&epoch, 0, below).unwrap();
         assert_eq!(epoch.sync().unwrap(), 1);
-        assert_eq!(db.last_sync_stats().unwrap().writeback_bytes, 0);
+        let stats = db.last_sync_stats().unwrap();
+        // Pins `CHUNK_WIRE_BYTES`: one 4096 B payload (+ 16 B frame header) per put.
+        assert_eq!(
+            stats.bytes_early + stats.bytes_synced,
+            below as usize * 4096
+        );
+        assert_eq!(stats.writeback_bytes, 0);
         // Epoch 2 crosses it: writeback covers at least two whole pages of this epoch only.
         let above = chunks_for_pages(5);
         let epoch = db.begin_epoch();

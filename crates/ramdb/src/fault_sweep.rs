@@ -2,7 +2,8 @@
 //!
 //! Systematically injects an I/O error at every `skip = 0, 1, 2, ...` across all hooked
 //! filesystem operations (`open`, `read_dir`, `read`, `writev`, `set_len`, `sync_file`,
-//! `rename`, `remove_file`, `sync_dir`) in both one-shot and persistent modes, plus torn
+//! `rename`, `remove_file`, `sync_dir`, and on Linux `start_writeback`) in both one-shot and
+//! persistent modes, plus torn
 //! partial writes (`ENOSPC`). After every injected fault, verifies clean shutdown, lock
 //! release, exact recovery within `[acked_lsn, attempted_lsn]`, full key/tag/value oracle
 //! equivalence, shard invariant audits, and clean post-recovery writes.
@@ -462,6 +463,144 @@ fn fault_sweep_write_snapshot_cleanup_one_shot_and_persistent() {
     assert!(
         total_steps > 80,
         "expected substantial fault sweep coverage"
+    );
+}
+
+/// Nth-op sweep over the early-writeback path (Linux only). The shared write sweep above uses
+/// write-ahead 0, tiny values and a 512 B rollover, so it never reaches a whole page; this one
+/// writes each 4 KiB chunk on the write-ahead path and crosses page boundaries every epoch.
+#[cfg(target_os = "linux")]
+#[test]
+fn fault_sweep_early_writeback_one_shot_and_persistent() {
+    const CHUNK_WIRE_BYTES: u64 = 16 + 4096;
+    let guard = FaultGuard::disarmed();
+    let _hash_guard = TestHashSeedGuard::install(0x5555_6666_7777_8888);
+    let page = crate::os::page_size();
+    let cfg = Config {
+        wal_file_threshold: 1 << 30,
+        wal_write_ahead_bytes: 4096,
+        wal_writeback_bytes: page as usize,
+        ..sweep_cfg()
+    };
+    let chunks = (2 * page).div_ceil(CHUNK_WIRE_BYTES) + 1;
+    let value = vec![0xA5; 4096 - 16];
+    let epoch_keys = |first: u64| (first..first + chunks).map(|k| k.to_le_bytes().to_vec());
+
+    let s0 = KvState::new();
+    let mut s1 = s0.clone();
+    for k in epoch_keys(0) {
+        s1.insert(k, (0, value.clone()));
+    }
+    let mut s2 = s1.clone();
+    for k in epoch_keys(1000) {
+        s2.insert(k, (0, value.clone()));
+    }
+    let epochs = [(1u64, 0u64, &s0, &s1), (2, 1000, &s1, &s2)];
+
+    let mut total_steps = 0usize;
+    for profile in PROFILES {
+        let mut profile_fired_mask = 0u16;
+        let mut skip = 0usize;
+        loop {
+            let dir = TempDirGuard(fresh_sim_dir("fault-sweep-writeback"));
+            guard.set(Some(FaultSpec::FailNth {
+                skip,
+                persistent: profile.persistent,
+                partial_write_bytes: profile.partial_write_bytes,
+                raw_os_error: profile.raw_os_error,
+            }));
+
+            let mut valid_states: Vec<(u64, &KvState)> = vec![(0, &s0)];
+            let mut failed_op_seen = false;
+            'workload: {
+                let mut db = match Database::open(&dir.0, cfg.clone()) {
+                    Ok(db) => db,
+                    Err(Error::Io(_)) => {
+                        failed_op_seen = true;
+                        break 'workload;
+                    }
+                    Err(e) => panic!("profile={} skip={skip}: open error: {e:?}", profile.name),
+                };
+                for (lsn, first_key, before, after) in epochs {
+                    let epoch = db.begin_epoch();
+                    let mut w = epoch.writer();
+                    for k in epoch_keys(first_key) {
+                        match w.put(&k, &value) {
+                            Ok(()) => epoch.wait_for_wal_idle(),
+                            Err(Error::Io(_)) => {
+                                failed_op_seen = true;
+                                break 'workload;
+                            }
+                            Err(e) => {
+                                panic!("profile={} skip={skip}: put error: {e:?}", profile.name)
+                            }
+                        }
+                    }
+                    valid_states = vec![(lsn - 1, before), (lsn, after)];
+                    match epoch.sync() {
+                        Ok(got) => {
+                            assert_eq!(got, lsn);
+                            valid_states = vec![(lsn, after)];
+                        }
+                        Err(Error::Io(_)) => {
+                            failed_op_seen = true;
+                            break 'workload;
+                        }
+                        Err(e) => panic!("profile={} skip={skip}: sync error: {e:?}", profile.name),
+                    }
+                }
+            }
+
+            let fired = guard.fired_count();
+            let first_op = guard.first_fired_op();
+            let foreground_fault_fired = guard.foreground_fault_fired();
+            if let Some(op) = first_op {
+                profile_fired_mask |= op.bit();
+            }
+            guard.set(None);
+            let ctx = format!(
+                "profile={} skip={skip} fired={fired} first_op={first_op:?} failed_op_seen={failed_op_seen}",
+                profile.name
+            );
+            if foreground_fault_fired {
+                assert!(
+                    failed_op_seen,
+                    "{ctx}: fault fired without surfacing Error::Io"
+                );
+            }
+            verify_recovered_db(&dir.0, &cfg, &valid_states, &ctx)
+                .unwrap_or_else(|e| panic!("{e}"));
+
+            total_steps += 1;
+            if fired == 0 {
+                assert!(
+                    !failed_op_seen,
+                    "{ctx}: workload failed although no fault fired"
+                );
+                break;
+            }
+            skip += 1;
+            assert!(
+                skip < 512,
+                "profile={}: sweep did not terminate",
+                profile.name
+            );
+        }
+        for required in [
+            FaultOpKind::Write,
+            FaultOpKind::Writeback,
+            FaultOpKind::SyncFile,
+        ] {
+            assert!(
+                profile_fired_mask & required.bit() != 0,
+                "profile={}: never injected a fault on {required:?} (mask={profile_fired_mask:#06x})",
+                profile.name
+            );
+        }
+    }
+    assert!(
+        total_steps > 20,
+        "expected substantial writeback sweep coverage"
     );
 }
 

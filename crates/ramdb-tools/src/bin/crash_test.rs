@@ -66,6 +66,7 @@ fn crash_cfg() -> Config {
         write_heads: 8,
         wal_file_threshold: 256 * 1024, // frequent WAL rollovers
         wal_write_ahead_bytes: 8 * 1024,
+        wal_writeback_bytes: 16 * 1024, // early writeback (Linux) in every ~50 KB epoch
         collect_sync_stats: false,
         full_fsync: false,
         ..Config::default()
