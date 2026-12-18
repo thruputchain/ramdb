@@ -27,7 +27,8 @@ pub const SEGMENT_BYTES: usize = 64 * 1024;
 pub const MAX_SEGMENT_RECORD_BYTES: usize = 32 * 1024;
 
 const SEGS_PER_CHUNK: usize = 64;
-const CHUNK_BYTES: usize = SEGS_PER_CHUNK * SEGMENT_BYTES;
+/// Virtual byte size of each `mmap` chunk leased from the OS (4 MiB = 64 x 64 KiB segments).
+pub const CHUNK_BYTES: usize = SEGS_PER_CHUNK * SEGMENT_BYTES;
 /// Warm segment cache kept faulted across the whole database (128 * 64 KiB = 8 MiB max).
 const MAX_WARM_SEGMENTS: usize = 128;
 /// Keep at least this many total 4 MiB chunks mapped before unmapping a fully cold chunk.
@@ -100,14 +101,12 @@ impl SegmentPool {
 
     /// Number of 64 KiB segments currently checked out to shards.
     #[inline]
-    #[allow(dead_code)]
     pub fn checked_out_segments(&self) -> usize {
         self.checked_out.load(Ordering::Relaxed)
     }
 
     /// Number of 4 MiB `mmap` chunks currently mapped.
     #[inline]
-    #[allow(dead_code)]
     pub fn mapped_chunks(&self) -> usize {
         self.mapped_chunks.load(Ordering::Relaxed)
     }

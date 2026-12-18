@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
-use crate::arena::{MAX_SEGMENT_RECORD_BYTES, SEGMENT_BYTES, Segment, SegmentPool};
+use crate::arena::{CHUNK_BYTES, MAX_SEGMENT_RECORD_BYTES, SEGMENT_BYTES, Segment, SegmentPool};
 use crate::crc32c::crc32c;
 use crate::error::{Error, Result};
 use crate::format::{
@@ -126,6 +126,10 @@ struct ShardArena {
     /// Fallback storage for records > `MAX_SEGMENT_RECORD_BYTES` (live: `key || val`; old: `val`).
     large_items: Vec<Option<Box<[u8]>>>,
     free_large_ids: Vec<u32>,
+    large_items_bytes: usize,
+    /// Bytes held by `OldValue::Arena` historical payloads across arena segments (aligned stride)
+    /// and `large_items` (exact boxed slice length).
+    old_payload_bytes: usize,
     relocated_bytes: u64,
     #[cfg(test)]
     oom_skipped_victims: u64,
@@ -146,6 +150,8 @@ impl ShardArena {
             clean_hint: false,
             large_items: Vec::new(),
             free_large_ids: Vec::new(),
+            large_items_bytes: 0,
+            old_payload_bytes: 0,
             relocated_bytes: 0,
             #[cfg(test)]
             oom_skipped_victims: 0,
@@ -268,6 +274,7 @@ impl ShardArena {
         buf.extend_from_slice(key);
         buf.extend_from_slice(val);
         let boxed = buf.into_boxed_slice();
+        self.large_items_bytes += boxed.len();
         let idx = if let Some(id) = self.free_large_ids.pop() {
             self.large_items[id as usize] = Some(boxed);
             id
@@ -432,6 +439,8 @@ impl ShardArena {
                 let val_copy = self.large_items[src_off as usize].as_deref().unwrap()[klen..]
                     .to_vec()
                     .into_boxed_slice();
+                self.large_items_bytes += val_copy.len();
+                self.old_payload_bytes += val_copy.len();
                 let idx = if let Some(id) = self.free_large_ids.pop() {
                     self.large_items[id as usize] = Some(val_copy);
                     id
@@ -453,6 +462,7 @@ impl ShardArena {
             dst.live_bytes += stride as u32;
             self.total_live_bytes += stride;
             self.total_used_bytes += stride;
+            self.old_payload_bytes += stride;
             return Ok((
                 NonZeroU32::new(seg_idx + 1).unwrap(),
                 dst_off as u32,
@@ -499,6 +509,7 @@ impl ShardArena {
         }
         self.total_live_bytes += stride;
         self.total_used_bytes += stride;
+        self.old_payload_bytes += stride;
         Ok((
             NonZeroU32::new((dst_seg_idx as u32) + 1).unwrap(),
             dst_off as u32,
@@ -543,9 +554,24 @@ impl ShardArena {
     }
 
     #[inline]
+    fn free_old_record(&mut self, seg_id: NonZeroU32, off: u32, len: u32) {
+        let bytes = if seg_id.get() == LARGE_SEG_ID {
+            len as usize
+        } else {
+            align4(REC_HEADER_BYTES + len as usize)
+        };
+        self.old_payload_bytes -= bytes;
+        self.free_record(seg_id, off);
+    }
+
+    #[inline]
     fn free_record(&mut self, seg_id: NonZeroU32, off: u32) {
         if seg_id.get() == LARGE_SEG_ID {
-            self.large_items[off as usize] = None;
+            let old = self.large_items[off as usize].take();
+            debug_assert!(old.is_some(), "double free of large_items slot {off}");
+            if let Some(b) = old {
+                self.large_items_bytes -= b.len();
+            }
             self.free_large_ids.push(off);
             return;
         }
@@ -714,6 +740,8 @@ impl ShardArena {
     /// Release all empty segments and shrink metadata vectors when no live bytes remain.
     fn release_if_empty(&mut self) {
         debug_assert_eq!(self.total_live_bytes, 0);
+        debug_assert_eq!(self.large_items_bytes, 0);
+        debug_assert_eq!(self.old_payload_bytes, 0);
         if let Some(idx) = self.fresh_head.take() {
             self.drop_segment(idx);
         }
@@ -916,6 +944,13 @@ impl ShardTable {
             (self.old_versions.len() - self.free_old.len()) + (self.occupied - self.live_len)
         );
         debug_assert!(self.arena.total_live_bytes <= self.arena.total_used_bytes);
+        debug_assert!(
+            self.arena.old_payload_bytes
+                <= self
+                    .arena
+                    .total_live_bytes
+                    .saturating_add(self.arena.large_items_bytes)
+        );
     }
 
     #[cfg(test)]
@@ -982,8 +1017,8 @@ impl ShardTable {
                 &mut self.old_versions[old_idx as usize].value,
                 OldValue::Tombstone,
             );
-            if let OldValue::Arena { seg_id, off, .. } = old_val {
-                self.arena.free_record(seg_id, off);
+            if let OldValue::Arena { seg_id, off, len } = old_val {
+                self.arena.free_old_record(seg_id, off, len);
             }
             let mut buf = [0u8; INLINE_OLD_VAL_BYTES];
             let src = self.arena.get_val_slice(src_seg_id, src_off, src_key_len);
@@ -1014,8 +1049,8 @@ impl ShardTable {
             &mut self.old_versions[old_idx as usize].value,
             OldValue::Tombstone,
         );
-        if let OldValue::Arena { seg_id, off, .. } = prev_val {
-            self.arena.free_record(seg_id, off);
+        if let OldValue::Arena { seg_id, off, len } = prev_val {
+            self.arena.free_old_record(seg_id, off, len);
         }
         let (new_seg_id, new_off, new_len) = self.arena.alloc_old_from_existing(
             OWNER_OLD_BIT | old_idx,
@@ -1449,8 +1484,8 @@ impl ShardTable {
                     dead_prev.tag = if was_removed { 0 } else { old_tag };
                     if was_removed {
                         let prev_val = std::mem::replace(&mut dead_prev.value, OldValue::Tombstone);
-                        if let OldValue::Arena { seg_id, off, .. } = prev_val {
-                            self.arena.free_record(seg_id, off);
+                        if let OldValue::Arena { seg_id, off, len } = prev_val {
+                            self.arena.free_old_record(seg_id, off, len);
                         }
                     } else {
                         self.store_entry_val_into_old_version(
@@ -1794,8 +1829,8 @@ fn recycle_old_slot(
     node.lsn = OLD_SLOT_FREE_LSN;
     node.prev = NO_OLD_VERSION;
     let prev_val = std::mem::replace(&mut node.value, OldValue::Tombstone);
-    if let OldValue::Arena { seg_id, off, .. } = prev_val {
-        arena.free_record(seg_id, off);
+    if let OldValue::Arena { seg_id, off, len } = prev_val {
+        arena.free_old_record(seg_id, off, len);
     }
     free_old.push(slot_idx);
 }
@@ -1851,10 +1886,54 @@ struct ShardSlot {
     retained: AtomicUsize,
 }
 
+/// Point-in-time memory and arena breakdown returned by [`crate::Database::memory_stats`]
+/// and [`crate::ReadOnlyDatabase::memory_stats`].
+///
+/// On a live [`crate::Database`], shards are read sequentially without a global stop-the-world
+/// lock, so totals represent an approximate point-in-time snapshot when writes run concurrently.
+///
+/// Note on overlapping counters:
+/// - `arena_live_bytes <= arena_used_bytes <= arena_checked_out_bytes <= arena_mapped_bytes`
+///   (modulo concurrent writes).
+/// - `retained_version_bytes` includes per-shard `OldVersion` slabs plus `> 32 B` historical
+///   value payloads, which are also included in `arena_live_bytes` or `large_items_bytes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    /// Live aligned record bytes stored inside 64 KiB arena segments (current keys/values
+    /// plus `> 32 B` retained MVCC history stored in segments).
+    pub arena_live_bytes: u64,
+    /// Bump-allocated bytes across active and closed 64 KiB arena segments
+    /// (`arena_live_bytes` plus unreclaimed holes awaiting cleaning).
+    pub arena_used_bytes: u64,
+    /// Total capacity of 64 KiB arena segments currently checked out to shards
+    /// (`checked_out_segments * 64 KiB`).
+    pub arena_checked_out_bytes: u64,
+    /// Total virtual bytes currently `mmap`-mapped by the shared segment pool
+    /// (`mapped_chunks * 4 MiB`, including warm and cold free segments).
+    pub arena_mapped_bytes: u64,
+    /// Heap bytes held by oversized fallback records (`> 32 KiB`) in `large_items`
+    /// (current oversized items plus retained oversized MVCC history).
+    pub large_items_bytes: u64,
+    /// Total open-addressed hash table slot capacity across all shards.
+    pub table_capacity: usize,
+    /// Heap bytes allocated for hash table slot and control arrays across all shards.
+    pub table_bytes: u64,
+    /// Bytes retained for historical MVCC versions: per-shard `OldVersion` slabs plus
+    /// `> 32 B` historical value payloads held in arena segments or `large_items`.
+    ///
+    /// Note that non-empty shards keep a warm pool of recycled `OldVersion` slab slots
+    /// between writes, so this remains non-zero while keys are live even when
+    /// `DbStats::retained_old_versions == 0`; empty shards drop their slabs to 0 after GC.
+    pub retained_version_bytes: u64,
+    /// Cumulative live record bytes relocated by the foreground and background segment cleaners.
+    pub cleaner_bytes_relocated: u64,
+}
+
 pub struct ShardedMap {
     hasher: SipHasher24,
     shards: Vec<ShardSlot>,
     dirty_shards: Vec<AtomicU64>,
+    pool: Arc<SegmentPool>,
 }
 
 impl ShardedMap {
@@ -1885,6 +1964,7 @@ impl ShardedMap {
             hasher,
             shards,
             dirty_shards,
+            pool,
         })
     }
 
@@ -2612,12 +2692,12 @@ impl ShardedMap {
                                 "non-monotonic prev chain: node.lsn={} >= parent_lsn={parent_lsn}",
                                 node.lsn
                             );
-                            if let OldValue::Arena { seg_id, off, .. } = node.value {
+                            if let OldValue::Arena { seg_id, off, len } = node.value {
                                 if seg_id.get() == LARGE_SEG_ID {
-                                    assert!(
-                                        t.arena.large_items[off as usize].is_some(),
-                                        "OldVersion points to freed large_item"
-                                    );
+                                    let b = t.arena.large_items[off as usize]
+                                        .as_deref()
+                                        .expect("OldVersion points to freed large_item");
+                                    assert_eq!(b.len(), len as usize, "OldVersion large_item len");
                                 } else {
                                     let s = t.arena.segments[(seg_id.get() - 1) as usize]
                                         .as_ref()
@@ -2710,12 +2790,77 @@ impl ShardedMap {
                 sum_used, t.arena.total_used_bytes,
                 "arena total_used_bytes mismatch"
             );
+            let sum_large: usize = t
+                .arena
+                .large_items
+                .iter()
+                .filter_map(|opt| opt.as_deref().map(<[u8]>::len))
+                .sum();
+            assert_eq!(
+                sum_large, t.arena.large_items_bytes,
+                "arena large_items_bytes mismatch"
+            );
+            let sum_old_payload: usize = t
+                .old_versions
+                .iter()
+                .map(|node| match node.value {
+                    OldValue::Arena { seg_id, len, .. } => {
+                        if seg_id.get() == LARGE_SEG_ID {
+                            len as usize
+                        } else {
+                            align4(REC_HEADER_BYTES + len as usize)
+                        }
+                    }
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(
+                sum_old_payload, t.arena.old_payload_bytes,
+                "arena old_payload_bytes mismatch"
+            );
+        }
+    }
+
+    /// Collect point-in-time memory and arena metrics across all shards and the shared segment pool.
+    pub fn memory_stats(&self) -> MemoryStats {
+        let mut arena_live_bytes = 0u64;
+        let mut arena_used_bytes = 0u64;
+        let mut large_items_bytes = 0u64;
+        let mut table_capacity = 0usize;
+        let mut table_bytes = 0u64;
+        let mut retained_version_bytes = 0u64;
+        let mut cleaner_bytes_relocated = 0u64;
+        for slot in &self.shards {
+            let t = slot.lock.read().unwrap();
+            arena_live_bytes += t.arena.total_live_bytes as u64;
+            arena_used_bytes += t.arena.total_used_bytes as u64;
+            large_items_bytes += t.arena.large_items_bytes as u64;
+            table_capacity += t.slots.len();
+            table_bytes += (t.slots.capacity() as u64)
+                * (std::mem::size_of::<Option<Entry>>() as u64)
+                + (t.ctrl.capacity() as u64);
+            retained_version_bytes += (t.old_versions.capacity() as u64)
+                * (std::mem::size_of::<OldVersion>() as u64)
+                + (t.arena.old_payload_bytes as u64);
+            cleaner_bytes_relocated += t.arena.relocated_bytes;
+        }
+        MemoryStats {
+            arena_live_bytes,
+            arena_used_bytes,
+            arena_checked_out_bytes: (self.pool.checked_out_segments() as u64)
+                * (SEGMENT_BYTES as u64),
+            arena_mapped_bytes: (self.pool.mapped_chunks() as u64) * (CHUNK_BYTES as u64),
+            large_items_bytes,
+            table_capacity,
+            table_bytes,
+            retained_version_bytes,
+            cleaner_bytes_relocated,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn segment_pool(&self) -> Arc<SegmentPool> {
-        Arc::clone(&self.shards[0].lock.read().unwrap().arena.pool)
+        Arc::clone(&self.pool)
     }
 
     #[cfg(test)]
@@ -2731,22 +2876,13 @@ impl ShardedMap {
     #[cfg(test)]
     #[allow(dead_code)]
     pub fn arena_stats(&self) -> (usize, usize, usize, usize, u64) {
-        let mut live = 0usize;
-        let mut used = 0usize;
-        let mut relocated = 0u64;
-        for slot in &self.shards {
-            let t = slot.lock.read().unwrap();
-            live += t.arena.total_live_bytes;
-            used += t.arena.total_used_bytes;
-            relocated += t.arena.relocated_bytes;
-        }
-        let pool = Arc::clone(&self.shards[0].lock.read().unwrap().arena.pool);
+        let m = self.memory_stats();
         (
-            pool.checked_out_segments(),
-            pool.mapped_chunks(),
-            live,
-            used,
-            relocated,
+            (m.arena_checked_out_bytes / SEGMENT_BYTES as u64) as usize,
+            (m.arena_mapped_bytes / CHUNK_BYTES as u64) as usize,
+            m.arena_live_bytes as usize,
+            m.arena_used_bytes as usize,
+            m.cleaner_bytes_relocated,
         )
     }
 

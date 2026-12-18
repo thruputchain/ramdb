@@ -191,12 +191,10 @@ impl Drop for TempDirGuard {
 }
 
 pub(crate) fn gen_swarm_config(seed: u64, rng: &mut Rng) -> SwarmConfig {
-    const HEAP_CHOICES: &[usize] = &[1 << 20, 16 << 20, 256 << 20];
     const INITIAL_BUCKETS_CHOICES: &[usize] = &[0, 1, 8, 16, 64, 256];
     // Weight toward 1 and 2 shards so 64 KiB segments fill, roll over, and clean aggressively.
     const SHARD_CHOICES: &[usize] = &[1, 1, 2, 2, 4, 8, 16, 64];
     const WRITE_HEAD_CHOICES: &[usize] = &[1, 2, 4, 8];
-    const COMPACTION_CHOICES: &[usize] = &[1, 2, 4];
     const WAL_THRESHOLD_CHOICES: &[u64] = &[256, 512, 2048, 8192, 65536];
     const WRITE_AHEAD_CHOICES: &[usize] = &[0, 64, 256, 2048, 16384];
     const MAX_ITEM_CHOICES: &[usize] = &[64, 96, 256, 1024, 8192, 32_800, 65_536, 131_072];
@@ -204,15 +202,12 @@ pub(crate) fn gen_swarm_config(seed: u64, rng: &mut Rng) -> SwarmConfig {
     const KEY_SPACE_CHOICES: &[usize] = &[4, 12, 32, 80];
     const SNAP_CADENCE_CHOICES: &[usize] = &[1, 3, 6, 12];
 
-    let heap_bytes = HEAP_CHOICES[rng.gen_range(HEAP_CHOICES.len())];
     let initial_buckets = INITIAL_BUCKETS_CHOICES[rng.gen_range(INITIAL_BUCKETS_CHOICES.len())];
     let lock_shards = SHARD_CHOICES[rng.gen_range(SHARD_CHOICES.len())];
     let write_heads = WRITE_HEAD_CHOICES[rng.gen_range(WRITE_HEAD_CHOICES.len())];
-    let compaction_threads = COMPACTION_CHOICES[rng.gen_range(COMPACTION_CHOICES.len())];
     let wal_file_threshold = WAL_THRESHOLD_CHOICES[rng.gen_range(WAL_THRESHOLD_CHOICES.len())];
     let wal_write_ahead_bytes = WRITE_AHEAD_CHOICES[rng.gen_range(WRITE_AHEAD_CHOICES.len())];
     let collect_sync_stats = rng.gen_bool();
-    let huge_pages = rng.gen_bool();
     // Exercise `full_fsync: true` on a subset of seeds while keeping default runs fast on macOS.
     let full_fsync = (seed & 0xF) == 0xF;
     let max_item_bytes = MAX_ITEM_CHOICES[rng.gen_range(MAX_ITEM_CHOICES.len())];
@@ -230,15 +225,12 @@ pub(crate) fn gen_swarm_config(seed: u64, rng: &mut Rng) -> SwarmConfig {
 
     SwarmConfig {
         cfg: Config {
-            heap_bytes,
             initial_buckets,
             lock_shards,
             write_heads,
-            compaction_threads,
             wal_file_threshold,
             wal_write_ahead_bytes,
             collect_sync_stats,
-            huge_pages,
             full_fsync,
             max_item_bytes,
             min_retained_lsn,

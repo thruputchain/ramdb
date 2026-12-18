@@ -3661,3 +3661,124 @@ fn recoverable_lsn_handles_mid_wave_corruption_and_below_oldest_floor() {
         assert_eq!(err_open.recoverable_lsn(), None);
     }
 }
+
+#[test]
+fn memory_stats_reports_arena_large_items_table_retained_and_cleaner_bytes() {
+    let dir = TempDir::new("memory-stats");
+    let cfg = Config {
+        lock_shards: 4,
+        initial_buckets: 64,
+        write_heads: 2,
+        full_fsync: false,
+        max_item_bytes: 128 * 1024,
+        ..Config::default()
+    };
+
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+
+    // 1. Fresh empty DB: zero arena/large/retained/relocated bytes, non-zero table capacity.
+    let m0 = db.memory_stats();
+    assert_eq!(m0.arena_live_bytes, 0);
+    assert_eq!(m0.arena_used_bytes, 0);
+    assert_eq!(m0.arena_checked_out_bytes, 0);
+    assert_eq!(m0.arena_mapped_bytes, 0);
+    assert_eq!(m0.large_items_bytes, 0);
+    assert!(m0.table_capacity >= 4 * 16);
+    assert!(m0.table_bytes >= (m0.table_capacity * 33) as u64);
+    assert_eq!(m0.retained_version_bytes, 0);
+    assert_eq!(m0.cleaner_bytes_relocated, 0);
+
+    // 2. Insert medium records (1 KiB each -> arena segments) and one large record (> 32 KiB ->
+    //    large_items fallback).
+    let medium_val = vec![0x11u8; 1024];
+    for i in 0u32..300 {
+        db.put(format!("m-{i:04}").as_bytes(), &medium_val).unwrap();
+    }
+    let large_key = b"big-key";
+    let large_val = vec![0x22u8; 40 * 1024];
+    db.put(large_key, &large_val).unwrap();
+    assert_eq!(db.sync().unwrap(), 1);
+
+    let m1 = db.memory_stats();
+    assert!(m1.arena_live_bytes >= 300 * 1024);
+    assert!(m1.arena_live_bytes <= m1.arena_used_bytes);
+    assert!(m1.arena_used_bytes <= m1.arena_checked_out_bytes);
+    assert!(m1.arena_checked_out_bytes <= m1.arena_mapped_bytes);
+    assert_eq!(
+        m1.large_items_bytes,
+        (large_key.len() + large_val.len()) as u64
+    );
+
+    // 3. Pin a ReadView and overwrite both medium and large keys so old versions are retained.
+    let view = db.snapshot();
+    let medium_val2 = vec![0x33u8; 1024];
+    for i in 0u32..200 {
+        db.put(format!("m-{i:04}").as_bytes(), &medium_val2)
+            .unwrap();
+    }
+    let large_val2 = vec![0x44u8; 42 * 1024];
+    db.put(large_key, &large_val2).unwrap();
+    assert_eq!(db.sync().unwrap(), 2);
+
+    let m_pinned = db.memory_stats();
+    assert!(
+        m_pinned.retained_version_bytes >= 200 * 1024 + large_val.len() as u64,
+        "expected retained_version_bytes to reflect pinned medium + large old values: {m_pinned:?}"
+    );
+    assert_eq!(
+        m_pinned.large_items_bytes,
+        (large_key.len() + large_val2.len() + large_val.len()) as u64
+    );
+
+    // 4. Delete most medium keys, drop the pinned view, and run GC so the cleaner relocates
+    //    survivors and frees old versions.
+    for i in 0u32..250 {
+        db.remove(format!("m-{i:04}").as_bytes()).unwrap();
+    }
+    assert_eq!(db.sync().unwrap(), 3);
+    drop(view);
+    db.collect_garbage();
+
+    let m_after_gc = db.memory_stats();
+    assert!(
+        m_after_gc.retained_version_bytes < m_pinned.retained_version_bytes,
+        "GC should reclaim retained_version_bytes: before={m_pinned:?} after={m_after_gc:?}"
+    );
+    assert_eq!(
+        m_after_gc.large_items_bytes,
+        (large_key.len() + large_val2.len()) as u64
+    );
+    assert!(
+        m_after_gc.cleaner_bytes_relocated > 0,
+        "expected segment cleaner to relocate surviving records: {m_after_gc:?}"
+    );
+
+    // 5. Remove remaining keys and verify arena + large_items drop cleanly to 0.
+    for i in 250u32..300 {
+        db.remove(format!("m-{i:04}").as_bytes()).unwrap();
+    }
+    db.remove(large_key).unwrap();
+    assert_eq!(db.sync().unwrap(), 4);
+    db.collect_garbage();
+
+    let m_empty = db.memory_stats();
+    assert_eq!(m_empty.arena_live_bytes, 0);
+    assert_eq!(m_empty.arena_used_bytes, 0);
+    assert_eq!(m_empty.arena_checked_out_bytes, 0);
+    assert_eq!(m_empty.large_items_bytes, 0);
+    assert_eq!(m_empty.retained_version_bytes, 0);
+    drop(db);
+
+    // 6. ReadOnlyDatabase::memory_stats reports consistent historical state at LSN 1.
+    let ro = Database::open_at_lsn(dir.path(), 1, cfg).unwrap();
+    let m_ro = ro.memory_stats();
+    assert!(m_ro.arena_live_bytes >= 300 * 1024);
+    assert!(m_ro.arena_live_bytes <= m_ro.arena_used_bytes);
+    assert!(m_ro.arena_used_bytes <= m_ro.arena_checked_out_bytes);
+    assert!(m_ro.arena_checked_out_bytes <= m_ro.arena_mapped_bytes);
+    assert_eq!(
+        m_ro.large_items_bytes,
+        (large_key.len() + large_val.len()) as u64
+    );
+    assert_eq!(m_ro.retained_version_bytes, 0);
+}

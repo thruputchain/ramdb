@@ -89,6 +89,7 @@ use std::time::{Duration, Instant};
 
 pub use error::{Error, Result};
 pub use format::DEFAULT_MAX_ITEM_BYTES;
+pub use map::MemoryStats;
 pub use recovery::{TornTailReason, VerifyReport};
 pub use snapshot::{SnapshotStats, SnapshotWriter};
 pub use wal::SyncStats;
@@ -109,8 +110,6 @@ const GC_OOM_RETRY_MAX: Duration = Duration::from_secs(5);
 /// Configuration for opening a `Database`.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Informational heap budget hint (currently unused; segment memory grows dynamically).
-    pub heap_bytes: usize,
     /// Initial total item capacity hint distributed across `lock_shards` (rounded up per shard
     /// to a power-of-two slot table sized for 7/8 max load; max `2^32`).
     pub initial_buckets: usize,
@@ -118,8 +117,6 @@ pub struct Config {
     pub lock_shards: usize,
     /// Number of WAL write heads (must be a power of 2; default 8..=64).
     pub write_heads: usize,
-    /// Reserved for future multi-threaded compaction (currently unused).
-    pub compaction_threads: usize,
     /// Roll over to a new `.log` file after reaching this many bytes.
     pub wal_file_threshold: u64,
     /// Flush a write head's records to the WAL thread once it accumulates this many bytes
@@ -127,9 +124,6 @@ pub struct Config {
     pub wal_write_ahead_bytes: usize,
     /// Collect detailed per-phase timing breakdown in `SyncStats`.
     pub collect_sync_stats: bool,
-    /// Reserved/unused (the 64 KiB segment pool disables Linux Transparent Huge Pages via
-    /// `MADV_NOHUGEPAGE` to avoid 2 MiB fault amplification).
-    pub huge_pages: bool,
     /// On macOS: `true` (default) uses `fcntl(F_FULLFSYNC)` for power-loss durability;
     /// `false` uses `fsync(2)` (useful for benchmarks without power-loss durability).
     /// Ignored on Linux (`fdatasync(2)`) and other Unix platforms (`fsync(2)`).
@@ -156,15 +150,12 @@ impl Default for Config {
         let lock_shards = (cores * 256).next_power_of_two().clamp(256, 4096);
         let write_heads = (cores * 2).next_power_of_two().clamp(8, 64);
         Self {
-            heap_bytes: 256 * 1024 * 1024,
             initial_buckets: 1 << 16,
             lock_shards,
             write_heads,
-            compaction_threads: cores.clamp(1, 16),
             wal_file_threshold: DEFAULT_WAL_FILE_THRESHOLD,
             wal_write_ahead_bytes: 16 * 1024,
             collect_sync_stats: false,
-            huge_pages: true,
             full_fsync: true,
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
             min_retained_lsn: None,
@@ -593,6 +584,11 @@ impl ReadOnlyDatabase {
     /// read lock and must not re-enter the database.
     pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
         self.map.for_each_latest_tagged(f);
+    }
+
+    /// Return a point-in-time memory and arena breakdown for this read-only database.
+    pub fn memory_stats(&self) -> MemoryStats {
+        self.map.memory_stats()
     }
 
     #[cfg(test)]
@@ -1745,6 +1741,16 @@ impl Database {
             torn_tail_bytes_truncated: self.inner.torn_tail_bytes_truncated,
             torn_tail_reason: self.inner.torn_tail_reason,
         }
+    }
+
+    /// Return a point-in-time memory and arena breakdown across all shards and the shared
+    /// segment pool.
+    ///
+    /// Unlike [`Database::stats`], this briefly acquires each shard read lock in turn to sum
+    /// per-shard arena, table, large-item, retained-version, and cleaner byte counters without
+    /// adding atomic overhead to the read/write hot path.
+    pub fn memory_stats(&self) -> MemoryStats {
+        self.inner.map.memory_stats()
     }
 
     /// Synchronously run one serialized MVCC version-GC sweep and return reclaimed version count.
