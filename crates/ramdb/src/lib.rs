@@ -69,8 +69,12 @@ pub(crate) mod map;
 mod model_fuzz;
 pub(crate) mod os;
 pub mod recovery;
+#[cfg(test)]
+mod sched_fuzz;
 pub(crate) mod siphash;
 pub(crate) mod snapshot;
+#[cfg(test)]
+pub(crate) mod sync_point;
 pub(crate) mod version;
 pub(crate) mod wal;
 
@@ -413,8 +417,12 @@ impl Inner {
         self.mark_epoch_mutated();
         let write_lsn = self.wal.current_lsn();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
+        #[cfg(test)]
+        sync_point::hit(sync_point::SyncPoint::WriteAfterWalAppendBeforeShardLock);
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
+        #[cfg(test)]
+        sync_point::hit(sync_point::SyncPoint::WriteAfterHeadDropBeforeShardMutate);
 
         // Segment headroom is reserved inside `shard.put` after the WAL append. This is safe
         // only because `Error::NoMemory` leaves the shard table untouched and we immediately
@@ -437,8 +445,12 @@ impl Inner {
         self.mark_epoch_mutated();
         let write_lsn = self.wal.current_lsn();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
+        #[cfg(test)]
+        sync_point::hit(sync_point::SyncPoint::WriteAfterWalAppendBeforeShardLock);
         let mut shard = self.map.lock_shard_write(hash);
         drop(head);
+        #[cfg(test)]
+        sync_point::hit(sync_point::SyncPoint::WriteAfterHeadDropBeforeShardMutate);
 
         // Same post-WAL reservation invariant as `put_internal`: OOM leaves the shard intact
         // and poisons the epoch so the uncommitted WAL record can never commit.
@@ -538,6 +550,11 @@ impl ReadOnlyDatabase {
     #[cfg(test)]
     pub(crate) fn checked_out_segments(&self) -> usize {
         self.map.arena_stats().0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_assert_invariants(&self) {
+        self.map.debug_assert_invariants();
     }
 }
 
@@ -1700,6 +1717,11 @@ impl Database {
     }
 
     #[cfg(test)]
+    pub(crate) fn debug_assert_invariants(&self) {
+        self.inner.map.debug_assert_invariants();
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_bg_gc_paused(&self, paused: bool) {
         let (mu, cv) = &*self.inner.bg_wakeup;
         {
@@ -1834,6 +1856,8 @@ fn background_loop(inner: Arc<Inner>) {
             let hit_oom = {
                 let _sweep = inner.gc_sweep_mu.lock().unwrap();
                 let (gc_committed, active_views) = inner.tracker.gc_watermark();
+                #[cfg(test)]
+                sync_point::hit(sync_point::SyncPoint::GcAfterWatermarkBeforeSweep);
                 inner.map.gc_dirty_shards(gc_committed, &active_views).1
             };
             if hit_oom {

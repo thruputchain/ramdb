@@ -886,8 +886,10 @@ impl ShardTable {
             };
         }
         let mut cur = e.prev;
+        let mut parent_lsn = e.lsn;
         while cur != NO_OLD_VERSION {
             let node = &self.old_versions[cur as usize];
+            debug_assert!(node.lsn < parent_lsn);
             if node.lsn < view_lsn {
                 return match &node.value {
                     OldValue::Tombstone => None,
@@ -897,9 +899,23 @@ impl ShardTable {
                     }
                 };
             }
+            parent_lsn = node.lsn;
             cur = node.prev;
         }
         None
+    }
+
+    #[inline]
+    fn debug_assert_counts(&self) {
+        debug_assert!(self.free_old.len() <= self.old_versions.len());
+        debug_assert!(self.live_len <= self.occupied);
+        debug_assert!(self.occupied <= self.used);
+        debug_assert!(self.used <= self.ctrl.len());
+        debug_assert_eq!(
+            self.retained_count,
+            (self.old_versions.len() - self.free_old.len()) + (self.occupied - self.live_len)
+        );
+        debug_assert!(self.arena.total_live_bytes <= self.arena.total_used_bytes);
     }
 
     #[cfg(test)]
@@ -1220,6 +1236,7 @@ impl ShardTable {
         self.ctrl = new_ctrl;
         self.slots = new_slots;
         self.used = self.occupied;
+        self.debug_assert_counts();
     }
 
     /// Update an entry's payload in place (when `!was_removed` and value length matches) or
@@ -1332,6 +1349,7 @@ impl ShardTable {
                 if self.arena.take_clean_hint() {
                     let _ = self.clean_fragmented_segments(1, false);
                 }
+                self.debug_assert_counts();
                 return Ok(false);
             }
             if c == CTRL_TOMBSTONE {
@@ -1380,10 +1398,12 @@ impl ShardTable {
                     if self.arena.take_clean_hint() {
                         let _ = self.clean_fragmented_segments(1, false);
                     }
+                    self.debug_assert_counts();
                     return Ok(false);
                 }
 
                 // Cross-epoch overwrite (`e.lsn < write_lsn`): preserve previous committed head in `prev`.
+                debug_assert!(old_lsn < write_lsn);
                 // With strict `old_lsn < fast_gc_safe_lsn`, every active and future reader has
                 // `view_lsn > old_lsn` and stops at `old_lsn`, so `old_prev` and its tail are dead.
                 let can_reuse_prev = old_lsn < fast_gc_safe_lsn && old_prev != NO_OLD_VERSION;
@@ -1481,6 +1501,7 @@ impl ShardTable {
                 if self.arena.take_clean_hint() {
                     let _ = self.clean_fragmented_segments(1, false);
                 }
+                self.debug_assert_counts();
                 return Ok(was_empty && !self.dirty_hashes.is_empty());
             }
             idx = (idx + 1) & mask;
@@ -1538,6 +1559,7 @@ impl ShardTable {
             self.ctrl[idx] = CTRL_TOMBSTONE;
             self.occupied -= 1;
             self.live_len -= 1;
+            self.debug_assert_counts();
             // Mark shard dirty for GC when it became empty (so `fresh_head` is released) or
             // holds multiple segments that same-epoch deletes may have fragmented.
             return Ok(self.dirty_hashes.is_empty()
@@ -1570,6 +1592,7 @@ impl ShardTable {
             self.strip_entry_to_tombstone(idx, key, &mut spare)
                 .expect("reserved segment must cover tombstone record");
         } else {
+            debug_assert!(old_lsn < write_lsn);
             let new_prev_idx = self.alloc_old_version(old_lsn, old_tag, old_prev);
             self.store_entry_val_into_old_version(
                 new_prev_idx,
@@ -1599,6 +1622,7 @@ impl ShardTable {
         if self.arena.take_clean_hint() {
             let _ = self.clean_fragmented_segments(1, false);
         }
+        self.debug_assert_counts();
         Ok(was_empty && !self.dirty_hashes.is_empty())
     }
 
@@ -1686,6 +1710,7 @@ impl ShardTable {
             self.trim_pools_if_idle();
         }
         let still_dirty = !self.dirty_hashes.is_empty() || clean_oom;
+        self.debug_assert_counts();
         (retained_removed, still_dirty, clean_oom)
     }
 
@@ -1792,6 +1817,7 @@ fn prune_chain(
 
     while cur != NO_OLD_VERSION {
         let node_lsn = old_versions[cur as usize].lsn;
+        debug_assert!(node_lsn < newer_lsn);
         let next = old_versions[cur as usize].prev;
         // A shadowed version at `node_lsn` is visible to view `v` iff `v in (node_lsn, newer_lsn]`.
         // Unregistered/future readers have `v >= gc_committed`; pinned views are checked directly.
@@ -2006,7 +2032,11 @@ impl ShardedMap {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::ReaderAfterShardLockBeforeLsn);
         let view_lsn = tracker.committed_lsn();
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::ReaderAfterLsnBeforeLookup);
         table
             .get_entry(hash, key)
             .and_then(|e| table.version_at(e, view_lsn).map(|(t, v)| (t, v.to_vec())))
@@ -2032,7 +2062,11 @@ impl ShardedMap {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::ReaderAfterShardLockBeforeLsn);
         let view_lsn = tracker.committed_lsn();
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::ReaderAfterLsnBeforeLookup);
         if let Some((tag, val)) = table
             .get_entry(hash, key)
             .and_then(|e| table.version_at(e, view_lsn))
@@ -2065,7 +2099,11 @@ impl ShardedMap {
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::ReaderAfterShardLockBeforeLsn);
         let view_lsn = tracker.committed_lsn();
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::ReaderAfterLsnBeforeLookup);
         table
             .get_entry(hash, key)
             .and_then(|e| table.version_at(e, view_lsn).map(|(t, v)| f(t, v)))
@@ -2479,6 +2517,10 @@ impl ShardedMap {
                     break;
                 }
                 let slot = &self.shards[shard_idx];
+                #[cfg(test)]
+                crate::sync_point::hit(
+                    crate::sync_point::SyncPoint::GcAfterDirtySwapBeforeShardLock,
+                );
                 let (reclaimed, still_dirty, clean_oom) = {
                     let mut table = slot.lock.write().unwrap();
                     let res = table.prune_dirty(gc_committed, active_views, true);
@@ -2494,6 +2536,179 @@ impl ShardedMap {
         }
 
         (total_reclaimed, any_oom)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_assert_invariants(&self) {
+        for slot in &self.shards {
+            let t = slot.lock.read().unwrap();
+            t.debug_assert_counts();
+            assert_eq!(
+                slot.live_len.load(Ordering::Relaxed),
+                t.live_len,
+                "shard live_len mirror drift"
+            );
+            assert_eq!(
+                slot.retained.load(Ordering::Relaxed),
+                t.retained_count,
+                "shard retained mirror drift"
+            );
+
+            // 1. Audit hash table slot counts, ctrl tags, head owner back-pointers, and prev chains.
+            let mut seen_old = vec![false; t.old_versions.len()];
+            let mut occupied = 0usize;
+            let mut used = 0usize;
+            let mut live_len = 0usize;
+            let mut head_tombstones = 0usize;
+
+            for (slot_idx, (&c, opt_e)) in t.ctrl.iter().zip(t.slots.iter()).enumerate() {
+                match c {
+                    CTRL_EMPTY => assert!(opt_e.is_none(), "CTRL_EMPTY has Some(Entry)"),
+                    CTRL_TOMBSTONE => {
+                        assert!(opt_e.is_none(), "CTRL_TOMBSTONE has Some(Entry)");
+                        used += 1;
+                    }
+                    tag => {
+                        let e = opt_e.as_ref().expect("occupied ctrl slot missing Entry");
+                        assert_eq!(tag, h2_tag(e.hash), "ctrl fingerprint mismatch");
+                        occupied += 1;
+                        used += 1;
+                        if e.is_removed() {
+                            head_tombstones += 1;
+                        } else {
+                            live_len += 1;
+                        }
+
+                        // Verify head segment back-pointer.
+                        if e.seg_id.get() == LARGE_SEG_ID {
+                            assert!(
+                                t.arena.large_items[e.off as usize].is_some(),
+                                "live entry points to freed large_item"
+                            );
+                        } else {
+                            let s = t.arena.segments[(e.seg_id.get() - 1) as usize]
+                                .as_ref()
+                                .expect("live entry points to dropped segment");
+                            assert_eq!(
+                                read_u32_le(&s.seg, e.off as usize),
+                                slot_idx as u32,
+                                "segment record owner back-pointer mismatch for head entry"
+                            );
+                        }
+
+                        // Verify strictly descending LSN and unique slab ownership on prev chain.
+                        let mut cur = e.prev;
+                        let mut parent_lsn = e.lsn;
+                        while cur != NO_OLD_VERSION {
+                            let idx = cur as usize;
+                            assert!(!seen_old[idx], "cycle or aliased OldVersion slot {idx}");
+                            seen_old[idx] = true;
+                            let node = &t.old_versions[idx];
+                            assert_ne!(node.lsn, OLD_SLOT_FREE_LSN, "live chain hit free slot");
+                            assert!(
+                                node.lsn < parent_lsn,
+                                "non-monotonic prev chain: node.lsn={} >= parent_lsn={parent_lsn}",
+                                node.lsn
+                            );
+                            if let OldValue::Arena { seg_id, off, .. } = node.value {
+                                if seg_id.get() == LARGE_SEG_ID {
+                                    assert!(
+                                        t.arena.large_items[off as usize].is_some(),
+                                        "OldVersion points to freed large_item"
+                                    );
+                                } else {
+                                    let s = t.arena.segments[(seg_id.get() - 1) as usize]
+                                        .as_ref()
+                                        .expect("OldVersion points to dropped segment");
+                                    assert_eq!(
+                                        read_u32_le(&s.seg, off as usize),
+                                        OWNER_OLD_BIT | cur,
+                                        "segment record owner back-pointer mismatch for OldVersion"
+                                    );
+                                }
+                            }
+                            parent_lsn = node.lsn;
+                            cur = node.prev;
+                        }
+                    }
+                }
+            }
+            assert_eq!(occupied, t.occupied, "occupied count mismatch");
+            assert_eq!(used, t.used, "used count mismatch");
+            assert_eq!(live_len, t.live_len, "live_len count mismatch");
+
+            // 2. Audit free_old vs seen_old: every slot in `old_versions` is either reachable from
+            //    exactly one Entry or present exactly once in `free_old`.
+            let mut in_free = vec![false; t.old_versions.len()];
+            for &free_idx in &t.free_old {
+                let idx = free_idx as usize;
+                assert!(!in_free[idx], "duplicate slot {idx} in free_old");
+                assert!(!seen_old[idx], "slot {idx} is both live and in free_old");
+                in_free[idx] = true;
+                let node = &t.old_versions[idx];
+                assert_eq!(
+                    node.lsn, OLD_SLOT_FREE_LSN,
+                    "free slot missing sentinel LSN"
+                );
+                assert!(
+                    matches!(node.value, OldValue::Tombstone),
+                    "free slot retained non-tombstone OldValue"
+                );
+            }
+            for idx in 0..t.old_versions.len() {
+                assert!(
+                    seen_old[idx] ^ in_free[idx],
+                    "OldVersion slot {idx} leaked (seen={}, free={})",
+                    seen_old[idx],
+                    in_free[idx]
+                );
+            }
+            let live_old = t.old_versions.len() - t.free_old.len();
+            assert_eq!(
+                t.retained_count,
+                live_old + head_tombstones,
+                "retained_count mismatch"
+            );
+
+            // 3. Audit every segment's live_bytes, write_off, seg_count, total_live_bytes, and total_used_bytes.
+            let mut sum_live = 0usize;
+            let mut sum_used = 0usize;
+            let mut seg_count = 0usize;
+            for seg_opt in &t.arena.segments {
+                let Some(s) = seg_opt else { continue };
+                seg_count += 1;
+                let limit = s.write_off as usize;
+                assert!(limit <= SEGMENT_BYTES, "segment write_off overflow");
+                let mut off = 0usize;
+                let mut seg_live = 0u32;
+                while off < limit {
+                    let owner = read_u32_le(&s.seg, off);
+                    let klen = read_u16_le(&s.seg, off + 4) as usize;
+                    let vlen = read_u32_le(&s.seg, off + 8) as usize;
+                    let stride = align4(REC_HEADER_BYTES + klen + vlen);
+                    assert!(off + stride <= limit, "segment record overflows write_off");
+                    if owner != OWNER_DEAD {
+                        seg_live += stride as u32;
+                    }
+                    off += stride;
+                }
+                assert_eq!(
+                    seg_live, s.live_bytes,
+                    "segment live_bytes accounting drift"
+                );
+                sum_live += seg_live as usize;
+                sum_used += limit;
+            }
+            assert_eq!(seg_count, t.arena.seg_count, "arena seg_count mismatch");
+            assert_eq!(
+                sum_live, t.arena.total_live_bytes,
+                "arena total_live_bytes mismatch"
+            );
+            assert_eq!(
+                sum_used, t.arena.total_used_bytes,
+                "arena total_used_bytes mismatch"
+            );
+        }
     }
 
     #[cfg(test)]
