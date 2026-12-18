@@ -946,7 +946,7 @@ mod tests {
 
     /// WAL bytes of one `put_chunks` record: frame header + record header + key + value.
     #[cfg(target_os = "linux")]
-    const CHUNK_WIRE_BYTES: u64 = 16 + 4096;
+    const CHUNK_WIRE_BYTES: u64 = crate::format::FRAME_HEADER_SIZE as u64 + 4096;
 
     /// Puts `n` records whose WAL chunks are 4 KiB each, waiting after each put so the WAL thread
     /// writes every chunk on the write-ahead path (chunks queued together with `Commit` never

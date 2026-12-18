@@ -3,10 +3,9 @@
 //! Systematically injects an I/O error at every `skip = 0, 1, 2, ...` across all hooked
 //! filesystem operations (`open`, `read_dir`, `read`, `writev`, `set_len`, `sync_file`,
 //! `rename`, `remove_file`, `sync_dir`, and on Linux `start_writeback`) in both one-shot and
-//! persistent modes, plus torn
-//! partial writes (`ENOSPC`). After every injected fault, verifies clean shutdown, lock
-//! release, exact recovery within `[acked_lsn, attempted_lsn]`, full key/tag/value oracle
-//! equivalence, shard invariant audits, and clean post-recovery writes.
+//! persistent modes, plus torn partial writes (`ENOSPC`). After every injected fault, verifies
+//! clean shutdown, lock release, exact recovery within `[acked_lsn, attempted_lsn]`, full
+//! key/tag/value oracle equivalence, shard invariant audits, and clean post-recovery writes.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -472,7 +471,7 @@ fn fault_sweep_write_snapshot_cleanup_one_shot_and_persistent() {
 #[cfg(target_os = "linux")]
 #[test]
 fn fault_sweep_early_writeback_one_shot_and_persistent() {
-    const CHUNK_WIRE_BYTES: u64 = 16 + 4096;
+    const CHUNK_WIRE_BYTES: u64 = crate::format::FRAME_HEADER_SIZE as u64 + 4096;
     let guard = FaultGuard::disarmed();
     let _hash_guard = TestHashSeedGuard::install(0x5555_6666_7777_8888);
     let page = crate::os::page_size();
@@ -543,6 +542,13 @@ fn fault_sweep_early_writeback_one_shot_and_persistent() {
                             valid_states = vec![(lsn, after)];
                         }
                         Err(Error::Io(_)) => {
+                            // A one-shot `fdatasync` fault truncates the commit back, so it must
+                            // not survive recovery. Other faults may leave it replayable.
+                            if !profile.persistent
+                                && guard.first_fired_op() == Some(FaultOpKind::SyncFile)
+                            {
+                                valid_states = vec![(lsn - 1, before)];
+                            }
                             failed_op_seen = true;
                             break 'workload;
                         }
