@@ -1,0 +1,27 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 8
+      exclude:
+        - "thruput"
+        - "thruput-*"
+    open-pull-requests-limit: 3
+    groups:
+      rust-dependencies:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 8
+      exclude:
+        - "thruputchain/*"
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]

@@ -1,0 +1,5 @@
+# Allowlist for `cargo cooldown-check`.
+
+# BEGIN first-party crates: written by habitrail from this workspace's
+# Cargo.lock. We publish them, so they skip the cooldown.
+# END first-party crates

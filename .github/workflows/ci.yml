@@ -16,7 +16,18 @@ permissions:
 
 # Fork repos and fork PRs use GitHub-hosted runners; thruputchain/ramdb branches use Namespace.
 jobs:
+  dependency-policy:
+    permissions:
+      contents: read
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@03853c0d1d77375688e5a243392545c8e3f2a6a4
+
+  workflow-lint:
+    permissions:
+      contents: read
+    uses: thruputchain/actions/.github/workflows/workflow-lint.yml@03853c0d1d77375688e5a243392545c8e3f2a6a4
+
   check:
+    needs: dependency-policy # Check deps before building anything
     name: Format, Clippy, Docs (MSRV 1.96)
     runs-on: ${{ (github.repository != 'thruputchain/ramdb' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || 'namespace-profile-hogd-linux-2604' }}
     timeout-minutes: 15
@@ -69,6 +80,7 @@ jobs:
           test "$tcount" -eq 4
 
   test:
+    needs: dependency-policy # Check deps before building anything
     name: Test (${{ matrix.target }})
     runs-on: ${{ (github.repository != 'thruputchain/ramdb' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && matrix.github_runner || matrix.namespace_runner }}
     timeout-minutes: 20

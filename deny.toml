@@ -1,0 +1,41 @@
+# cargo-deny configuration: advisory, license, source, and duplicate-version
+# policy. https://embarkstudios.github.io/cargo-deny/
+#
+# Advisories are checked on each push (the dependency-policy job) and daily
+# (audit.yml). The daily run catches new advisories filed against an
+# already-frozen Cargo.lock, which a push-triggered job never sees.
+#
+# Every exception added to this file gets a comment naming the dependency
+# that needs it and why.
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+# Informational advisories (unsound, unmaintained) default to workspace-direct
+# dependencies only.
+unsound = "all"
+unmaintained = "all"
+# Inert while we fetch every run; matters only if the DB is cached or
+# --offline is used. Default bound is 90 days; measured from the last fetch.
+maximum-db-staleness = "P7D"
+
+[licenses]
+# ramdb, ramdb-shard, ramdb-tx, and ramdb-tools depend only on libc (MIT OR Apache-2.0).
+allow = [
+    "Apache-2.0",
+    "MIT",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# crates.io only: crates.io rejects any crate depending on another registry.
+allow-registry = [
+    "https://github.com/rust-lang/crates.io-index",
+]

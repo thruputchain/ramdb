@@ -1,0 +1,18 @@
+# Catch advisories filed against dependencies since we last pushed.
+name: Rust dependency audit
+
+on:
+  schedule:
+    - cron: '0 8 * * *' # daily at 08:00 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Dependency audit
+    permissions:
+      contents: read
+      issues: write # file/update tracking issue on advisory failure
+    uses: thruputchain/actions/.github/workflows/rust-audit.yml@03853c0d1d77375688e5a243392545c8e3f2a6a4

@@ -1,6 +1,7 @@
 # Testing, Verification & Development
 
 On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
+- **`dependency-policy` & `workflow-lint` jobs (`thruputchain/actions`):** `cargo-deny` (`deny.toml`), 8-day `Cargo.lock` publish-age cooldown (`.cargo/cooldown.toml`), `actionlint`, and `zizmor`.
 - **`check` job (`x86_64` Linux):** formatting (`cargo fmt --all -- --check`), Clippy (`-D warnings`), rustdoc (`-D warnings` on `ramdb`, `ramdb-shard`, and `ramdb-tx`), and library dependency-tree checks.
 - **`test` matrix (`x86_64` Linux, `aarch64` Linux, and `aarch64` macOS):** debug and release workspace test suites, runnable examples, and both multi-process `SIGKILL` crash oracles (`crash_test` and `cluster_crash_test`).
 
