@@ -21,9 +21,14 @@ impl ViewsState {
 
     #[inline]
     fn debug_assert_invariants(&self) {
-        debug_assert_eq!(self.total_views, self.active.values().sum::<usize>());
-        debug_assert!(self.active.values().all(|&cnt| cnt > 0));
-        debug_assert!(self.active.keys().all(|&lsn| lsn <= self.committed_lsn));
+        debug_assert_eq!(self.active.is_empty(), self.total_views == 0);
+        debug_assert!(self.active.len() <= self.total_views);
+        #[cfg(test)]
+        {
+            debug_assert_eq!(self.total_views, self.active.values().sum::<usize>());
+            debug_assert!(self.active.values().all(|&cnt| cnt > 0));
+            debug_assert!(self.active.keys().all(|&lsn| lsn <= self.committed_lsn));
+        }
     }
 }
 

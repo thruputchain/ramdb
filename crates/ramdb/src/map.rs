@@ -2215,6 +2215,8 @@ impl ShardedMap {
 
     #[inline]
     pub fn lock_shard_write(&self, hash: u64) -> ShardWriteGuard<'_> {
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::ShardWriteLockBeforeAcquire);
         let idx = self.shard_index(hash);
         let guard = self.shards[idx].lock.write().unwrap();
         ShardWriteGuard {
