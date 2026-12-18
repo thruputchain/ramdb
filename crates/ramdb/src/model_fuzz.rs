@@ -1734,43 +1734,57 @@ fn panic_signature(location: Option<&str>, msg: &str) -> String {
     norm
 }
 
+thread_local! {
+    /// While `Some(slot)` on the current thread, the one-time panic hook records the panic
+    /// location into `slot` and suppresses default stderr noise for expected caught unwinds.
+    static CAPTURED_PANIC_LOC: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn ensure_panic_loc_hook() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let captured = CAPTURED_PANIC_LOC.with(|cell| {
+                if let Some(slot) = cell.borrow_mut().as_mut() {
+                    if let Some(loc) = info.location() {
+                        *slot = Some(format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if !captured {
+                prev(info);
+            }
+        }));
+    });
+}
+
 fn run_program(program: &Program, mode: ModelMode) -> Result<(), Failure> {
     let _hash_seed = TestHashSeedGuard::install(program.seed);
     let last_op = AtomicUsize::new(0);
     let last_lsn = AtomicU64::new(0);
 
-    type SharedPanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
-    let target_thread = std::thread::current().id();
-    let captured_loc: std::sync::Arc<std::sync::Mutex<Option<String>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let hook_loc = std::sync::Arc::clone(&captured_loc);
-    let prev_hook: SharedPanicHook = std::sync::Arc::from(std::panic::take_hook());
-    let prev_for_hook = std::sync::Arc::clone(&prev_hook);
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().id() == target_thread {
-            if let Some(loc) = info.location() {
-                let mut slot = hook_loc.lock().unwrap_or_else(|e| e.into_inner());
-                *slot = Some(format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
-            }
-        } else {
-            prev_for_hook(info);
-        }
-    }));
-
-    struct RestorePanicHook(Option<SharedPanicHook>);
-    impl Drop for RestorePanicHook {
+    ensure_panic_loc_hook();
+    struct CapturePanicLocGuard;
+    impl Drop for CapturePanicLocGuard {
         fn drop(&mut self) {
-            if let Some(prev) = self.0.take() {
-                std::panic::set_hook(Box::new(move |info| prev(info)));
-            }
+            CAPTURED_PANIC_LOC.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
         }
     }
-    let _restore_hook = RestorePanicHook(Some(prev_hook));
+    CAPTURED_PANIC_LOC.with(|cell| {
+        *cell.borrow_mut() = Some(None);
+    });
+    let _capture_guard = CapturePanicLocGuard;
 
     let res = catch_unwind(AssertUnwindSafe(|| {
         run_program_inner(program, mode, &last_op, &last_lsn)
     }));
-    drop(_restore_hook);
 
     match res {
         Ok(res) => res,
@@ -1782,10 +1796,8 @@ fn run_program(program: &Program, mode: ModelMode) -> Result<(), Failure> {
             } else {
                 "non-string panic".to_string()
             };
-            let loc = captured_loc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let loc =
+                CAPTURED_PANIC_LOC.with(|cell| cell.borrow_mut().as_mut().and_then(Option::take));
             let op_index = last_op.load(Ordering::Relaxed);
             let op_desc = program
                 .ops
