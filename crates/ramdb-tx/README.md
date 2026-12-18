@@ -17,15 +17,17 @@ Deuteronomy-style strictly serializable transaction layer built on [RamDB](https
 use ramdb::Config;
 use ramdb_tx::{TxConfig, TxEngine};
 
-fn main() -> ramdb_tx::Result<()> {
-    let engine = TxEngine::open_local("/tmp/my-ramdb-tx", Config::default(), TxConfig::default())?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("ramdb-tx-quick-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let engine = TxEngine::open_local(&dir, Config::default(), TxConfig::default())?;
 
     engine.transact(|tx| {
         tx.put(b"alice", &100u64.to_le_bytes())?;
         tx.put(b"bob", &100u64.to_le_bytes())
     })?;
 
-    // Atomic serializable transfer (retries automatically on Conflict / SnapshotExpired).
+    // The engine can retry this closure. Keep external side effects outside it.
     engine.transact(|tx| {
         let a = u64::from_le_bytes(tx.get(b"alice")?.unwrap().try_into().unwrap());
         let b = u64::from_le_bytes(tx.get(b"bob")?.unwrap().try_into().unwrap());
@@ -33,20 +35,27 @@ fn main() -> ramdb_tx::Result<()> {
         tx.put(b"bob", &(b + 25).to_le_bytes())
     })?;
 
-    // Read-only transaction: zero validation, zero locking, zero fdatasync.
+    // Read both balances from one snapshot. Read-only commits skip validation and disk sync.
     let mut ro = engine.begin()?;
     let vals = ro.get_many(&[b"alice", b"bob"])?;
     ro.commit()?;
-    assert_eq!(vals.len(), 2);
+    assert_eq!(vals[0].as_deref(), Some(75u64.to_le_bytes().as_slice()));
+    assert_eq!(vals[1].as_deref(), Some(125u64.to_le_bytes().as_slice()));
+    drop(engine);
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 ```
+
+For a concurrent example, run `cargo run -p ramdb-tx --example transactions` from the repository root.
+[Two customers try to reserve the last box](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb-tx/examples/transactions.rs).
+One succeeds and the other retries on a fresh snapshot.
 
 ## Concurrency & Durability Contract
 
 - **Strict serializability (OCC + flat-combining group commit):**
   - Every `Tx` reads from a consistent snapshot (`read_lsn`) and records read dependencies (including `None` negative reads) plus buffered writes.
-  - Read-only transactions commit at `read_lsn` with zero validation, zero locking, and zero `fdatasync`.
+  - Read-only transactions commit at `read_lsn` without conflict validation or a disk sync. Local reads take short-lived read locks.
   - Concurrent read-write commits batch through a single-batch baton-passing group-commit queue (`max_queued_commits`, `max_batch_txns`). The active leader validates each transaction in serial order against a monotonic direct-mapped `ConflictTable`, stamps validated writes with `target_lsn`, coalesces overlapping writes in serial order so blind writes remain deterministic under parallel apply, and hands leadership to the next waiting follower before waking callers.
   - Multiple non-conflicting transactions committed in the same batch share the returned exclusive batch LSN.
 - **`Tx` lifecycle and errors:**

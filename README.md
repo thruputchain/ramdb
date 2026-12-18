@@ -8,7 +8,7 @@ Adam Belay and [Ryan Stutsman](https://rstutsman.github.io/) wrote the [original
 
 Thruput uses RamDB to batch state updates by block. An inventory service could batch stock updates by shipment, or a game server could batch world updates by tick.
 
-[Quick start](#quick-start) · [Benchmarks](docs/benchmarks.md) · [Crash testing](docs/testing.md) · [Architecture](docs/architecture.md)
+[Quick start](#quick-start) · [Examples](examples/README.md) · [Benchmarks](docs/benchmarks.md) · [Crash testing](docs/testing.md) · [Architecture](docs/architecture.md)
 
 ## What It's For
 
@@ -18,6 +18,9 @@ Start with the embedded [`ramdb`](crates/ramdb/) crate. It handles the write-ahe
 
 | What you want to build | Where to start |
 | --- | --- |
+| A stock report that stays consistent during a shipment | [Inventory example](crates/ramdb/examples/inventory.rs) |
+| A reservation service that prevents overselling | [Transactions example](crates/ramdb-tx/examples/transactions.rs) |
+| A game server that updates teams in parallel each tick | [Game server example](crates/ramdb/examples/game_server.rs) |
 | A server that batches individual client writes and acknowledges them after commit | [Group commit example](crates/ramdb/examples/group_commit.rs) |
 | A ledger that can audit balances while transfers continue | [Ledger example](crates/ramdb/examples/ledger.rs) |
 | A service that partitions data across several databases in one process | [Sharding example](crates/ramdb/examples/sharded.rs) |
@@ -33,7 +36,9 @@ use std::thread;
 use ramdb::{Config, Database};
 
 fn main() -> ramdb::Result<()> {
-    let mut db = Database::open("/tmp/my-ramdb", Config::default())?;
+    let dir = std::env::temp_dir().join(format!("ramdb-quick-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let mut db = Database::open(&dir, Config::default())?;
     let reader = db.reader();
 
     // Write in parallel across worker threads inside one scoped epoch.
@@ -56,13 +61,15 @@ fn main() -> ramdb::Result<()> {
     let (lsn, snap) = epoch.sync_and_snapshot()?;
     assert_eq!(lsn, 1);
 
-    // Pin a consistent multi-key view while later epochs proceed.
+    // Pin a view of the committed batch.
     let view = reader.snapshot();
     assert_eq!(view.lsn(), 1);
     assert_eq!(view.get(&0u64.to_le_bytes()).as_deref(), Some(b"value".as_slice()));
 
     let stats = snap.wait()?;
     println!("snapshot @ LSN {}: {} items ({} bytes)", stats.end_lsn, stats.items, stats.bytes_written);
+    drop(db);
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 ```
@@ -112,20 +119,21 @@ RamDB combines RAMCloud’s in-memory storage model with Silo’s epoch-based gr
 
 | Path | Contents |
 | --- | --- |
+| [examples/README.md](examples/README.md) | Runnable examples for `ramdb` and `ramdb-tx` |
 | [docs/religion.md](docs/religion.md) | Systems beliefs, engineering contract (invariants & boundaries), and open architectural directions |
 | [docs/architecture.md](docs/architecture.md) | Architecture, lock hierarchy, durability & failure contract, segment pool & memory layout, MVCC/GC proof, online snapshots, `ramdb::live`, and `unsafe` audit |
 | [docs/storage-format.md](docs/storage-format.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites (`ramdb`, `ramdb-shard`, `ramdb-tx`) and aged-churn measurements |
 | [docs/testing.md](docs/testing.md) | CI matrix, deterministic I/O fault injection, parser/recovery fuzzers, `SIGKILL` crash oracles, and full dev commands |
-| [crates/ramdb/](crates/ramdb/) | Core `ramdb` storage engine library, integration & I/O fault tests, and runnable examples ([`ledger.rs`](crates/ramdb/examples/ledger.rs), [`sharded.rs`](crates/ramdb/examples/sharded.rs), [`group_commit.rs`](crates/ramdb/examples/group_commit.rs)) |
+| [crates/ramdb/](crates/ramdb/) | Core storage engine, integration tests, and I/O fault tests |
 | [crates/ramdb-shard/README.md](crates/ramdb-shard/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, `ShardReadPool`, sizing guide, and offline resharding |
 | [crates/ramdb-tx/README.md](crates/ramdb-tx/README.md) | `ramdb-tx` Deuteronomy-style strictly serializable OCC transaction layer (`open_local` fused and `open_sharded` disaggregated with opt-in async redo shipping) |
 | [crates/ramdb-tools/](crates/ramdb-tools/) | Internal benchmark (`qualify`, `churn`, `hotread`) and `SIGKILL` crash-oracle (`crash_test`) binaries |
 
 ```bash
 cargo test --workspace
-cargo run -p ramdb --example ledger
-cargo run -p ramdb --example sharded
+cargo run -p ramdb --example inventory
+cargo run -p ramdb-tx --example transactions
 ```
 
 See [docs/testing.md](docs/testing.md) for lints, rustdoc, crash tests, and release checks.

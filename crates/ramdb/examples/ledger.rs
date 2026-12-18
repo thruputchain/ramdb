@@ -1,13 +1,14 @@
 //! Multi-account ledger demonstrating parallel `Epoch`/`Writer` block commits,
-//! non-blocking multi-key `ReadView` audits, online snapshots, and historical `open_at_lsn`.
+//! concurrent multi-key `ReadView` audits, online snapshots, and historical `open_at_lsn`.
 //!
 //! Run with: `cargo run --example ledger`
 
-use std::fs;
-use std::path::PathBuf;
+mod support;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+use support::TempDir;
 
 use ramdb::{Config, Database, SnapshotHandle};
 
@@ -28,21 +29,6 @@ fn encode_balance(v: u64) -> [u8; 8] {
 
 fn decode_balance(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("8-byte balance"))
-}
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("ramdb-ex-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 /// Ensures concurrent auditor threads are always signaled and joined, even on early `?`.
@@ -71,7 +57,7 @@ impl Drop for AuditorGuard {
 }
 
 fn main() -> ramdb::Result<()> {
-    let dir = TempDir::new("ledger");
+    let dir = TempDir::new("ledger")?;
     let cfg = Config {
         initial_buckets: 2048,
         lock_shards: 64,
@@ -95,8 +81,8 @@ fn main() -> ramdb::Result<()> {
         assert_eq!(lsn, 1);
     }
 
-    // Spawn concurrent auditors that pin ReadViews and verify total supply conservation
-    // across every single committed block without blocking writers or sync().
+    // Each audit samples one committed block. Writers may commit several blocks
+    // during the scan, but all balances in the view come from the same LSN.
     let stop = Arc::new(AtomicBool::new(false));
     let audits = Arc::new(AtomicU64::new(0));
     let mut reader_handles = Vec::new();
