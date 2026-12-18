@@ -2766,6 +2766,9 @@ mod tests {
     #[test]
     fn empty_shards_release_arena_segments_after_wal_replay_and_same_epoch_delete() {
         use std::sync::atomic::AtomicU64;
+        // Serialize with fault-injecting and power-loss trace tests: both observe all
+        // `crate::os` file I/O in the process.
+        let _io_lock = crate::os::fault::io_test_lock();
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "ramdb-empty-shard-reclaim-{}-{}",
