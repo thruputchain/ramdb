@@ -210,7 +210,7 @@ impl Config {
 }
 
 /// Snapshot of runtime statistics exposed by [`Database::stats`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DbStats {
     /// Number of currently live key-value items (including uncommitted epoch writes).
     pub items: usize,
@@ -231,6 +231,12 @@ pub struct DbStats {
     pub snapshot_bytes_written: u64,
     /// Whether an asynchronous full snapshot is currently running.
     pub snapshot_in_progress: bool,
+    /// Total number of failed background snapshot attempts since open (excludes
+    /// [`Error::Busy`] when a snapshot was already running).
+    pub snapshot_failures: u64,
+    /// Error message from the most recent snapshot attempt if it failed (excluding
+    /// [`Error::Busy`]); cleared to `None` when a subsequent snapshot succeeds.
+    pub last_snapshot_error: Option<String>,
     /// Number of active pinned [`ReadView`] handles (including an in-flight snapshot view).
     pub active_read_views: usize,
     /// Lowest committed LSN pinned by any active [`ReadView`], if any.
@@ -273,8 +279,13 @@ impl RetentionState {
     }
 }
 
+struct SnapshotFailureState {
+    failures: u64,
+    last_error: Option<String>,
+}
+
 #[cfg(test)]
-type SnapshotGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
+pub(crate) type SnapshotGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
 
 pub(crate) struct Inner {
     dir: PathBuf,
@@ -294,6 +305,9 @@ pub(crate) struct Inner {
     covered_wal_bytes: AtomicU64,
     last_snapshot_bytes: AtomicU64,
     snap_bytes_out: AtomicU64,
+    consecutive_snapshot_failures: AtomicU64,
+    last_snapshot_failed_wal_bytes: AtomicU64,
+    snapshot_failure_state: Mutex<SnapshotFailureState>,
     torn_tail_bytes_truncated: u64,
     torn_tail_reason: Option<TornTailReason>,
     /// Set to `true` by `begin_epoch` and cleared by `Epoch::sync`, `Epoch::sync_and_snapshot`,
@@ -316,10 +330,34 @@ pub(crate) struct Inner {
     /// the snapshot thread and `ramdb-bg`.
     cleanup_mu: Mutex<()>,
     #[cfg(test)]
-    snapshot_gate: Mutex<Option<SnapshotGate>>,
+    pub(crate) snapshot_gate: Mutex<Option<SnapshotGate>>,
 }
 
 impl Inner {
+    fn record_snapshot_failure(&self, err_msg: String) {
+        let total_wal = self.wal_bytes_at_open + self.wal.disk_bytes_out();
+        self.last_snapshot_failed_wal_bytes
+            .store(total_wal, Ordering::Relaxed);
+        self.consecutive_snapshot_failures
+            .fetch_add(1, Ordering::Relaxed);
+        let mut st = self
+            .snapshot_failure_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.failures += 1;
+        st.last_error = Some(err_msg);
+    }
+
+    fn record_snapshot_success(&self) {
+        self.consecutive_snapshot_failures
+            .store(0, Ordering::Relaxed);
+        let mut st = self
+            .snapshot_failure_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.last_error = None;
+    }
+
     fn request_cleanup(&self) {
         let (mu, cv) = &*self.bg_wakeup;
         let mut st = mu.lock().unwrap();
@@ -876,6 +914,7 @@ struct SnapshotResultSlot {
 }
 
 /// Handle returned by `sync_and_snapshot()` to await snapshot completion and inspect stats.
+#[must_use = "await the snapshot with wait() to observe snapshot errors"]
 pub struct SnapshotHandle {
     slot: Arc<SnapshotResultSlot>,
 }
@@ -1107,6 +1146,12 @@ impl Database {
             covered_wal_bytes: AtomicU64::new(0),
             last_snapshot_bytes: AtomicU64::new(info.max_snapshot_bytes),
             snap_bytes_out: AtomicU64::new(0),
+            consecutive_snapshot_failures: AtomicU64::new(0),
+            last_snapshot_failed_wal_bytes: AtomicU64::new(0),
+            snapshot_failure_state: Mutex::new(SnapshotFailureState {
+                failures: 0,
+                last_error: None,
+            }),
             torn_tail_bytes_truncated,
             torn_tail_reason,
             epoch_open: AtomicBool::new(false),
@@ -1524,6 +1569,8 @@ impl Database {
         impl Drop for SnapshotFinishGuard {
             fn drop(&mut self) {
                 if !self.finished {
+                    self.inner
+                        .record_snapshot_failure("snapshot worker panicked".into());
                     self.inner.snapshot_running.store(false, Ordering::Release);
                     let mut g = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
                     if g.is_none() {
@@ -1578,11 +1625,15 @@ impl Database {
                         thread_inner
                             .last_snapshot_bytes
                             .store(stats.bytes_written, Ordering::Relaxed);
+                        thread_inner.record_snapshot_success();
 
                         thread_inner.cleanup_and_refresh_oldest();
                         Ok(stats)
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        thread_inner.record_snapshot_failure(e.to_string());
+                        Err(e)
+                    }
                 };
 
                 // Clear flag BEFORE publishing result so callers waking from `wait()` can
@@ -1601,8 +1652,10 @@ impl Database {
             Err(e) => {
                 // `sync()` already succeeded durably; report the thread-spawn failure via
                 // `SnapshotHandle` so the caller still receives `end_lsn`.
+                let err = Error::Io(e);
+                self.inner.record_snapshot_failure(err.to_string());
                 self.inner.snapshot_running.store(false, Ordering::Release);
-                return Ok((end_lsn, SnapshotHandle::ready(Err(Error::Io(e)))));
+                return Ok((end_lsn, SnapshotHandle::ready(Err(err))));
             }
         };
 
@@ -1612,6 +1665,10 @@ impl Database {
 
     /// Returns `true` when uncovered on-disk WAL bytes (including commit frames and rolled
     /// WAL headers, even for empty epochs) have grown large enough to recommend a full snapshot.
+    ///
+    /// After a failed snapshot attempt, recommendations back off exponentially in WAL bytes
+    /// written since the failure (from `1 * wal_file_threshold` up to the normal snapshot
+    /// threshold) so persistent snapshot errors do not trigger a full-DB scan on every commit.
     pub fn snapshot_recommended(&self) -> bool {
         if self.inner.snapshot_running.load(Ordering::Acquire) {
             return false;
@@ -1622,7 +1679,30 @@ impl Database {
         let threshold = WAL_CLEANUP_RATIO
             .saturating_mul(self.inner.wal.file_size_threshold())
             .max(self.inner.last_snapshot_bytes.load(Ordering::Relaxed));
-        uncovered >= threshold
+        if uncovered < threshold {
+            return false;
+        }
+        let consecutive = self
+            .inner
+            .consecutive_snapshot_failures
+            .load(Ordering::Relaxed);
+        if consecutive > 0 {
+            let failed_at = self
+                .inner
+                .last_snapshot_failed_wal_bytes
+                .load(Ordering::Relaxed);
+            let shift = (consecutive - 1).min(63) as u32;
+            let backoff = self
+                .inner
+                .wal
+                .file_size_threshold()
+                .saturating_mul(1u64 << shift)
+                .min(threshold);
+            if total.saturating_sub(failed_at) < backoff {
+                return false;
+            }
+        }
+        true
     }
 
     /// Return the timing and byte breakdown of the last [`Database::sync`] when
@@ -1633,10 +1713,19 @@ impl Database {
 
     /// Return a point-in-time snapshot of runtime metrics.
     pub fn stats(&self) -> DbStats {
+        let snapshot_in_progress = self.inner.snapshot_running.load(Ordering::Acquire);
         let (active_read_views, oldest_active_view_lsn) = self.inner.tracker.stats();
         let (max_snapshot_end_lsn, min_retained_lsn) = {
             let r = self.inner.retention.lock().unwrap();
             (r.max_snapshot_end_lsn, r.min_retained_lsn)
+        };
+        let (snapshot_failures, last_snapshot_error) = {
+            let st = self
+                .inner
+                .snapshot_failure_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (st.failures, st.last_error.clone())
         };
         DbStats {
             items: self.inner.map.len(),
@@ -1647,7 +1736,9 @@ impl Database {
             wal_bytes_written: self.inner.wal.bytes_out(),
             wal_bytes_queued: self.inner.wal.bytes_queued(),
             snapshot_bytes_written: self.inner.snap_bytes_out.load(Ordering::Relaxed),
-            snapshot_in_progress: self.inner.snapshot_running.load(Ordering::Acquire),
+            snapshot_in_progress,
+            snapshot_failures,
+            last_snapshot_error,
             active_read_views,
             oldest_active_view_lsn,
             retained_old_versions: self.inner.map.retained_old_versions(),
@@ -1714,6 +1805,11 @@ impl Database {
     /// Request an asynchronous background cleanup of obsolete WAL and snapshot files.
     pub fn trigger_cleanup(&self) {
         self.inner.request_cleanup();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_snapshot_gate(&self, gate: Option<SnapshotGate>) {
+        *self.inner.snapshot_gate.lock().unwrap() = gate;
     }
 
     #[cfg(test)]
@@ -2178,11 +2274,14 @@ mod tests {
             }
         }
 
-        // Overlapping sync_and_snapshot must still commit its epoch and report Error::Busy.
+        // Overlapping sync_and_snapshot must still commit its epoch and report Error::Busy,
+        // without counting as a snapshot failure.
         db.put(b"k2", b"v2").unwrap();
         let (busy_lsn, busy_handle) = db.sync_and_snapshot().unwrap();
         assert_eq!(busy_lsn, 2);
         assert!(matches!(busy_handle.wait(), Err(Error::Busy)));
+        assert_eq!(db.stats().snapshot_failures, 0);
+        assert_eq!(db.stats().last_snapshot_error, None);
 
         // Release the first snapshot and verify it completes cleanly at LSN 1.
         {
