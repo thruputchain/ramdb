@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use ramdb::crc32c::crc32c;
 
-const META_MAGIC: [u8; 8] = *b"RSHARD\x01\0";
-const META_SIZE: usize = 64;
+const META_MAGIC: [u8; 8] = *b"RSHARD\x02\0";
+const META_SIZE: usize = 72;
 
 /// Deterministic key-to-shard routing configuration.
 ///
@@ -77,10 +77,15 @@ pub struct ShardMeta {
     pub partition: PartitionConfig,
     /// Highest durably fenced coordinator epoch observed by this shard (`0` before first Hello).
     pub coordinator_epoch: u64,
+    /// Opaque coordinator owner identifier persisted on `Hello` (`0` before first Hello or for
+    /// untagged coordinators). Lets a persistent coordinator (such as `ramdb-tx`) distinguish
+    /// retries of its own interrupted `Hello` from a takeover by a foreign coordinator.
+    pub coordinator_id: u64,
 }
 
 impl ShardMeta {
     pub const FILENAME: &'static str = "SHARD_META";
+    pub const ENCODED_SIZE: usize = META_SIZE;
     const TMP_FILENAME: &'static str = "__SHARD_META.tmp";
 
     pub fn encode(&self) -> [u8; META_SIZE] {
@@ -95,8 +100,9 @@ impl ShardMeta {
         buf[48..50].copy_from_slice(&self.partition.prefix_len.to_le_bytes());
         // bytes 50..52 reserved 0
         buf[52..60].copy_from_slice(&self.coordinator_epoch.to_le_bytes());
-        let crc = crc32c(&buf[0..60]);
-        buf[60..64].copy_from_slice(&crc.to_le_bytes());
+        buf[60..68].copy_from_slice(&self.coordinator_id.to_le_bytes());
+        let crc = crc32c(&buf[0..68]);
+        buf[68..72].copy_from_slice(&crc.to_le_bytes());
         buf
     }
 
@@ -113,8 +119,8 @@ impl ShardMeta {
                 "non-zero reserved bytes in SHARD_META",
             ));
         }
-        let want_crc = u32::from_le_bytes(buf[60..64].try_into().unwrap());
-        let got_crc = crc32c(&buf[0..60]);
+        let want_crc = u32::from_le_bytes(buf[68..72].try_into().unwrap());
+        let got_crc = crc32c(&buf[0..68]);
         if want_crc != got_crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -140,6 +146,7 @@ impl ShardMeta {
                 prefix_len: u16::from_le_bytes(buf[48..50].try_into().unwrap()),
             },
             coordinator_epoch: u64::from_le_bytes(buf[52..60].try_into().unwrap()),
+            coordinator_id: u64::from_le_bytes(buf[60..68].try_into().unwrap()),
         })
     }
 

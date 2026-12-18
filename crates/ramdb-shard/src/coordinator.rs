@@ -255,16 +255,18 @@ impl Coordinator {
     where
         F: FnOnce(&[ShardStatus]) -> io::Result<()>,
     {
-        Self::connect_and_recover_with_hooks(cfg, |_, _| Ok(()), pre_truncate)
+        Self::connect_and_recover_with_hooks(cfg, 0, |_, _| Ok(()), pre_truncate)
     }
 
-    /// Like [`Coordinator::connect_and_recover_with_check`], additionally invoking `pre_hello`
-    /// with `(probed_statuses, new_epoch)` after read-only `Probe` verification across all `N`
-    /// shards and strictly BEFORE sending `Hello(new_epoch)`.
+    /// Like [`Coordinator::connect_and_recover_with_check`], additionally stamping `coordinator_id`
+    /// onto each shard's `SHARD_META` during `Hello` and invoking `pre_hello` with
+    /// `(probed_statuses, new_epoch)` after read-only `Probe` verification across all `N` shards
+    /// and strictly BEFORE sending `Hello(new_epoch)`.
     ///
     /// Returning `Err` from `pre_hello` aborts recovery without modifying any shard.
     pub fn connect_and_recover_with_hooks<F1, F2>(
         cfg: ClusterConfig,
+        coordinator_id: u64,
         pre_hello: F1,
         pre_truncate: F2,
     ) -> io::Result<Self>
@@ -320,6 +322,7 @@ impl Coordinator {
                 topology_gen: cfg.topology_gen,
                 partition: cfg.partition,
                 coordinator_epoch: 0,
+                coordinator_id: 0,
             };
             if !st.meta.matches_topology(&expected) {
                 return Err(io::Error::new(
@@ -349,6 +352,7 @@ impl Coordinator {
                 topology_gen: cfg.topology_gen,
                 partition: cfg.partition,
                 coordinator_epoch: new_epoch,
+                coordinator_id,
             };
             match conn.rpc(&req) {
                 Ok(Response::HelloOk(st)) => Ok(st),
@@ -1104,6 +1108,7 @@ impl ShardReadPool {
                     topology_gen: cfg.topology_gen,
                     partition: cfg.partition,
                     coordinator_epoch: 0,
+                    coordinator_id: 0,
                 },
                 fenced_epoch,
                 addr,

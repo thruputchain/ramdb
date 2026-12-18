@@ -135,6 +135,7 @@ pub enum Request {
         topology_gen: u64,
         partition: PartitionConfig,
         coordinator_epoch: u64,
+        coordinator_id: u64,
     },
     /// Apply block `expected_lsn` (`expected_lsn` also serves as the cluster-confirmed
     /// `min_retained_lsn` floor because at most one block is in flight).
@@ -223,6 +224,7 @@ pub(crate) enum BorrowedRequest<'a> {
         topology_gen: u64,
         partition: PartitionConfig,
         coordinator_epoch: u64,
+        coordinator_id: u64,
     },
     ApplyBlock {
         expected_lsn: u64,
@@ -254,6 +256,7 @@ impl BorrowedRequest<'_> {
                 topology_gen,
                 partition,
                 coordinator_epoch,
+                coordinator_id,
             } => Request::Hello {
                 cluster_id,
                 shard_id,
@@ -261,6 +264,7 @@ impl BorrowedRequest<'_> {
                 topology_gen,
                 partition,
                 coordinator_epoch,
+                coordinator_id,
             },
             Self::ApplyBlock {
                 expected_lsn,
@@ -427,7 +431,8 @@ fn push_status(dst: &mut Vec<u8>, st: &ShardStatus) {
 }
 
 fn read_status(c: &mut Cursor<'_>) -> io::Result<ShardStatus> {
-    let raw_meta: [u8; 64] = c.read_bytes(64)?.try_into().unwrap();
+    let raw_meta: [u8; ShardMeta::ENCODED_SIZE] =
+        c.read_bytes(ShardMeta::ENCODED_SIZE)?.try_into().unwrap();
     let meta = ShardMeta::decode(&raw_meta)?;
     let current_lsn = c.read_u64()?;
     let oldest_recoverable_lsn = c.read_u64()?;
@@ -497,7 +502,7 @@ pub(crate) fn encode_request_into(buf: &mut Vec<u8>, req: &Request) -> io::Resul
     }
     let payload_len = match req {
         Request::Probe => 0usize,
-        Request::Hello { .. } => 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8,
+        Request::Hello { .. } => 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8 + 8,
         Request::Truncate { .. } => 8,
         Request::ApplyBlock { .. } | Request::GetAt { .. } | Request::GetAtFenced { .. } => {
             unreachable!()
@@ -514,6 +519,7 @@ pub(crate) fn encode_request_into(buf: &mut Vec<u8>, req: &Request) -> io::Resul
             topology_gen,
             partition,
             coordinator_epoch,
+            coordinator_id,
         } => {
             buf.extend_from_slice(&cluster_id.to_le_bytes());
             buf.extend_from_slice(&shard_id.to_le_bytes());
@@ -523,6 +529,7 @@ pub(crate) fn encode_request_into(buf: &mut Vec<u8>, req: &Request) -> io::Resul
             buf.extend_from_slice(&partition.seed_k1.to_le_bytes());
             buf.extend_from_slice(&partition.prefix_len.to_le_bytes());
             buf.extend_from_slice(&coordinator_epoch.to_le_bytes());
+            buf.extend_from_slice(&coordinator_id.to_le_bytes());
             MsgType::Hello
         }
         Request::Truncate { target_lsn } => {
@@ -731,7 +738,7 @@ pub(crate) fn read_borrowed_request_checked<'a, R: Read, F: FnOnce(u8, usize) ->
                     "invalid Probe frame length",
                 ));
             }
-            2 if body_len != 1 + 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8 => {
+            2 if body_len != 1 + 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8 + 8 => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid Hello frame length",
@@ -794,6 +801,7 @@ fn decode_borrowed_request<'a>(ty: u8, payload: &'a [u8]) -> io::Result<Borrowed
                 prefix_len: c.read_u16()?,
             },
             coordinator_epoch: c.read_u64()?,
+            coordinator_id: c.read_u64()?,
         },
         3 => {
             let expected_lsn = c.read_u64()?;
@@ -937,6 +945,7 @@ impl<'a> GetAtOkEncoder<'a> {
         if self.buf.len() >= Self::MAX_PAYLOAD_BYTES {
             return false;
         }
+        self.reserve(1);
         self.buf.push(0);
         true
     }
@@ -985,7 +994,7 @@ pub(crate) fn write_response_into<W: Write>(
     resp: &Response,
 ) -> io::Result<()> {
     let payload_len = match resp {
-        Response::ProbeOk(_) | Response::HelloOk(_) => 64 + 8 + 8 + 8 + 4,
+        Response::ProbeOk(_) | Response::HelloOk(_) => ShardMeta::ENCODED_SIZE + 8 + 8 + 8 + 4,
         Response::ApplyOk { .. } => 8,
         Response::TruncateOk { .. } => 16,
         Response::GetAtOk { values } => {
@@ -1140,6 +1149,7 @@ mod tests {
                 prefix_len: 16,
             },
             coordinator_epoch: 9,
+            coordinator_id: 0xDEAD_BEEF_CAFE_BABE,
         }
     }
 
@@ -1164,6 +1174,7 @@ mod tests {
                 topology_gen: 2,
                 partition: sample_meta().partition,
                 coordinator_epoch: 5,
+                coordinator_id: 0x1234_5678,
             },
             Request::ApplyBlock {
                 expected_lsn: 12,
@@ -1293,6 +1304,7 @@ mod tests {
                 topology_gen: 1,
                 partition: sample_meta().partition,
                 coordinator_epoch: 1,
+                coordinator_id: 42,
             },
             Request::ApplyBlock {
                 expected_lsn: 1,
@@ -1569,6 +1581,19 @@ mod tests {
             cap_buf.capacity() <= MAX_FRAME_BYTES,
             "resp_buf capacity grew past MAX_FRAME_BYTES: {}",
             cap_buf.capacity()
+        );
+
+        // `push_none` at a capacity boundary above 32 MiB must also stay capped at MAX_FRAME_BYTES.
+        let mut boundary_buf = Vec::with_capacity(40 * 1024 * 1024);
+        let mut boundary_enc = GetAtOkEncoder::new(&mut boundary_buf, 1).unwrap();
+        let fill = vec![0xCDu8; 40 * 1024 * 1024 - 9];
+        assert!(push_val(&mut boundary_enc, &fill));
+        assert_eq!(boundary_enc.buf.len(), boundary_enc.buf.capacity());
+        assert!(boundary_enc.push_none());
+        assert!(
+            boundary_buf.capacity() <= MAX_FRAME_BYTES,
+            "push_none grew resp_buf past MAX_FRAME_BYTES: {}",
+            boundary_buf.capacity()
         );
 
         // Unknown request msg_type is rejected in check_header before reading any body bytes.

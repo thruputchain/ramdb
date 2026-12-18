@@ -62,6 +62,7 @@ fn main() {
                         .unwrap_or(0),
                 },
                 coordinator_epoch: 0,
+                coordinator_id: 0,
             };
             init_shard(dir, meta, base_db_cfg(128 * 1024 * 1024, full_fsync))
                 .expect("init_shard failed");

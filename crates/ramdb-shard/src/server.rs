@@ -340,6 +340,7 @@ impl ServerInner {
                 topology_gen,
                 partition,
                 coordinator_epoch,
+                coordinator_id,
             } => {
                 let mut st = self.writer.lock().unwrap();
                 if st.db.is_none() {
@@ -355,6 +356,7 @@ impl ServerInner {
                     topology_gen,
                     partition,
                     coordinator_epoch,
+                    coordinator_id,
                 };
                 if !st.meta.matches_topology(&expected) {
                     return ServerReply::Response(Response::Err {
@@ -387,6 +389,7 @@ impl ServerInner {
                 }
                 let mut updated = st.meta;
                 updated.coordinator_epoch = coordinator_epoch;
+                updated.coordinator_id = coordinator_id;
                 if let Err(e) = updated.save_atomic(&self.shard_root) {
                     return ServerReply::Response(
                         self.fail_stop(&mut st, format!("failed to persist SHARD_META: {e}")),

@@ -141,6 +141,7 @@ fn main() {
                 topology_gen: 0,
                 partition: PARTITION,
                 coordinator_epoch: 0,
+                coordinator_id: 0,
             },
             db_cfg.clone(),
         )

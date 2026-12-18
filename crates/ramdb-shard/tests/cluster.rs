@@ -73,6 +73,7 @@ fn init_cluster(root: &Path, n: u32, topo_gen: u64, part: PartitionConfig) -> Ve
                 topology_gen: topo_gen,
                 partition: part,
                 coordinator_epoch: 0,
+                coordinator_id: 0,
             },
             db_cfg(),
         )
@@ -137,6 +138,7 @@ fn coordinator_fencing_persists_across_restart_and_rejects_zombie_and_equal_epoc
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 1,
+            coordinator_id: 0,
         },
     );
     assert!(matches!(
@@ -180,6 +182,7 @@ fn coordinator_fencing_persists_across_restart_and_rejects_zombie_and_equal_epoc
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 2,
+            coordinator_id: 0,
         },
     );
     assert!(matches!(
@@ -225,6 +228,7 @@ fn invalid_apply_block_does_not_contaminate_subsequent_commits() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 1,
+            coordinator_id: 0,
         },
     )
     .unwrap();
@@ -340,6 +344,7 @@ fn partial_commit_with_snapshot_rolls_back_and_skew_gt_1_refuses() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 2,
+            coordinator_id: 0,
         },
     )
     .unwrap();
@@ -386,6 +391,7 @@ fn partial_commit_with_snapshot_rolls_back_and_skew_gt_1_refuses() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 4,
+            coordinator_id: 0,
         },
     )
     .unwrap();
@@ -579,6 +585,7 @@ fn poisoned_connection_fails_fast_after_read_timeout() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
+            coordinator_id: 0,
         };
         let mut epoch = 0u64;
         while let Ok(Some(req)) = read_request(&mut r) {
@@ -698,6 +705,7 @@ fn concurrent_get_at_drains_cleanly_during_truncate() {
                 topology_gen: 0,
                 partition: PART,
                 coordinator_epoch: 2,
+                coordinator_id: 0,
             },
         )
         .unwrap();
@@ -856,6 +864,7 @@ fn refuses_interrupted_reshard_and_enforces_shard_root_lock_and_path_checks() {
                 topology_gen: 0,
                 partition: PART,
                 coordinator_epoch: 0,
+                coordinator_id: 0,
             },
             db_cfg(),
         )
@@ -871,6 +880,7 @@ fn refuses_interrupted_reshard_and_enforces_shard_root_lock_and_path_checks() {
                 topology_gen: 0,
                 partition: PART,
                 coordinator_epoch: 0,
+                coordinator_id: 0,
             },
             db_cfg(),
         )
@@ -1034,6 +1044,7 @@ fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
         topology_gen: 0,
         partition: PART,
         coordinator_epoch: 0,
+        coordinator_id: 0,
     };
     init_shard(&s0, meta, db_cfg()).unwrap();
 
@@ -1062,6 +1073,7 @@ fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
                     topology_gen: 0,
                     partition: PART,
                     coordinator_epoch: bad_epoch,
+                    coordinator_id: 0,
                 },
             )
             .unwrap();
@@ -1255,6 +1267,7 @@ fn wiped_shard_db_fails_loudly_and_interrupted_truncate_to_zero_recovers() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
+            coordinator_id: 0,
         },
         db_cfg(),
     )
@@ -1370,6 +1383,7 @@ fn active_writer_mid_frame_timeout_closes_instead_of_desyncing() {
         topology_gen: 0,
         partition: PART,
         coordinator_epoch: epoch,
+        coordinator_id: 0,
     };
 
     // 1. Quiet active writer across > idle timeout (0 bytes sent) MUST remain alive.
@@ -1628,6 +1642,7 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
+            coordinator_id: 0,
         },
         cfg.clone(),
     )
@@ -1737,6 +1752,7 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 2,
+            coordinator_id: 0,
         },
     )
     .unwrap();

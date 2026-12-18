@@ -1426,9 +1426,11 @@ impl ShardTable {
                             old_off,
                             old_key_len,
                             &mut spare,
-                        )?;
+                        )
+                        .expect("reserved segment must cover old value record");
                     }
-                    self.set_entry_value(idx, key, val, &mut spare)?;
+                    self.set_entry_value(idx, key, val, &mut spare)
+                        .expect("reserved segment must cover updated head record");
                     let e = self.slots[idx].as_mut().unwrap();
                     e.lsn = write_lsn;
                     e.tag = tag;
@@ -1442,9 +1444,11 @@ impl ShardTable {
                             old_off,
                             old_key_len,
                             &mut spare,
-                        )?;
+                        )
+                        .expect("reserved segment must cover old value record");
                     }
-                    self.set_entry_value(idx, key, val, &mut spare)?;
+                    self.set_entry_value(idx, key, val, &mut spare)
+                        .expect("reserved segment must cover updated head record");
                     let e = self.slots[idx].as_mut().unwrap();
                     e.prev = new_prev_idx;
                     e.lsn = write_lsn;
@@ -1550,7 +1554,8 @@ impl ShardTable {
         self.retained_count += 1; // head becomes a retained tombstone
 
         if same_epoch {
-            self.strip_entry_to_tombstone(idx, key, &mut spare)?;
+            self.strip_entry_to_tombstone(idx, key, &mut spare)
+                .expect("reserved segment must cover tombstone record");
         } else {
             let new_prev_idx = self.alloc_old_version(old_lsn, old_tag, old_prev);
             self.store_entry_val_into_old_version(
@@ -1559,8 +1564,10 @@ impl ShardTable {
                 old_off,
                 old_key_len,
                 &mut spare,
-            )?;
-            self.strip_entry_to_tombstone(idx, key, &mut spare)?;
+            )
+            .expect("reserved segment must cover old value record");
+            self.strip_entry_to_tombstone(idx, key, &mut spare)
+                .expect("reserved segment must cover tombstone record");
             let e = self.slots[idx].as_mut().unwrap();
             e.prev = new_prev_idx;
             e.lsn = write_lsn;

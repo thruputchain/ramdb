@@ -39,7 +39,9 @@ pub struct ShardedTxConfig {
     /// Must be in `25..=ramdb::format::MAX_CHUNK_BYTES` and should not exceed the
     /// `ramdb::Config::max_item_bytes` configured on the shard servers.
     pub max_item_bytes: usize,
-    /// Maximum concurrent TCP read connections pooled per shard (default `32`).
+    /// Maximum concurrent TCP read connections pooled per shard (default `32`; must be in
+    /// `1..ramdb_shard::server::DEFAULT_MAX_CONNECTIONS` so the pool plus active writer session
+    /// stay under the default shard server connection cap).
     pub read_pool_conns_per_shard: usize,
     /// Roll over the TC redo log to a new `.tlog` segment after this many bytes (default `64 MiB`).
     pub tc_log_segment_bytes: u64,
@@ -209,17 +211,19 @@ impl ShardedBackend {
         )?;
         let tc_wal_lsn = tc_log.current_lsn();
         let tc_gc_base = tc_log.gc_base_lsn();
-        let tc_last_epoch = tc_log.last_coordinator_epoch();
+        let tc_id = tc_log.tc_id();
+        let tc_meta_persisted = tc_log.meta_persisted();
         let torn_tail_bytes_truncated = tc_log.torn_tail_bytes_truncated;
         let torn_tail_reason = tc_log.torn_tail_reason;
 
-        // Check shard max_item_bytes and split-brain coordinator-epoch continuity BEFORE Hello
-        // (read-only Probe), then fence all N shards and verify TC-log recovery bounds strictly
+        // Check shard max_item_bytes and coordinator-owner continuity BEFORE Hello (read-only
+        // Probe), then fence all N shards with `tc_id` and verify TC-log recovery bounds strictly
         // BEFORE any ahead shard is truncated and BEFORE any deferred TC log mutation hits disk.
         let tc_max_item_bytes = sharded_cfg.max_item_bytes;
         let mut invalid_arg: Option<String> = None;
         let coord_res = Coordinator::connect_and_recover_with_hooks(
             sharded_cfg.cluster.clone(),
+            tc_id,
             |probed, _new_epoch| {
                 let min_shard_max = probed
                     .iter()
@@ -233,20 +237,16 @@ impl ShardedBackend {
                     invalid_arg = Some(msg.clone());
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
                 }
-                if let Some(last_epoch) = tc_last_epoch {
-                    let probe_max_epoch = probed
-                        .iter()
-                        .map(|s| s.meta.coordinator_epoch)
-                        .max()
-                        .unwrap_or(0);
-                    if probe_max_epoch > last_epoch {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "cluster coordinator epoch ({probe_max_epoch}) advanced past TC redo log epoch ({last_epoch}); another coordinator fenced this cluster"
-                            ),
-                        ));
-                    }
+                if tc_meta_persisted
+                    && let Some(s) = probed.iter().find(|s| s.meta.coordinator_id != tc_id)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "shard {} is owned by a different coordinator (shard coordinator_id={:#018x}, TC_META tc_id={:#018x}, shard epoch={}); refusing to reopen stale TC log",
+                            s.meta.shard_id, s.meta.coordinator_id, tc_id, s.meta.coordinator_epoch
+                        ),
+                    ));
                 }
                 Ok(())
             },
@@ -282,9 +282,9 @@ impl ShardedBackend {
             }
         };
 
-        // Apply any deferred TC log mutations, record the won coordinator epoch in TC_META,
-        // and fsync recovered segments BEFORE shard replay.
-        tc_log.finalize_after_fence(coordinator.coordinator_epoch())?;
+        // Apply any deferred TC log mutations (including genesis TC_META creation) and fsync
+        // recovered segments BEFORE shard replay.
+        tc_log.finalize_after_fence()?;
 
         let common_lsn = coordinator.confirmed_lsn();
         assert!(common_lsn >= tc_gc_base && common_lsn <= tc_wal_lsn);

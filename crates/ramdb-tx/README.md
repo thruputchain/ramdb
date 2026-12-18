@@ -57,7 +57,7 @@ fn main() -> ramdb_tx::Result<()> {
   - Terminal errors: `TxError::LimitExceeded` (item or per-shard frame limit), `TxError::ReadIo` (transient sharded read I/O), `TxError::CommitUnknown` (uncertain sync failure after durability may have been reached; fail-stops the engine), and `TxError::EnginePoisoned` (engine fail-stopped; drop and reopen to recover).
 - **Disaggregated TC redo log (`TcLog`) & crash recovery:**
   - `tc_wal_dir` holds an exclusive `TC_LOCK`, atomic topology/GC metadata (`TC_META`), and CRC32C-framed `.tlog` segments.
-  - `TxEngine::open_sharded` fences all shards with `Coordinator::connect_and_recover_with_check` and verifies `max_shard_lsn <= tc_wal_lsn` and `common_shard_lsn >= tc_gc_base` *before* any ahead shard is truncated and before any deferred TC-log mutation is applied to disk.
+  - `TxEngine::open_sharded` uses `Coordinator::connect_and_recover_with_hooks` to verify `ShardedTxConfig::max_item_bytes <= min(shard max_item_bytes)` and `TC_META.tc_id == shard.coordinator_id` on read-only `Probe` *before* sending `Hello`, then fences all shards with `tc_id` and verifies `max_shard_lsn <= tc_wal_lsn` and `common_shard_lsn >= tc_gc_base` *before* any ahead shard is truncated and before any deferred TC-log mutation is applied to disk.
   - Any epochs durable in `TcLog` beyond `common_shard_lsn` replay deterministically to all shards before new transactions are accepted.
   - `TcLog` garbage collection only reclaims closed segments up to `dc_confirmed_lsn` (never past unshipped epochs).
   - **No online resharding:** A `ramdb-tx` cluster cannot be resharded today because `TC_META` binds `topology_gen` and `num_shards` to the `TcLog` history.
