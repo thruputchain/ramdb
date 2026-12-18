@@ -79,16 +79,19 @@ regression test that reproduces the failure.
 
 | Area | Where to look | What to preserve |
 | --- | --- | --- |
-| Epochs and readers | `src/lib.rs`, `src/version.rs`, `src/map.rs` | Publish only durable commits. A view at LSN N sees versions with LSN < N. Retain every version a pinned view can see. |
+| Epochs, live APIs & readers | `src/lib.rs`, `src/live.rs`, `src/version.rs`, `src/map.rs` | Publish only durable commits to `Reader`/`ReadView`. A view at LSN N sees versions with LSN < N. Retain every version a pinned view can see. |
+| Memory arena & cleaner | `src/arena.rs`, `src/map.rs` | Keep `src/map.rs` 100% safe Rust and `Option<Entry>` at 32 bytes. Never hold `SegmentPool.state` across `mmap`/`madvise`/`munmap`. Keep RSS bounded under mixed-size churn. |
 | Write path | `src/wal.rs`, `src/map.rs` | Preserve same-key order across WAL append, map mutation and replay. Keep the write-head to shard lock order. |
 | Snapshots and cleanup | `src/lib.rs`, `src/snapshot.rs`, `src/recovery.rs` | Release shard locks before disk I/O. Wait for [directory sync after rename](docs/storage-format.md#online-full-snapshot-sync_and_snapshot) and respect `min_retained_lsn` before reclaiming history. |
 | Storage format | `src/format.rs`, `src/recovery.rs`, `src/os.rs` | Check compatibility with existing files. Keep verification read-only and distinguish interior corruption from a torn final tail. |
 | Distributed shards | `sharded/src/` | Preserve partition routing, coordinator fencing and rollback to the last common LSN after a partial commit. |
 
-Read [architecture.md](docs/architecture.md) for the lock order, visibility
-rules and failure semantics. Check [storage-format.md](docs/storage-format.md)
-before changing file layout or recovery. Keep the map safe Rust. Explain any
-new unsafe operation or dependency and check its effect on supported targets.
+Read [religion.md](docs/religion.md) for core systems beliefs and engineering
+invariants, [architecture.md](docs/architecture.md) for the lock order,
+visibility rules and failure semantics, and
+[storage-format.md](docs/storage-format.md) before changing file layout or
+recovery. Keep the map safe Rust. Explain any new unsafe operation or
+dependency and check its effect on supported targets.
 
 ### Validate the change
 

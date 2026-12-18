@@ -1,84 +1,83 @@
 # Benchmarks
 
-Benchmarks live in the `ramdb-tools` workspace member (`tools/src/bin/`) and `ramdb-shard` (`sharded/src/bin/`).
+Benchmarks live in the `ramdb-tools` workspace member (`tools/src/bin/`) and `ramdb-shard` (`sharded/src/bin/`). See [docs/religion.md](religion.md#4-benchmark-aged-workloads-not-fresh-heaps) for our aged-churn benchmarking principles and [docs/architecture.md](architecture.md#shared-mmap-segment-pool--memory-behavior-srcarenars) for the built-in 64 KiB `mmap` segment pool.
+
+Measured at commit `4f54977` (Rust 1.96.0, default system allocator unless noted).
 
 All write numbers below measure **batched durable throughput** (one `fdatasync` / `fsync` per epoch or block):
-- **`qualify`**: 1,048,576 keys × 128B values across 6 passes of 16 epochs × **65,536 ops/epoch** (1 grow, 4 replace, 1 hot-key = 96 write epochs total), with an online full snapshot after the 3rd replace pass, followed by pass 4 replace, hot-key, reopen, and full verification.
-- **`churn`**: 200 epochs of **65,536 mixed-size ops/epoch** (8 writers × 8,192 ops; discrete value sizes `16, 64, 200, 600, 1,400B` + ~19% removes) across 262,144 keys, with 2 continuous committed `Reader` threads and an online full snapshot every 25 epochs (7 snapshots total).
+- **`qualify`**: 1,048,576 keys × 128 B values across 6 passes of 16 epochs × **65,536 ops/epoch** (1 grow, 4 replace, 1 hot-key = 96 write epochs total), with an online full snapshot after the 3rd replace pass, followed by pass 4 replace, hot-key, reopen, and full verification.
+- **`churn`**: 200 epochs of **65,536 mixed-size ops/epoch** (8 writers × 8,192 ops; discrete value sizes `16, 64, 200, 600, 1,400 B` + ~19% removes) across 262,144 keys, with 2 continuous committed `Reader` threads and an online full snapshot every 25 epochs (7 snapshots total).
 - **`hotread`**: continuous concurrent `Reader` lookups across 262,144 keys (spread keys vs. single hot key).
 - **`shard_bench`**: multi-process `ramdb-shard` cluster over TCP loopback with per-block parallel `ApplyBlock` and cross-shard `GetAt`.
 
 ## Linux — AMD EPYC 9554 (64c / 128t, Linux 6.18, `/dev/md0` ext4 `fdatasync`)
 
-### `qualify` — glibc vs. `jemalloc`
+### `qualify` — Default `glibc` (with `jemalloc` Reference)
 
-Direct glibc vs. system `jemalloc` (`LD_PRELOAD=/usr/lib/libjemalloc.so.2`) on `qualify` (1M × 128B, **65,536 ops/epoch**, `WA=16384`):
+Because live KV records and `> 32 B` MVCC history up to 32 KiB live in `ramdb`'s `mmap`-backed 64 KiB `SegmentPool`, default Linux `glibc` now matches or beats `jemalloc` (`LD_PRELOAD=/usr/lib/libjemalloc.so.2`) while using **37% less RSS** (`qualify`, 1M × 128 B, **65,536 ops/epoch**, `WA=16384`):
 
 | Workload | Allocator | Grow / Replace Put | Sync (Grow / Replace) | Throughput (Grow / Replace) | Reopen / Verify | Total | Max RSS |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `qualify` 8w | glibc | 6.85 / 10.56 ms | 6.72 / 6.53 ms | 4.83M / 3.84M/s | 990 / 336 ms | 4.74 s | 373.5 MB |
-| `qualify` 8w | jemalloc | 5.38 / 6.69 ms | 6.09 / 6.61 ms | 5.71M / 4.93M/s | 328 / 320 ms | 3.78 s | 418.3 MB |
-| `qualify` 32w | glibc | 7.56 / 5.66 ms | 6.11 / 5.70 ms | 4.80M / 5.77M/s | 975 / 336 ms | 3.97 s | 290.8 MB |
-| `qualify` 32w | jemalloc | 3.24 / 3.07 ms | 6.26 / 6.75 ms | 6.90M / 6.68M/s | 865 / 309 ms | 3.60 s | 564.4 MB |
-| `qualify` 64w | glibc | 8.45 / 4.96 ms | 5.86 / 5.84 ms | 4.58M / 6.07M/s | 987 / 334 ms | 3.91 s | 267.5 MB |
-| `qualify` 64w | jemalloc | 3.16 / 3.14 ms | 5.62 / 5.54 ms | 7.46M / 7.55M/s | 866 / 307 ms | 3.48 s | 679.1 MB |
-| `qualify` 64w | jemalloc (`narenas:32`) | 3.17 / 3.21 ms | 6.85 / 6.23 ms | 6.54M / 6.94M/s | 893 / 305 ms | 3.55 s | 593.9 MB |
+| `qualify` 8w | glibc (default) | 6.47 / 9.46 ms | 6.08 / 6.90 ms | 5.22M / 4.01M/s | 322 / 367 ms | 3.92 s | 449.6 MB |
+| `qualify` 32w | glibc (default) | 3.53 / 3.80 ms | 5.80 / 6.39 ms | 7.03M / 6.43M/s | 310 / 362 ms | 3.15 s | 434.3 MB |
+| `qualify` 64w | glibc (default) | 3.25 / 3.39 ms | 6.06 / 6.56 ms | **7.04M / 6.58M/s** | 318 / 360 ms | 3.54 s | **424.2 MB** |
+| `qualify` 64w | jemalloc (ref) | 3.37 / 3.57 ms | 6.15 / 6.51 ms | 6.88M / 6.50M/s | 332 / 349 ms | 3.05 s | 671.6 MB |
 
-Hot-key overwrite on `qualify` at 64w is ~0.8M ops/s. Disk `fdatasync` floor on this volume is ~4.5 ms.
+Hot-key overwrite on `qualify` is `0.58–0.80M ops/s`. Disk `fdatasync` floor on this volume is ~5–6 ms.
 
 ### `churn` — Mixed-Size Churn with Concurrent Readers & Online Snapshots
 
-200 epochs, 262k keys, **65,536 ops/epoch** (16–1,400B values + removes), 8 writers + 2 committed readers, online full snapshot every 25 epochs, `WA=16384`:
+200 epochs, 262k keys, **65,536 ops/epoch** (`16–1,400 B` values + removes), 8 writers + 2 committed readers, online full snapshot every 25 epochs, `WA=16384`:
 
-| Allocator | Put p50 | Put p95 | Put max (GC spike) | Sync p50 | Snapshots | Reopen | Total | Max RSS |
+| Allocator | Put p50 | Put p95 | Put max | Sync p50 | Snapshots | Reopen | Total | Max RSS |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| glibc | 15.40 ms | 20.39 ms | 40.77 ms | 7.84 ms | 7/7 ok | 1316 ms | 6.55 s | 318.0 MB |
-| jemalloc | 9.81 ms | 12.57 ms | 17.16 ms | 7.21 ms | 7/7 ok | 431 ms | 4.63 s | 391.6 MB |
-| jemalloc (`narenas:32,dirty_decay_ms:500,muzzy_decay_ms:0`) | 9.80 ms | 12.12 ms | 15.08 ms | 7.25 ms | 7/7 ok | 1126 ms | 5.01 s | 452.3 MB |
+| glibc (default) | 12.66 ms | 15.69 ms | 17.13 ms | 7.68 ms | 7/7 ok | 448 ms | 5.05 s | **576.0 MB** |
+| jemalloc (ref) | 12.58 ms | 14.53 ms | 16.31 ms | 7.55 ms | 7/7 ok | 471 ms | 5.01 s | 650.2 MB |
 
 ### `hotread` — Concurrent Committed Read Scaling
 
-262,144 keys, concurrent `Reader` threads:
+262,144 keys, concurrent `Reader` threads (default `glibc`):
 
 | Reader Threads | Spread Keys | Single Hot Key |
-| --- | --- | --- |
-| 1 | 5.4–5.7M/s | 49.1–50.8M/s |
-| 8 | 37.8–41.0M/s | 22.9–24.7M/s |
-| 32 | 154.3–157.0M/s | 22.0–23.0M/s |
-| 64 | 295.2–306.6M/s | 22.0–22.3M/s |
+| ---: | --- | --- |
+| 1 | 4.41M/s | 42.42M/s |
+| 8 | 27.37M/s | 21.96M/s |
+| 32 | 110.40M/s | 15.12M/s |
+| 64 | **223.86M/s** | 14.36M/s |
 
 ### `shard_bench` — Multi-Process Zero-2PC Sharded Cluster
 
-`jemalloc`, TCP loopback, 200k × 128B keys, **20,000 ops/block**, 30 rounds:
+TCP loopback, 200k × 128 B keys, **20,000 ops/block**, 30 rounds. While `ramdb`'s in-memory map uses `SegmentPool`, `sharded/src/proto.rs` currently allocates per-op and per-key `Vec<u8>` buffers during wire decode; the table below shows `jemalloc` (where wire-decode contention is eliminated) alongside a `glibc` reference:
 
-| `shardd` Processes | Grow (ops/s, p50 / p95) | Steady Replace (ops/s, p50 / p95 / max) | Cross-Shard `GetAt(2000)` (reads/s, p50 / p95) |
-| ---: | --- | --- | --- |
-| 1 | 702k/s (26.6 / 30.1 ms) | 793k/s (25.6 / 27.6 / 28.1 ms) | 1.21M/s (1.46 / 1.94 ms) |
-| 2 | 978k/s (19.3 / 21.7 ms) | 1.04M/s (19.3 / 20.6 / 21.2 ms) | 2.25M/s (0.80 / 1.03 ms) |
-| 4 | 1.02M/s (18.1 / 25.8 ms) | 1.10M/s (18.2 / 21.5 / 22.2 ms) | 3.74M/s (0.51 / 0.73 ms) |
-| 8 | 1.10M/s (18.0 / 19.6 ms) | 1.28M/s (15.9 / 17.3 / 18.3 ms) | 4.12M/s (0.48 / 0.54 ms) |
+| `shardd` Processes | Allocator | Grow (ops/s, p50 / p95) | Steady Replace (ops/s, p50 / p95 / max) | Cross-Shard `GetAt(2000)` (reads/s, p50 / p95) |
+| ---: | --- | --- | --- | --- |
+| 1 | jemalloc | 770k/s (25.7 / 26.7 ms) | 801k/s (25.6 / 27.3 / 29.6 ms) | 1.31M/s (1.45 / 1.84 ms) |
+| 2 | jemalloc | 920k/s (20.9 / 22.9 ms) | 987k/s (20.4 / 22.5 / 22.5 ms) | 2.51M/s (0.75 / 0.98 ms) |
+| 4 | jemalloc | 941k/s (20.2 / 22.9 ms) | 1.03M/s (19.4 / 22.6 / 22.6 ms) | 3.74M/s (0.52 / 0.72 ms) |
+| 8 | jemalloc | 1.05M/s (18.4 / 23.2 ms) | 1.10M/s (18.0 / 22.4 / 22.6 ms) | **4.12M/s** (0.47 / 0.56 ms) |
+| 4 | glibc | 740k/s (24.4 / 26.9 ms) | 813k/s (24.3 / 28.4 / 28.7 ms) | 1.70M/s (1.21 / 1.33 ms) |
 
-At **50,000 ops/block** (1M × 128B keys), steady replace reaches **1.80M durable ops/s** on 4 shards (`p50 = 27.2 ms`, `max = 31.0 ms`) and **2.12M durable ops/s** on 8 shards (`p50 = 23.9 ms`, `max = 26.1 ms`), and offline `4 -> 8` resharding of 1,000,000 × 128B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **0.93 s** (**1.07M items/s**).
+At **50,000 ops/block** (1M × 128 B keys), steady replace reaches **1.73M durable ops/s** on 4 shards (`p50 = 29.1 ms`, `max = 30.8 ms`, `jemalloc`; `1.01M/s` on `glibc`) and **1.87M durable ops/s** on 8 shards (`p50 = 26.5 ms`, `max = 30.4 ms`, `jemalloc`). Offline `4 -> 8` resharding of 1,000,000 × 128 B keys (via `ramdb::SnapshotWriter`, including full read-only `verify_with_config` + item-count + XOR-digest verification) completes in **1.05–1.07 s** (**0.94–0.95M items/s** on both `glibc` and `jemalloc`).
 
 ## macOS — Apple M4 Max (16c, APFS, `full_fsync: false`)
 
-### `qualify` (1,048,576 × 128B, 65,536/epoch)
+### `qualify` (1,048,576 × 128 B, 65,536/epoch)
 
 | Config | Grow (put / sync, ops/s) | Replace (put / sync, ops/s) | Hot Key | Snapshot | Reopen / Verify | Total | Max RSS |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 8w, `WA=0` | 4.93 / 0.68 ms (11.68M/s) | 5.87 / 0.62 ms (10.09M/s) | 1.01M/s | 58.0 ms (144 MiB) | 286 / 129 ms | 2.06 s | 395 MB |
-| 8w, `WA=16384` | 5.65 / 0.54 ms (10.59M/s) | 6.51 / 0.44 ms (9.42M/s) | 0.92M/s | 61.4 ms (144 MiB) | 290 / 130 ms | 2.23 s | 409 MB |
+| 8w, `WA=0` | 5.05 / 0.86 ms (11.07M/s) | 5.63 / 0.86 ms (10.09M/s) | 0.98M/s | 68.5 ms (144 MiB) | 88 / 131 ms | 1.88 s | 557.5 MB |
+| 8w, `WA=16384` | 5.47 / 0.92 ms (10.26M/s) | 6.16 / 0.76 ms (9.47M/s) | 0.86M/s | 75.6 ms (144 MiB) | 95 / 133 ms | 2.09 s | 549.1 MB |
 
 ### `churn` (200 rounds, 65,536/epoch, 8w + 2r)
 
-| Config | Put p50 | Sync p50 | Snapshots | Total | Max RSS |
-| --- | --- | --- | --- | --- | --- |
-| 8w + 2r, `WA=0` | 8.50 ms | 1.45 ms | 7/7 ok | 2.60 s | 579–780 MB |
-| 8w + 2r, `WA=16384` | 9.33 ms | 0.91 ms | 7/7 ok | 2.69 s | 579–780 MB |
+| Config | Put p50 | Put max | Sync p50 | Snapshots | Reopen | Total | Max RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 8w + 2r, `WA=0` | 8.20 ms | 18.28 ms | 1.47 ms | 7/7 ok | 127 ms | 2.31 s | 892.8 MB |
+| 8w + 2r, `WA=16384` | 8.73 ms | 10.68 ms | 0.91 ms | 7/7 ok | 135 ms | 2.30 s | 887.7 MB |
 
 Caveats:
 - macOS numbers use `full_fsync: false` (`fsync(2)`). Enabling `F_FULLFSYNC` adds APFS flush latency per `sync()`.
-- macOS `churn` RSS reflects Apple libmalloc magazine retention under mixed-size churn; on Linux glibc/EPYC the same 200-round workload stays at 312–319 MB RSS.
+- On macOS, `SegmentPool` releases excess segments via `MADV_FREE`, which marks pages lazily reclaimable under OS memory pressure without immediately deducting them from `ru_maxrss` (unlike Linux `MADV_DONTNEED`, where the same 200-round `churn` run stays at `576 MB` RSS).
 
 ## Reproducing
 

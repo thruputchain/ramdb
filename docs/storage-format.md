@@ -1,6 +1,6 @@
 # ramdb On-Disk Format (v1)
 
-This document specifies the versioned v1 binary format used by `ramdb` for write-ahead logs (`.log`) and full snapshots (`.snap`). All multi-byte integers are little-endian. All checksums are CRC32C (Castagnoli, polynomial `0x82F63B78`).
+This document specifies the versioned v1 binary format used by `ramdb` for write-ahead logs (`.log`) and full snapshots (`.snap`). All multi-byte integers are little-endian. All checksums are CRC32C (Castagnoli, polynomial `0x82F63B78`). See [docs/architecture.md](architecture.md) for the durability and failure contract, and [docs/testing.md](testing.md) for crash simulation and format fuzzing.
 
 > **Status:** Pre-1.0 format. Backward compatibility is not guaranteed until v1.0.
 

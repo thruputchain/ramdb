@@ -76,7 +76,7 @@ fn main() -> ramdb::Result<()> {
 }
 ```
 
-> **Note on `Epoch` drop semantics & memory:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). KV payloads and `> 32B` MVCC history up to 32 KiB live in a built-in `mmap`-backed 64 KiB segment pool with bimodal cost-benefit cleaning, so no external allocator (`jemalloc`/`mimalloc`) is required. See [docs/architecture.md](docs/architecture.md) for the full durability, failure, and memory architecture.
+> **Note on `Epoch` drop semantics & memory:** Dropping a dirty `Epoch` without calling `sync()` or `sync_and_snapshot()` does not roll back in-memory mutations — it poisons the `Database` (`Error::Poisoned`) so partial batches can never commit under a later LSN (reopen to recover cleanly; dropping an untouched `Epoch` is harmless). KV records and `> 32 B` MVCC history up to 32 KiB live in a built-in `mmap`-backed 64 KiB segment pool with bimodal cleaning, so no external allocator is required. See [docs/religion.md](docs/religion.md) for the design principles and [docs/architecture.md](docs/architecture.md) for the full durability, failure, and memory architecture (including `ramdb::live` parallel-batch APIs).
 
 ## Origin & Lineage
 
@@ -94,9 +94,9 @@ Its design draws on a decade of systems and database research:
 | Path | Contents |
 | --- | --- |
 | [docs/religion.md](docs/religion.md) | Systems beliefs, engineering contract (invariants & boundaries), and open architectural directions |
-| [docs/architecture.md](docs/architecture.md) | Architecture, lock hierarchy, durability & failure contract, MVCC/GC proof, online snapshots, allocator guide, and `unsafe` audit |
+| [docs/architecture.md](docs/architecture.md) | Architecture, lock hierarchy, durability & failure contract, segment pool & memory layout, MVCC/GC proof, online snapshots, `ramdb::live`, and `unsafe` audit |
 | [docs/storage-format.md](docs/storage-format.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
-| [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites, glibc vs. `jemalloc`, and sharded cluster measurements |
+| [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites, default-allocator churn measurements, and sharded cluster numbers |
 | [docs/testing.md](docs/testing.md) | CI matrix, deterministic I/O fault injection, parser/recovery fuzzers, `SIGKILL` crash oracles, and full dev commands |
 | [sharded/README.md](sharded/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, sizing guide, and offline resharding |
 | [`examples/`](examples/) | Runnable examples: [`ledger.rs`](examples/ledger.rs), [`sharded.rs`](examples/sharded.rs), [`group_commit.rs`](examples/group_commit.rs) |
@@ -111,14 +111,14 @@ See [docs/testing.md](docs/testing.md) for lints, rustdoc, crash tests, and rele
 
 ## Performance at a Glance
 
-Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, `jemalloc`). Write numbers are **batched durable throughput** (one `fdatasync` per epoch/block). Full Linux and macOS tables, allocator comparisons, and reproduce commands live in [docs/benchmarks.md](docs/benchmarks.md).
+Measured on Linux (AMD EPYC 9554, 64c/128t, `/dev/md0` ext4 `fdatasync`, default `glibc` unless noted, commit `4f54977`). Write numbers are **batched durable throughput** (one `fdatasync` per epoch/block). Full Linux and macOS tables, `glibc` vs. `jemalloc` reference rows, and reproduce commands live in [docs/benchmarks.md](docs/benchmarks.md).
 
 | Workload | Result | Context |
 | --- | --- | --- |
-| **Batched durable writes** | **7.55M puts/s** | 64 workers, steady replace, 65,536 × 128B ops/epoch (`3.14 ms` put + `5.54 ms` `sync()`, ~115 epochs/s; grow `7.46M/s`) |
-| **Concurrent committed reads** | **295–307M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get_into`, no global mutex) |
-| **Sharded cluster (`ramdb-shard`)** | **2.12M durable ops/s** | 8 `shardd` processes, steady replace, single-host TCP loopback, 50k × 128B ops/block (`p50 = 23.9 ms`; `1.80M/s` on 4 shards) |
-| **Offline resharding (`4 → 8`)** | **1.07M items/s** | 1M × 128B items in **0.93 s** including full read-only CRC + XOR-digest verification |
+| **Batched durable writes** | **7.04M grow / 6.58M replace ops/s** | 64 workers, default `glibc` (no `jemalloc`), 65,536 × 128 B ops/epoch (`3.25–3.39 ms` put + `6.06–6.56 ms` `sync()`, `424 MB` RSS) |
+| **Concurrent committed reads** | **223.9M reads/s** | 64 reader threads, 262k spread keys (L3-warm, `Reader::get_into`, no global mutex) |
+| **Sharded cluster (`ramdb-shard`)** | **1.87M durable ops/s** | 8 `shardd` processes, steady replace, single-host TCP loopback, 50k × 128 B ops/block (`p50 = 26.5 ms`, `jemalloc`; `1.73M/s` on 4 shards) |
+| **Offline resharding (`4 → 8`)** | **0.95M items/s** | 1M × 128 B items in **1.05 s** including full read-only CRC + XOR-digest verification |
 
 ## License
 

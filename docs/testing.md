@@ -8,6 +8,8 @@ On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
 
 - **Unit & integration suite (`src/`, `tests/integration.rs`, `sharded/tests/cluster.rs`):**
   - Read-your-own-writes vs. committed `Reader` isolation, concurrent multi-account balance conservation under `ReadView`, non-oldest-pin MVCC GC, and `Epoch` poison-on-dirty-drop (including worker panics and `mem::forget`).
+  - `SegmentPool` recycling, `madvise`/`munmap` reclamation, and barrier-synchronized concurrent stress (`src/arena.rs`); bimodal segment cleaning, 32 B `Option<Entry>` layout assertions, inline history, and `> 32 KiB` fallback (`src/map.rs`).
+  - Opt-in `ramdb::live` APIs (`LatestReader`, `scan_partition_tagged`, `apply_parallel`, `apply_partitions`, unwind poisoning) and 1-byte record tags (`put_tagged`, `get_tagged*`, `for_each_tagged`, snapshots, and recovery).
   - `open_at_lsn`, `open_truncate`, strict `verify`, read-only `verify_recoverable`, `min_retained_lsn` zero-2PC multi-shard rollback, ignoring non-canonical leading-zero filenames, stale older snapshots from interrupted cleanup, and corruption rejection (missing middle WAL, overlapping WAL ranges, newest-snapshot gaps, below-snapshot tail gaps, duplicate commits, post-commit zero+stale tails, length bitflips).
   - `ramdb-shard` fencing, wiped-`db/` rejection, mid-frame read timeout closure, intra-shard worker bucket balance + same-key ordering, `GetAt` ring eviction + concurrent `Truncate` draining, and offline `M -> N` resharding.
 - **Deterministic I/O fault injection & crash-edge tests (`src/wal.rs`, `src/snapshot.rs`, `src/recovery.rs`, `src/os.rs`, `tests/io_faults.rs`):**
