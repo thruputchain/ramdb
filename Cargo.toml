@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "sharded", "tools"]
-default-members = [".", "sharded", "tools"]
+members = [".", "sharded", "tx", "tools"]
+default-members = [".", "sharded", "tx", "tools"]
 resolver = "3"
 
 [package]

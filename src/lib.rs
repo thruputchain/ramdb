@@ -822,6 +822,12 @@ pub struct SnapshotHandle {
 }
 
 impl SnapshotHandle {
+    /// Returns `true` if the background snapshot has completed and [`SnapshotHandle::wait`]
+    /// will return immediately without blocking.
+    pub fn is_finished(&self) -> bool {
+        self.slot.result.lock().unwrap().is_some()
+    }
+
     /// Block until the background snapshot finishes and return its result.
     pub fn wait(self) -> Result<SnapshotStats> {
         let mut guard = self.slot.result.lock().unwrap();

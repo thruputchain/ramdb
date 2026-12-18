@@ -85,6 +85,13 @@ regression test that reproduces the failure.
 | Snapshots and cleanup | `src/lib.rs`, `src/snapshot.rs`, `src/recovery.rs` | Release shard locks before disk I/O. Wait for [directory sync after rename](docs/storage-format.md#online-full-snapshot-sync_and_snapshot) and respect `min_retained_lsn` before reclaiming history. |
 | Storage format | `src/format.rs`, `src/recovery.rs`, `src/os.rs` | Check compatibility with existing files. Keep verification read-only and distinguish interior corruption from a torn final tail. |
 | Distributed shards | `sharded/src/` | Preserve partition routing, coordinator fencing and rollback to the last common LSN after a partial commit. |
+| Transactions | `tx/src/` | Preserve strict serializability, fail-closed `Tx` poisoning on error, and zero-`unsafe` / `libc`-only footprint. |
+
+### Code and comments
+
+- Prefer self-documenting code over comments that can drift from the implementation.
+- Comment non-obvious invariants, lock ordering, atomic memory ordering, wire/on-disk layouts, and `SAFETY:` preconditions. Avoid line-by-line narration, redundant formulas, and commit-history commentary.
+- Keep `ramdb` core, `ramdb-shard`, and `ramdb-tx` strictly `libc`-only with `src/map.rs` and `tx/src/` 100% safe Rust.
 
 Read [religion.md](docs/religion.md) for core systems beliefs and engineering
 invariants, [architecture.md](docs/architecture.md) for the lock order,

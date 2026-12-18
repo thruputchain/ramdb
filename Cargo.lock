@@ -30,3 +30,10 @@ dependencies = [
  "libc",
  "ramdb",
 ]
+
+[[package]]
+name = "ramdb-tx"
+version = "0.1.0"
+dependencies = [
+ "ramdb",
+]
