@@ -14,8 +14,9 @@
 //!    mid-burst without a proxy.
 //! 4. **Sync sharded TC (+ shard) kill:** `max_inflight_epochs == 0`, `SIGKILL`ed mid-commit.
 //!
-//! Before every recovery, probes all 4 shards directly to prove `min_shard_lsn < max_acked_lsn`
-//! on stalled cycles. After recovery via `TxEngine::open_sharded` (alternating sync and async
+//! Before every recovery, checks the ACK lag bound and every shard's fencing metadata.
+//! A stalled cycle also requires a fresh audit at the target lag and `min_shard_lsn < max_acked_lsn`.
+//! After recovery via `TxEngine::open_sharded` (alternating sync and async
 //! reopen), verifies exact key-value state (every acked tx present, zero aborted or unsubmitted
 //! txs present, atomic in-flight indeterminate txs, exact balances across all accounts, balance
 //! conservation, exact per-worker auxiliary puts and tombstones, shard epoch/LSN/writer-ID
@@ -30,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, ChildStdout, Command, Stdio};
@@ -138,7 +139,8 @@ impl TxSpec {
 struct OracleState {
     balances: Vec<i64>,
     aux: Vec<Vec<Option<Vec<u8>>>>,
-    committed_records: BTreeMap<u64, [u8; 22]>,
+    // IDs are never reused. A missing record must stay absent on every reopen.
+    records: BTreeMap<u64, Option<[u8; 22]>>,
 }
 
 impl OracleState {
@@ -146,7 +148,7 @@ impl OracleState {
         Self {
             balances: vec![INITIAL_BAL; ACCOUNTS],
             aux: vec![vec![None; AUX_SLOTS_PER_WORKER]; WORKERS],
-            committed_records: BTreeMap::new(),
+            records: BTreeMap::new(),
         }
     }
 }
@@ -292,6 +294,8 @@ fn run_tc_worker(args: &[String]) {
     let audit_engine = Arc::clone(&engine);
     let audit_stop = Arc::clone(&stop);
     let audit_out = Arc::clone(&out);
+    let stalled = Arc::new(AtomicBool::new(false));
+    let audit_stalled = Arc::clone(&stalled);
     let audit_handle = thread::spawn(move || {
         let _panic_guard = PanicReportGuard {
             role: "audit_thread".into(),
@@ -300,9 +304,9 @@ fn run_tc_worker(args: &[String]) {
         };
         let keys: Vec<Vec<u8>> = (0..ACCOUNTS).map(acc_key).collect();
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-        let mut audits: u64 = 0;
-        let mut last_emitted_lsn: Option<u64> = None;
         while !audit_stop.load(Ordering::Relaxed) {
+            // Sample before begin so an audit already in progress cannot qualify.
+            let during_stall = audit_stalled.load(Ordering::Acquire);
             let mut tx = match audit_engine.begin() {
                 Ok(tx) => tx,
                 Err(TxError::EnginePoisoned(msg)) => {
@@ -362,12 +366,13 @@ fn run_tc_worker(args: &[String]) {
                         audit_stop.store(true, Ordering::Release);
                         return;
                     }
-                    let _ = tx.commit();
-                    audits += 1;
-                    if last_emitted_lsn != Some(read_lsn) || audits.is_multiple_of(10) {
-                        last_emitted_lsn = Some(read_lsn);
-                        emit_line(&audit_out, &format!("AUDIT {read_lsn}\n"));
-                    }
+                    tx.commit().expect("read-only audit commit");
+                    let tag = if during_stall {
+                        "STALLED_AUDIT"
+                    } else {
+                        "AUDIT"
+                    };
+                    emit_line(&audit_out, &format!("{tag} {read_lsn}\n"));
                 }
                 Err(TxError::SnapshotExpired | TxError::Overloaded(_)) => {}
                 Err(TxError::EnginePoisoned(_) | TxError::ReadIo(_)) => {
@@ -619,6 +624,18 @@ fn run_tc_worker(args: &[String]) {
         }));
     }
 
+    // Async reads can be ahead of the shards even during warmup. The driver
+    // signals once the proxy holds a block and the target lag has built up.
+    if matches!(
+        regime_for_cycle(cycle),
+        Regime::AsyncStalledTc | Regime::AsyncStalledTcAndShards
+    ) {
+        // EOF means the driver stopped waiting after a worker failure.
+        if io::stdin().read(&mut [0]).expect("stall signal") == 1 {
+            stalled.store(true, Ordering::Release);
+        }
+    }
+
     for h in worker_handles {
         if h.join().is_err() {
             emit_line(&out, "FATAL worker_thread_panicked\n");
@@ -721,6 +738,7 @@ impl SpawnedTc {
             .arg(max_inflight.to_string())
             .arg(TC_LOG_SEGMENT_BYTES.to_string())
             .arg(ep_csv)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -980,8 +998,9 @@ struct CycleEvents {
     acked: BTreeMap<u64, u64>, // tx_id -> commit_lsn
     aborted: BTreeSet<u64>,
     max_acked_lsn: u64,
+    max_reported_lag: u64,
     max_observed_confirmed_lsn: u64,
-    max_audit_lsn: u64,
+    stalled_audit_lsn: u64,
     audits: usize,
     poisoned: Option<String>,
     fatal: Option<String>,
@@ -1058,6 +1077,7 @@ fn parse_event_line(line: &str, ev: &mut CycleEvents) {
             {
                 ev.acked.insert(tx_id, commit_lsn);
                 ev.max_acked_lsn = ev.max_acked_lsn.max(commit_lsn);
+                ev.max_reported_lag = ev.max_reported_lag.max(commit_lsn.saturating_sub(conf_lsn));
                 ev.max_observed_confirmed_lsn = ev.max_observed_confirmed_lsn.max(conf_lsn);
             } else {
                 ev.fatal = Some(format!("malformed ACK line: {trimmed}"));
@@ -1072,12 +1092,14 @@ fn parse_event_line(line: &str, ev: &mut CycleEvents) {
                 ev.fatal = Some(format!("malformed ABORT line: {trimmed}"));
             }
         }
-        "AUDIT" => {
+        "AUDIT" | "STALLED_AUDIT" => {
             if let (Some(lsn), None) = (parts.next(), parts.next())
                 && let Ok(read_lsn) = lsn.parse::<u64>()
             {
                 ev.audits += 1;
-                ev.max_audit_lsn = ev.max_audit_lsn.max(read_lsn);
+                if tag == "STALLED_AUDIT" {
+                    ev.stalled_audit_lsn = read_lsn;
+                }
             } else {
                 ev.fatal = Some(format!("malformed AUDIT line: {trimmed}"));
             }
@@ -1194,24 +1216,23 @@ fn verify_oracle_against_snapshot(
         ));
     }
 
-    // 1. Every previously committed tx record from earlier cycles must still be intact.
-    for (&tx_id, expected_bytes) in &prev.committed_records {
-        match snap.prior_records.get(&tx_id).and_then(|v| v.as_deref()) {
-            Some(actual) if actual == expected_bytes.as_slice() => {}
-            Some(actual) => {
-                return Err(format!(
-                    "prior committed tx {tx_id:#x} record corrupted: len={}",
-                    actual.len()
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "prior committed tx {tx_id:#x} disappeared after recovery"
-                ));
-            }
+    // 1. Check every ID observed on earlier cycles, including absent records.
+    for (&tx_id, expected) in &prev.records {
+        let actual = snap
+            .prior_records
+            .get(&tx_id)
+            .ok_or_else(|| format!("prior tx {tx_id:#x} not probed"))?;
+        if actual.as_deref() != expected.as_ref().map(|bytes| bytes.as_slice()) {
+            let change = match (expected, actual) {
+                (None, _) => "appeared after recovery",
+                (_, None) => "disappeared after recovery",
+                _ => "record corrupted",
+            };
+            return Err(format!("prior tx {tx_id:#x} {change}"));
         }
     }
 
+    let mut next = prev.clone();
     // 2. Unsubmitted probe tx_ids (internal seq gaps and beyond max submitted) must never exist.
     for (&tx_id, val) in &snap.extra_probe_records {
         if val.is_some() {
@@ -1219,10 +1240,10 @@ fn verify_oracle_against_snapshot(
                 "unsubmitted phantom tx {tx_id:#x} found in recovered DB"
             ));
         }
+        next.records.insert(tx_id, None);
     }
 
     // 3. Classify every submitted tx of this cycle.
-    let mut next = prev.clone();
     let mut indeterminate_committed = 0usize;
 
     for (&tx_id, &commit_lsn) in &ev.acked {
@@ -1238,7 +1259,11 @@ fn verify_oracle_against_snapshot(
     for (&tx_id, spec) in &ev.submitted {
         let is_acked = ev.acked.contains_key(&tx_id);
         let is_aborted = ev.aborted.contains(&tx_id);
-        let actual = snap.cycle_records.get(&tx_id).and_then(|v| v.as_deref());
+        let actual = snap
+            .cycle_records
+            .get(&tx_id)
+            .ok_or_else(|| format!("submitted tx {tx_id:#x} not probed"))?
+            .as_deref();
         let expected = spec.encode_record();
 
         match (is_acked, is_aborted, actual) {
@@ -1266,9 +1291,11 @@ fn verify_oracle_against_snapshot(
                 next.balances[spec.from as usize] -= spec.amt;
                 next.balances[spec.to as usize] += spec.amt;
                 next.aux[spec.worker as usize][spec.slot as usize] = spec.aux_value();
-                next.committed_records.insert(tx_id, expected);
+                next.records.insert(tx_id, Some(expected));
             }
-            (false, _, None) => {}
+            (false, _, None) => {
+                next.records.insert(tx_id, None);
+            }
         }
     }
 
@@ -1414,14 +1441,79 @@ fn assert_tc_healthy_before_kill(events: &Mutex<CycleEvents>, cycle: u64, regime
     );
 }
 
+fn wait_for_stall(
+    events: &Mutex<CycleEvents>,
+    stalled_lsn: impl Fn() -> Option<u64>,
+    signal: impl Write,
+    required_lag: u64,
+    deadline: Instant,
+) {
+    let mut signal = Some(signal);
+    loop {
+        let stalled = stalled_lsn();
+        let (acked, audited, above) = {
+            let ev = events.lock().unwrap();
+            if ev.fatal.is_some() || ev.poisoned.is_some() || ev.eof {
+                return; // The caller reports the worker failure.
+            }
+            let above = stalled.map_or(0, |s| ev.acked.values().filter(|&&lsn| lsn > s).count());
+            (ev.max_acked_lsn, ev.stalled_audit_lsn, above)
+        };
+        if let Some(s) = stalled
+            && acked.saturating_sub(s) >= required_lag
+            && above >= 8
+        {
+            if let Some(mut pipe) = signal.take() {
+                pipe.write_all(&[1]).expect("signal stalled auditor");
+            }
+            if audited > s {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for lag >= {required_lag} and stalled audit (stalled_lsn={stalled:?}, max_acked_lsn={acked}, stalled_audit_lsn={audited})"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_fence(meta: &ShardMeta, epoch: u64, writer_id: u64) {
+    assert_eq!(
+        meta.coordinator_epoch, epoch,
+        "shard {} fencing epoch",
+        meta.shard_id
+    );
+    assert_eq!(
+        meta.last_writer_id,
+        Some(writer_id),
+        "shard {} writer identity",
+        meta.shard_id
+    );
+}
+
+fn assert_ack_bound(events: &CycleEvents, min_shard_lsn: u64, max_inflight: usize) {
+    // Shards can catch up before the kill, or advance past the last ACK in the pipe.
+    let probe_lag = events.max_acked_lsn.saturating_sub(min_shard_lsn);
+    let lag = events.max_reported_lag.max(probe_lag);
+    assert!(
+        lag <= max_inflight as u64,
+        "ACK lag {lag} exceeds limit {max_inflight} (reported={}, max_acked_lsn={}, min_shard_lsn={min_shard_lsn})",
+        events.max_reported_lag,
+        events.max_acked_lsn
+    );
+}
+
 fn run_single_cycle(
     exe: &Path,
     shards: &mut [SpawnedShard],
     tc_wal_dir: &Path,
     cycle: u64,
-    regime: Regime,
     prev_lsn: u64,
+    last_epoch: u64,
+    writer_id: u64,
 ) -> (CycleEvents, bool, bool, bool) {
+    let regime = regime_for_cycle(cycle);
     let real_endpoints: Vec<SocketAddr> = shards.iter().map(|s| s.addr).collect();
     let stall_idx = (cycle as usize) % NUM_SHARDS;
 
@@ -1527,46 +1619,14 @@ fn run_single_cycle(
                 4
             };
             p.set_stall_apply(true);
-            let stall_deadline = Instant::now() + Duration::from_secs(12);
-            let mut stall_reached = false;
-            loop {
-                let stalled = p.stalled_lsn();
-                let (acked_lsn, acked_above_stalled, max_audit_lsn, abort_wait) = {
-                    let ev = events.lock().unwrap();
-                    let above = stalled.map_or(0, |s| {
-                        ev.acked
-                            .values()
-                            .filter(|&&commit_lsn| commit_lsn > s)
-                            .count()
-                    });
-                    (
-                        ev.max_acked_lsn,
-                        above,
-                        ev.max_audit_lsn,
-                        ev.fatal.is_some() || ev.poisoned.is_some() || ev.eof,
-                    )
-                };
-                if stalled.is_some_and(|s| {
-                    acked_lsn >= s.saturating_add(required_lag)
-                        && acked_above_stalled >= 8
-                        && max_audit_lsn > s
-                }) {
-                    stall_reached = true;
-                    break;
-                }
-                if abort_wait || Instant::now() >= stall_deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert_tc_healthy_before_kill(&events, cycle, regime);
-            assert!(
-                stall_reached,
-                "cycle {cycle} ({regime:?}): timed out waiting for unshipped lag >= {required_lag} and stalled audit (stalled_lsn={:?}, max_acked_lsn={}, max_audit_lsn={})",
-                p.stalled_lsn(),
-                events.lock().unwrap().max_acked_lsn,
-                events.lock().unwrap().max_audit_lsn
+            wait_for_stall(
+                &events,
+                || p.stalled_lsn(),
+                tc_proc.child.stdin.take().expect("tc stdin"),
+                required_lag,
+                Instant::now() + Duration::from_secs(12),
             );
+            assert_tc_healthy_before_kill(&events, cycle, regime);
             // In backpressure mode (`max_inflight == 8`), give the workers a brief moment after
             // filling the window so the commit leader parks inside `wait_for_inflight_room()`.
             if matches!(regime, Regime::AsyncStalledTcAndShards) {
@@ -1687,6 +1747,12 @@ fn run_single_cycle(
     let statuses: Vec<ShardStatus> = shards.iter().map(|s| probe_shard(s.addr)).collect();
     let min_shard_lsn = statuses.iter().map(|s| s.current_lsn).min().unwrap_or(0);
     let max_shard_lsn = statuses.iter().map(|s| s.current_lsn).max().unwrap_or(0);
+    // The worker opened once since the last recovery. A new Hello and replay
+    // could repair a lost fence or hide an early ACK, so check before reopening.
+    for status in &statuses {
+        assert_fence(&status.meta, last_epoch + 1, writer_id);
+    }
+    assert_ack_bound(&ev, min_shard_lsn, max_inflight);
     let was_unshipped = min_shard_lsn < ev.max_acked_lsn;
     let was_skewed = max_shard_lsn > min_shard_lsn;
 
@@ -1719,8 +1785,15 @@ fn run_crash_oracle(root: &Path, cycles: u64) -> RunSummary {
 
     for cycle in 1..=cycles {
         let regime = regime_for_cycle(cycle);
-        let (ev, was_unshipped, was_skewed, combined_kill) =
-            run_single_cycle(&exe, &mut shards, &tc_wal_dir, cycle, regime, current_lsn);
+        let (ev, was_unshipped, was_skewed, combined_kill) = run_single_cycle(
+            &exe,
+            &mut shards,
+            &tc_wal_dir,
+            cycle,
+            current_lsn,
+            last_epoch,
+            genesis_writer_id,
+        );
         if was_unshipped {
             unshipped_kills += 1;
         }
@@ -1748,7 +1821,7 @@ fn run_crash_oracle(root: &Path, cycles: u64) -> RunSummary {
         )
         .unwrap_or_else(|e| panic!("cycle {cycle} ({regime:?}) recovery open_sharded failed: {e}"));
 
-        let prior_ids: Vec<u64> = oracle.committed_records.keys().copied().collect();
+        let prior_ids: Vec<u64> = oracle.records.keys().copied().collect();
         let cycle_ids: Vec<u64> = ev.submitted.keys().copied().collect();
         let max_local_seq = ev
             .submitted
@@ -1780,29 +1853,14 @@ fn run_crash_oracle(root: &Path, cycles: u64) -> RunSummary {
         // Verify all 4 shards agree on recovered LSN, identical higher fencing epoch, and the
         // original genesis `TC_META.tc_id` writer identity.
         let post_statuses: Vec<ShardStatus> = shards.iter().map(|s| probe_shard(s.addr)).collect();
-        let new_epoch = post_statuses[0].meta.coordinator_epoch;
-        assert!(
-            new_epoch > last_epoch,
-            "cycle {cycle}: recovered epoch {new_epoch} did not advance past {last_epoch}"
-        );
+        let new_epoch = last_epoch + 2; // One open by the worker and one by recovery.
         for st in &post_statuses {
             assert_eq!(
                 st.current_lsn, snap.current_lsn,
                 "cycle {cycle}: shard {} LSN {} != recovered {}",
                 st.meta.shard_id, st.current_lsn, snap.current_lsn
             );
-            assert_eq!(
-                st.meta.coordinator_epoch, new_epoch,
-                "cycle {cycle}: shard {} epoch {} != shard 0 epoch {new_epoch}",
-                st.meta.shard_id, st.meta.coordinator_epoch
-            );
-            assert_eq!(
-                st.meta.last_writer_id,
-                Some(genesis_writer_id),
-                "cycle {cycle}: shard {} writer_id {:?} != genesis {genesis_writer_id:#x}",
-                st.meta.shard_id,
-                st.meta.last_writer_id
-            );
+            assert_fence(&st.meta, new_epoch, genesis_writer_id);
         }
         last_epoch = new_epoch;
 
@@ -1856,11 +1914,11 @@ fn run_crash_oracle(root: &Path, cycles: u64) -> RunSummary {
 
 fn run_negative_control(root: &Path) {
     let exe = env::current_exe().expect("current_exe");
-    let (mut shards, tc_wal_dir, oracle, _init_epoch, _writer_id) =
+    let (mut shards, tc_wal_dir, oracle, init_epoch, writer_id) =
         init_cluster_and_genesis(&exe, root);
 
     let (ev, was_unshipped, _skewed, _combined) =
-        run_single_cycle(&exe, &mut shards, &tc_wal_dir, 1, Regime::AsyncStalledTc, 1);
+        run_single_cycle(&exe, &mut shards, &tc_wal_dir, 1, 1, init_epoch, writer_id);
     assert!(was_unshipped, "negative control expected unshipped kill");
     assert!(
         !ev.acked.is_empty(),
@@ -1919,7 +1977,7 @@ fn run_negative_control(root: &Path) {
         "unexpected error for aux mismatch: {err3}"
     );
 
-    // Mutant 4: phantom aborted tx present -> must fail with PHANTOM ABORTED TX.
+    // Mutants 4 and 5: an aborted record appears immediately or on a later recovery.
     let mut ev_with_abort = ev.clone();
     let fake_abort_id = (1u64 << 32) | 0x7FFF_FFFF;
     let fake_spec = TxSpec {
@@ -1935,6 +1993,22 @@ fn run_negative_control(root: &Path) {
     };
     ev_with_abort.submitted.insert(fake_abort_id, fake_spec);
     ev_with_abort.aborted.insert(fake_abort_id);
+    // An aborted record that was absent on the first recovery must stay absent.
+    let mut absent = snap.clone();
+    absent.cycle_records.insert(fake_abort_id, None);
+    let (history, _) = verify_oracle_against_snapshot(&oracle, &ev_with_abort, &absent)
+        .expect("absent aborted record");
+    let mut later = absent;
+    later.prior_records = std::mem::take(&mut later.cycle_records);
+    let empty = CycleEvents::default();
+    verify_oracle_against_snapshot(&history, &empty, &later).expect("unchanged prior records");
+    later
+        .prior_records
+        .insert(fake_abort_id, Some(fake_spec.encode_record().to_vec()));
+    let err = verify_oracle_against_snapshot(&history, &empty, &later)
+        .expect_err("oracle must catch a resurrected record on a later recovery");
+    assert!(err.contains("appeared after recovery"), "{err}");
+
     let mut bad_abort = snap;
     bad_abort
         .cycle_records
@@ -1947,7 +2021,7 @@ fn run_negative_control(root: &Path) {
     );
 
     println!(
-        "tc_crash_test NEGATIVE CONTROL PASSED: caught lost_acked, balance_mismatch, aux_mismatch, phantom_aborted"
+        "tc_crash_test NEGATIVE CONTROL PASSED: caught lost_acked, balance_mismatch, aux_mismatch, phantom_aborted, resurrected_record"
     );
 }
 
@@ -2012,4 +2086,73 @@ fn main() {
         summary.final_epoch,
         t0.elapsed().as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "max_acked_lsn=16, stalled_audit_lsn=0")]
+    fn warmup_audit_cannot_satisfy_stall_even_if_ahead() {
+        let mut ev = CycleEvents::default();
+        for lsn in 9..=16 {
+            parse_event_line(&format!("ACK {lsn} {lsn} {lsn} 8"), &mut ev);
+        }
+        parse_event_line("AUDIT 39", &mut ev);
+        // An expired deadline also exercises the timeout diagnostic.
+        wait_for_stall(&Mutex::new(ev), || Some(8), io::sink(), 8, Instant::now());
+    }
+
+    fn ack(acked: u64, confirmed: u64) -> CycleEvents {
+        let mut ev = CycleEvents::default();
+        parse_event_line(&format!("ACK 1 {acked} {acked} {confirmed}"), &mut ev);
+        ev
+    }
+
+    #[test]
+    #[should_panic(expected = "ACK lag 1 exceeds limit 0")]
+    fn sync_ack_requires_all_shards() {
+        assert_ack_bound(&ack(57, 57), 56, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "ACK lag 9 exceeds limit 8")]
+    fn async_ack_cannot_exceed_window_even_if_shards_catch_up() {
+        assert_ack_bound(&ack(40, 31), 40, 8);
+    }
+
+    #[test]
+    fn shard_may_be_ahead_of_last_observed_ack() {
+        assert_ack_bound(&ack(10, 10), 11, 0);
+        assert_ack_bound(&ack(40, 32), 32, 8);
+    }
+
+    fn shard_meta() -> ShardMeta {
+        ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 3,
+            num_shards: NUM_SHARDS as u32,
+            topology_gen: 0,
+            partition: PARTITION,
+            coordinator_epoch: 4,
+            last_writer_id: Some(42),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "shard 3 fencing epoch")]
+    fn restarted_shard_must_retain_epoch() {
+        let mut meta = shard_meta();
+        meta.coordinator_epoch = 0;
+        assert_fence(&meta, 4, 42);
+    }
+
+    #[test]
+    #[should_panic(expected = "shard 3 writer identity")]
+    fn restarted_shard_must_retain_writer_id() {
+        let mut meta = shard_meta();
+        meta.last_writer_id = None;
+        assert_fence(&meta, 4, 42);
+    }
 }
