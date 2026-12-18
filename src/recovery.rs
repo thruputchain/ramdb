@@ -621,6 +621,10 @@ pub(crate) fn recover(
         return Err(Error::NotFound);
     }
 
+    if let Some(m) = map {
+        m.finish_recovery();
+    }
+
     Ok(RecoveryInfo {
         loaded_lsn: cur_lsn,
         max_snapshot_end_lsn,

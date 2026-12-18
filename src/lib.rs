@@ -507,6 +507,11 @@ impl ReadOnlyDatabase {
     pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
         self.map.for_each_latest_tagged(f);
     }
+
+    #[cfg(test)]
+    pub(crate) fn checked_out_segments(&self) -> usize {
+        self.map.arena_stats().0
+    }
 }
 
 /// Pinned, consistent point-in-time read view at an exact committed LSN (`Clone + Send + Sync`).
@@ -1606,6 +1611,11 @@ impl Database {
     /// Request an asynchronous background cleanup of obsolete WAL and snapshot files.
     pub fn trigger_cleanup(&self) {
         self.inner.request_cleanup();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checked_out_segments(&self) -> usize {
+        self.inner.map.arena_stats().0
     }
 }
 
