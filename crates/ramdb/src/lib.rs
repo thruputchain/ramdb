@@ -404,6 +404,12 @@ impl Inner {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_write_head_locked(&self, key: &[u8]) -> bool {
+        let hash = self.map.hash_key(key);
+        self.wal.is_head_locked(hash)
+    }
+
     fn put_internal(&self, tag: u8, key: &[u8], val: &[u8]) -> Result<()> {
         self.check_not_poisoned()?;
         self.validate_key_val(key, val)?;
@@ -810,6 +816,11 @@ impl<'db> Epoch<'db> {
     #[cfg(test)]
     pub(crate) fn is_wal_poisoned(&self) -> bool {
         self.db.inner.wal.check_poisoned().is_err()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_write_head_locked(&self, key: &[u8]) -> bool {
+        self.db.inner.is_write_head_locked(key)
     }
 }
 

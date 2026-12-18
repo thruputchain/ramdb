@@ -138,14 +138,6 @@ fn arm_inner(point: SyncPoint, target_worker: Option<u8>) -> GateHandle {
     }
 }
 
-/// Outcome of [`GateHandle::wait_arrived_for`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WaitOutcome {
-    Arrived,
-    Aborted,
-    TimedOut,
-}
-
 impl GateHandle {
     /// Create a [`GateAbortGuard`] to move into the target worker thread.
     pub(crate) fn abort_guard(&self) -> GateAbortGuard {
@@ -155,20 +147,23 @@ impl GateHandle {
         }
     }
 
-    /// Block until the target thread reaches this gate, aborts, or `timeout` elapses.
-    /// Panics if the gate slot was unexpectedly cleared.
-    pub(crate) fn wait_arrived_for(&self, timeout: Duration) -> WaitOutcome {
-        let deadline = Instant::now() + timeout;
+    /// Block until the target thread reaches this gate. Returns `true` if the thread arrived,
+    /// or `false` if its [`GateAbortGuard`] dropped before arriving. Panics on timeout or
+    /// unexpected slot disappearance.
+    pub(crate) fn wait_arrived(&self) -> bool {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
         let mut gates = GATE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             match gates[self.point.index()].as_ref() {
-                Some(slot) if slot.id == self.id && slot.arrived => return WaitOutcome::Arrived,
-                Some(slot) if slot.id == self.id && slot.aborted => return WaitOutcome::Aborted,
+                Some(slot) if slot.id == self.id && slot.arrived => return true,
+                Some(slot) if slot.id == self.id && slot.aborted => return false,
                 Some(slot) if slot.id == self.id => {
                     let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return WaitOutcome::TimedOut;
-                    }
+                    assert!(
+                        !rem.is_zero(),
+                        "sync_point::{:?} timed out waiting for target thread to arrive",
+                        self.point
+                    );
                     let (next, _) = GATE_CV
                         .wait_timeout(gates, rem)
                         .unwrap_or_else(|e| e.into_inner());
@@ -179,20 +174,6 @@ impl GateHandle {
                     self.point
                 ),
             }
-        }
-    }
-
-    /// Block until the target thread reaches this gate. Returns `true` if the thread arrived,
-    /// or `false` if its [`GateAbortGuard`] dropped before arriving. Panics on timeout or
-    /// unexpected slot disappearance.
-    pub(crate) fn wait_arrived(&self) -> bool {
-        match self.wait_arrived_for(WAIT_TIMEOUT) {
-            WaitOutcome::Arrived => true,
-            WaitOutcome::Aborted => false,
-            WaitOutcome::TimedOut => panic!(
-                "sync_point::{:?} timed out waiting for target thread to arrive",
-                self.point
-            ),
         }
     }
 

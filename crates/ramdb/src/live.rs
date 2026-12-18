@@ -214,4 +214,9 @@ impl<'a> ParallelWriter<'a> {
     pub fn remove(&self, key: &[u8]) -> Result<()> {
         self.inner.remove_internal(key)
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_write_head_locked(&self, key: &[u8]) -> bool {
+        self.inner.is_write_head_locked(key)
+    }
 }

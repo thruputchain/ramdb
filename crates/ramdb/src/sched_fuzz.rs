@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
 
 use crate::crash_sim::{Rng, VersionedOracle, fresh_sim_dir};
 use crate::error::Error;
@@ -31,7 +30,7 @@ use crate::model_fuzz::{
     gen_val_len, gen_write_op, panic_signature, parse_hex_seed,
 };
 use crate::siphash::TestHashSeedGuard;
-use crate::sync_point::{self, SyncPoint, WaitOutcome, WorkerSlotGuard};
+use crate::sync_point::{self, SyncPoint, WorkerSlotGuard};
 use crate::{Config, Database, ReadView, Reader};
 
 const DEFAULT_SCHED_ITERS: usize = 16;
@@ -47,6 +46,9 @@ enum SchedModelMode {
     /// Negative control: expects `Reader` to observe uncommitted writes at `PublishBeforeCommitted`
     /// so the publish gate must catch the visibility mismatch.
     ExpectUncommittedBeforePublish,
+    /// Negative control: expects `WriteHead` to be unlocked at `ShardWriteLockBeforeAcquire`
+    /// so the handoff check + shrinker must catch and minimize a lock-handoff mismatch.
+    ExpectUnlockedWriteHeadAtShardLock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1242,7 +1244,8 @@ fn run_sched_program_inner(
                 let gate_kind = *gate;
 
                 let run_two_workers = |apply_first: &(dyn Fn() -> crate::Result<()> + Sync),
-                                       apply_second: &(dyn Fn() -> crate::Result<()> + Sync)|
+                                       apply_second: &(dyn Fn() -> crate::Result<()> + Sync),
+                                       is_head_locked: &(dyn Fn() -> bool + Sync)|
                  -> Result<(), CheckErr> {
                     match gate_kind {
                         SameKeyGateKind::HoldShardLock => {
@@ -1297,10 +1300,11 @@ fn run_sched_program_inner(
                         SameKeyGateKind::HoldBeforeShardLock => {
                             // Gate 1 pauses Worker 0 at the entry of `ShardedMap::lock_shard_write`
                             // immediately before `.write()`, where `WriteHead` must still be held.
-                            // Worker 1 starts while Worker 0 is parked: in correct code Worker 1
-                            // blocks on `WriteHead`, whereas if `drop(head)` happened before
-                            // `lock_shard_write`, Worker 1 acquires `WriteHead` and the shard write
-                            // lock and arrives at Gate 2 while Worker 0 is still parked.
+                            // Because Worker 0 is the sole active writer while parked, `try_lock()`
+                            // via `is_head_locked()` deterministically proves whether `WriteHead`
+                            // is still held without any timed probe window. If `WriteHead` was
+                            // dropped early, Worker 1 deterministically overtakes to Gate 2 while
+                            // Worker 0 remains parked.
                             let gate1 = sync_point::arm_worker(
                                 SyncPoint::ShardWriteLockBeforeAcquire,
                                 first_slot,
@@ -1311,9 +1315,9 @@ fn run_sched_program_inner(
                                 second_slot,
                             );
                             let abort2 = gate2.abort_guard();
-                            let t2_started = Barrier::new(2);
 
-                            let (r1, r2, overtaken) = thread::scope(|s| {
+                            let t2_started = Barrier::new(2);
+                            let (r1, r2, head_held) = thread::scope(|s| {
                                 let t1 = s.spawn(move || {
                                     let _abort = abort1;
                                     let _slot = WorkerSlotGuard::enter(first_slot);
@@ -1322,9 +1326,30 @@ fn run_sched_program_inner(
                                 if !gate1.wait_arrived() {
                                     gate1.release();
                                     gate2.release();
-                                    return (t1.join().unwrap(), Ok(Ok(())), false);
+                                    return (t1.join().unwrap(), Ok(Ok(())), true);
                                 }
 
+                                let head_held = is_head_locked();
+                                if !head_held {
+                                    // `WriteHead` was released before `lock_shard_write`; let
+                                    // Worker 1 overtake deterministically before releasing Worker 0.
+                                    let t2 = s.spawn(move || {
+                                        let _abort = abort2;
+                                        let _slot = WorkerSlotGuard::enter(second_slot);
+                                        run_worker(apply_second)
+                                    });
+                                    let _ = gate2.wait_arrived();
+                                    gate2.release();
+                                    let r2 = t2.join().unwrap();
+                                    gate1.release();
+                                    let r1 = t1.join().unwrap();
+                                    return (r1, r2, false);
+                                }
+
+                                // `WriteHead` is held at `lock_shard_write` entry; disarm Gate 2,
+                                // launch Worker 1 concurrently with Worker 0's handoff, and verify
+                                // both finish cleanly in WAL order.
+                                gate2.release();
                                 let t2_barrier = &t2_started;
                                 let t2 = s.spawn(move || {
                                     let _abort = abort2;
@@ -1332,24 +1357,9 @@ fn run_sched_program_inner(
                                     t2_barrier.wait();
                                     run_worker(apply_second)
                                 });
-                                // Start the probe window only after Worker 1 is live on a CPU.
                                 t2_started.wait();
-                                match gate2.wait_arrived_for(Duration::from_millis(2)) {
-                                    WaitOutcome::Arrived => {
-                                        // Worker 1 acquired WriteHead and ShardWriteLock while
-                                        // Worker 0 was parked at `lock_shard_write` entry.
-                                        gate2.release();
-                                        let r2 = t2.join().unwrap();
-                                        gate1.release();
-                                        let r1 = t1.join().unwrap();
-                                        (r1, r2, true)
-                                    }
-                                    WaitOutcome::Aborted | WaitOutcome::TimedOut => {
-                                        gate2.release();
-                                        gate1.release();
-                                        (t1.join().unwrap(), t2.join().unwrap(), false)
-                                    }
-                                }
+                                gate1.release();
+                                (t1.join().unwrap(), t2.join().unwrap(), true)
                             });
                             r1?.map_err(|e| {
                                 CheckErr::new("same_key.worker1", format!("worker 1 failed: {e:?}"))
@@ -1357,10 +1367,14 @@ fn run_sched_program_inner(
                             r2?.map_err(|e| {
                                 CheckErr::new("same_key.worker2", format!("worker 2 failed: {e:?}"))
                             })?;
-                            if overtaken {
+                            let expected_held =
+                                mode != SchedModelMode::ExpectUnlockedWriteHeadAtShardLock;
+                            if head_held != expected_held {
                                 return Err(CheckErr::new(
                                     "same_key.write_head_handoff_broken",
-                                    "worker 2 acquired shard lock while worker 1 was parked at lock_shard_write entry",
+                                    format!(
+                                        "WriteHead lock state mismatch at lock_shard_write entry: held={head_held}, expected={expected_held}"
+                                    ),
                                 ));
                             }
                             Ok(())
@@ -1387,6 +1401,7 @@ fn run_sched_program_inner(
                                 }
                                 WriteOp::Remove { key } => pw.remove(key),
                             },
+                            &|| pw.is_write_head_locked(first_op.key()),
                         );
                         if let Err(e) = res {
                             inner_err = Some(e);
@@ -1432,6 +1447,7 @@ fn run_sched_program_inner(
                                 WriteOp::Remove { key } => w.remove(key),
                             }
                         },
+                        &|| epoch.is_write_head_locked(first_op.key()),
                     )
                     .map_err(&fail)?;
                     epoch.sync().map_err(|e| {
@@ -1903,6 +1919,40 @@ fn sched_fuzzer_negative_control_catches_publish_before_committed_leak() {
 }
 
 #[test]
+fn sched_fuzzer_negative_control_catches_write_head_handoff_violation() {
+    let _io_lock = crate::os::fault::io_test_lock();
+    let (program, initial_fail) = (1u64..=64)
+        .find_map(|s| {
+            let p = generate_sched_program(s);
+            if !p.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    SchedOp::SameKeyConcurrentWrites {
+                        gate: SameKeyGateKind::HoldBeforeShardLock,
+                        ..
+                    }
+                )
+            }) {
+                return None;
+            }
+            run_sched_program(&p, SchedModelMode::ExpectUnlockedWriteHeadAtShardLock)
+                .err()
+                .map(|fail| (p, fail))
+        })
+        .expect("negative control must catch WriteHead handoff mismatch");
+    assert_eq!(initial_fail.signature, "same_key.write_head_handoff_broken");
+    let (minimized, min_fail) = shrink_sched_program(
+        &program,
+        initial_fail,
+        SchedModelMode::ExpectUnlockedWriteHeadAtShardLock,
+    );
+    assert_eq!(minimized.ops.len(), 1);
+    assert_eq!(min_fail.signature, "same_key.write_head_handoff_broken");
+    run_sched_program(&minimized, SchedModelMode::Exact)
+        .expect("minimized handoff schedule must pass with exact model");
+}
+
+#[test]
 fn sched_fuzzer_write_head_handoff_prevents_overtaking() {
     let _io_lock = crate::os::fault::io_test_lock();
     let dir = TempDirGuard(fresh_sim_dir("sched-handoff"));
@@ -1913,20 +1963,21 @@ fn sched_fuzzer_write_head_handoff_prevents_overtaking() {
     db.sync().expect("seed sync");
 
     // Park worker 1 at the entry of `ShardedMap::lock_shard_write` (immediately before `.write()`)
-    // for both `put_internal` and `remove_internal`. Once worker 2 is live, wait up to 20 ms for
-    // worker 2 to reach `WriteAfterHeadDropBeforeShardMutate`: in correct code worker 1 still
-    // holds `WriteHead` so worker 2 blocks on the head; if `drop(head)` happens anywhere before
-    // `lock_shard_write`, worker 2 acquires `WriteHead` and the shard write lock and arrives early.
+    // for both `put_internal` and `remove_internal`. Because worker 1 is the sole active writer
+    // while parked, `epoch.is_write_head_locked(key)` (`try_lock()`) deterministically verifies
+    // that `WriteHead` is still held across the shard-lock call (zero timing windows). If
+    // `drop(head)` moved before `lock_shard_write`, `is_write_head_locked` returns `false` and
+    // worker 2 overtakes to `WriteAfterHeadDropBeforeShardMutate` before worker 1 is released.
     for (i, first_is_remove) in [false, true].into_iter().enumerate() {
         let gate1 = sync_point::arm_worker(SyncPoint::ShardWriteLockBeforeAcquire, 0);
         let abort1 = gate1.abort_guard();
         let gate2 = sync_point::arm_worker(SyncPoint::WriteAfterHeadDropBeforeShardMutate, 1);
         let abort2 = gate2.abort_guard();
-        let t2_started = Barrier::new(2);
 
         let second_val = format!("second-{i}").into_bytes();
         let epoch = db.begin_epoch();
-        let (r1, r2, overtaken) = thread::scope(|s| {
+        let t2_started = Barrier::new(2);
+        let (r1, r2, head_held) = thread::scope(|s| {
             let mut w1 = epoch.writer();
             let t1 = s.spawn(move || {
                 let _abort = abort1;
@@ -1942,8 +1993,24 @@ fn sched_fuzzer_write_head_handoff_prevents_overtaking() {
                 "worker 1 must reach lock_shard_write entry gate"
             );
 
+            let head_held = epoch.is_write_head_locked(key);
             let mut w2 = epoch.writer();
             let v2 = second_val.clone();
+            if !head_held {
+                let t2 = s.spawn(move || {
+                    let _abort = abort2;
+                    let _slot = WorkerSlotGuard::enter(1);
+                    w2.put(key, &v2)
+                });
+                let _ = gate2.wait_arrived();
+                gate2.release();
+                let r2 = t2.join().unwrap();
+                gate1.release();
+                let r1 = t1.join().unwrap();
+                return (r1, r2, false);
+            }
+
+            gate2.release();
             let t2_barrier = &t2_started;
             let t2 = s.spawn(move || {
                 let _abort = abort2;
@@ -1952,18 +2019,12 @@ fn sched_fuzzer_write_head_handoff_prevents_overtaking() {
                 w2.put(key, &v2)
             });
             t2_started.wait();
-            let outcome = gate2.wait_arrived_for(Duration::from_millis(20));
-            gate2.release();
             gate1.release();
-            (
-                t1.join().unwrap(),
-                t2.join().unwrap(),
-                outcome == WaitOutcome::Arrived,
-            )
+            (t1.join().unwrap(), t2.join().unwrap(), true)
         });
         assert!(
-            !overtaken,
-            "worker 2 acquired shard lock before worker 1 (first_is_remove={first_is_remove})"
+            head_held,
+            "WriteHead was dropped before lock_shard_write (first_is_remove={first_is_remove})"
         );
         r1.expect("worker 1 write");
         r2.expect("worker 2 write");

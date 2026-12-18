@@ -366,6 +366,15 @@ impl WalWriter {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_head_locked(&self, hash: u64) -> bool {
+        let idx = (hash as usize) & (self.heads.len() - 1);
+        matches!(
+            self.heads[idx].0.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn wait_for_idle(&self) {
         let mut st = self.shared.queue_mu.lock().unwrap();
         while (!st.queue.is_empty() || st.worker_busy) && st.io_error.is_none() && !st.worker_exited
