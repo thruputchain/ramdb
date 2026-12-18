@@ -273,14 +273,35 @@ fn run_tc_worker(args: &[String]) {
     let stop = Arc::new(AtomicBool::new(false));
     let next_seq = Arc::new(AtomicU64::new(1));
 
+    // Report thread panics immediately instead of waiting on sequential `join()` of healthy threads.
+    struct PanicReportGuard {
+        role: String,
+        stop: Arc<AtomicBool>,
+        out: Arc<Mutex<io::Stdout>>,
+    }
+    impl Drop for PanicReportGuard {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.stop.store(true, Ordering::Release);
+                emit_line(&self.out, &format!("FATAL {}_panicked\n", self.role));
+            }
+        }
+    }
+
     // Concurrent read-only auditor checks cross-shard + overlay balance conservation live.
     let audit_engine = Arc::clone(&engine);
     let audit_stop = Arc::clone(&stop);
     let audit_out = Arc::clone(&out);
     let audit_handle = thread::spawn(move || {
+        let _panic_guard = PanicReportGuard {
+            role: "audit_thread".into(),
+            stop: Arc::clone(&audit_stop),
+            out: Arc::clone(&audit_out),
+        };
         let keys: Vec<Vec<u8>> = (0..ACCOUNTS).map(acc_key).collect();
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
         let mut audits: u64 = 0;
+        let mut last_emitted_lsn: Option<u64> = None;
         while !audit_stop.load(Ordering::Relaxed) {
             let mut tx = match audit_engine.begin() {
                 Ok(tx) => tx,
@@ -343,7 +364,8 @@ fn run_tc_worker(args: &[String]) {
                     }
                     let _ = tx.commit();
                     audits += 1;
-                    if audits == 1 || audits.is_multiple_of(10) {
+                    if last_emitted_lsn != Some(read_lsn) || audits.is_multiple_of(10) {
+                        last_emitted_lsn = Some(read_lsn);
                         emit_line(&audit_out, &format!("AUDIT {read_lsn}\n"));
                     }
                 }
@@ -373,6 +395,11 @@ fn run_tc_worker(args: &[String]) {
         let out_pipe = Arc::clone(&out);
         let seq_gen = Arc::clone(&next_seq);
         worker_handles.push(thread::spawn(move || {
+            let _panic_guard = PanicReportGuard {
+                role: format!("worker_{worker_id}"),
+                stop: Arc::clone(&stop_flag),
+                out: Arc::clone(&out_pipe),
+            };
             let mut rng = SplitMix64(
                 0xC001_CAFE_0000_0001u64
                     ^ cycle.wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -954,6 +981,7 @@ struct CycleEvents {
     aborted: BTreeSet<u64>,
     max_acked_lsn: u64,
     max_observed_confirmed_lsn: u64,
+    max_audit_lsn: u64,
     audits: usize,
     poisoned: Option<String>,
     fatal: Option<String>,
@@ -1045,7 +1073,14 @@ fn parse_event_line(line: &str, ev: &mut CycleEvents) {
             }
         }
         "AUDIT" => {
-            ev.audits += 1;
+            if let (Some(lsn), None) = (parts.next(), parts.next())
+                && let Ok(read_lsn) = lsn.parse::<u64>()
+            {
+                ev.audits += 1;
+                ev.max_audit_lsn = ev.max_audit_lsn.max(read_lsn);
+            } else {
+                ev.fatal = Some(format!("malformed AUDIT line: {trimmed}"));
+            }
         }
         "POISON" => {
             if ev.poisoned.is_none() {
@@ -1496,7 +1531,7 @@ fn run_single_cycle(
             let mut stall_reached = false;
             loop {
                 let stalled = p.stalled_lsn();
-                let (acked_lsn, acked_above_stalled, abort_wait) = {
+                let (acked_lsn, acked_above_stalled, max_audit_lsn, abort_wait) = {
                     let ev = events.lock().unwrap();
                     let above = stalled.map_or(0, |s| {
                         ev.acked
@@ -1507,11 +1542,14 @@ fn run_single_cycle(
                     (
                         ev.max_acked_lsn,
                         above,
+                        ev.max_audit_lsn,
                         ev.fatal.is_some() || ev.poisoned.is_some() || ev.eof,
                     )
                 };
                 if stalled.is_some_and(|s| {
-                    acked_lsn >= s.saturating_add(required_lag) && acked_above_stalled >= 8
+                    acked_lsn >= s.saturating_add(required_lag)
+                        && acked_above_stalled >= 8
+                        && max_audit_lsn > s
                 }) {
                     stall_reached = true;
                     break;
@@ -1524,9 +1562,10 @@ fn run_single_cycle(
             assert_tc_healthy_before_kill(&events, cycle, regime);
             assert!(
                 stall_reached,
-                "cycle {cycle} ({regime:?}): timed out waiting for unshipped lag >= {required_lag} (stalled_lsn={:?}, max_acked_lsn={})",
+                "cycle {cycle} ({regime:?}): timed out waiting for unshipped lag >= {required_lag} and stalled audit (stalled_lsn={:?}, max_acked_lsn={}, max_audit_lsn={})",
                 p.stalled_lsn(),
-                events.lock().unwrap().max_acked_lsn
+                events.lock().unwrap().max_acked_lsn,
+                events.lock().unwrap().max_audit_lsn
             );
             // In backpressure mode (`max_inflight == 8`), give the workers a brief moment after
             // filling the window so the commit leader parks inside `wait_for_inflight_room()`.
