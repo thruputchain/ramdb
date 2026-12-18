@@ -466,8 +466,8 @@ impl SipHasher24 {
 
     fn finish(mut self) -> u64 {
         let mut last = ((self.total_len as u64) & 0xff) << 56;
-        for i in 0..self.tail_len {
-            last |= (self.tail[i] as u64) << (i * 8);
+        for (i, &b) in self.tail[..self.tail_len].iter().enumerate() {
+            last |= (b as u64) << (i * 8);
         }
         self.compress(last);
         self.v2 ^= 0xff;
