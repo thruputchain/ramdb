@@ -258,8 +258,9 @@ impl Coordinator {
         Self::connect_and_recover_with_hooks(cfg, 0, |_, _| Ok(()), pre_truncate)
     }
 
-    /// Like [`Coordinator::connect_and_recover_with_check`], additionally stamping `coordinator_id`
-    /// onto each shard's `SHARD_META` during `Hello` and invoking `pre_hello` with
+    /// Like [`Coordinator::connect_and_recover_with_check`], additionally identifying this
+    /// coordinator with `coordinator_id` in `Hello` (persisted as `SHARD_META.last_writer_id` on
+    /// the session's first `ApplyBlock` or `Truncate`) and invoking `pre_hello` with
     /// `(probed_statuses, new_epoch)` after read-only `Probe` verification across all `N` shards
     /// and strictly BEFORE sending `Hello(new_epoch)`.
     ///
@@ -322,7 +323,7 @@ impl Coordinator {
                 topology_gen: cfg.topology_gen,
                 partition: cfg.partition,
                 coordinator_epoch: 0,
-                coordinator_id: 0,
+                last_writer_id: None,
             };
             if !st.meta.matches_topology(&expected) {
                 return Err(io::Error::new(
@@ -1108,7 +1109,7 @@ impl ShardReadPool {
                     topology_gen: cfg.topology_gen,
                     partition: cfg.partition,
                     coordinator_epoch: 0,
-                    coordinator_id: 0,
+                    last_writer_id: None,
                 },
                 fenced_epoch,
                 addr,

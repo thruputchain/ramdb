@@ -227,7 +227,7 @@ fn main() {
                 topology_gen: 0,
                 partition: PARTITION,
                 coordinator_epoch: 0,
-                coordinator_id: 0,
+                last_writer_id: None,
             },
             db_cfg.clone(),
         )

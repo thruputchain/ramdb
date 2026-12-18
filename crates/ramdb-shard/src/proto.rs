@@ -1149,7 +1149,7 @@ mod tests {
                 prefix_len: 16,
             },
             coordinator_epoch: 9,
-            coordinator_id: 0xDEAD_BEEF_CAFE_BABE,
+            last_writer_id: Some(0xDEAD_BEEF_CAFE_BABE),
         }
     }
 

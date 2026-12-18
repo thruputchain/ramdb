@@ -119,9 +119,10 @@ pub(crate) struct TcMeta {
     pub(crate) topology_gen: u64,
     pub(crate) partition: PartitionConfig,
     pub(crate) gc_base_lsn: u64,
-    /// Permanent non-zero random owner ID for this `TcLog` instance, stamped into each shard's
-    /// `SHARD_META.coordinator_id` on `Hello` so restarts distinguish retries of our own
-    /// interrupted `Hello` from a takeover by a foreign coordinator.
+    /// Permanent non-zero random owner ID for this `TcLog` instance, sent in `Hello` and
+    /// persisted into each shard's `SHARD_META.last_writer_id` on the session's first write or
+    /// truncate so restarts distinguish harmless probes/connects and retries of our own
+    /// interrupted `Hello` from foreign history mutations.
     pub(crate) tc_id: u64,
 }
 

@@ -73,7 +73,7 @@ fn init_cluster(root: &Path, n: u32, topo_gen: u64, part: PartitionConfig) -> Ve
                 topology_gen: topo_gen,
                 partition: part,
                 coordinator_epoch: 0,
-                coordinator_id: 0,
+                last_writer_id: None,
             },
             db_cfg(),
         )
@@ -585,7 +585,7 @@ fn poisoned_connection_fails_fast_after_read_timeout() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
-            coordinator_id: 0,
+            last_writer_id: None,
         };
         let mut epoch = 0u64;
         while let Ok(Some(req)) = read_request(&mut r) {
@@ -864,7 +864,7 @@ fn refuses_interrupted_reshard_and_enforces_shard_root_lock_and_path_checks() {
                 topology_gen: 0,
                 partition: PART,
                 coordinator_epoch: 0,
-                coordinator_id: 0,
+                last_writer_id: None,
             },
             db_cfg(),
         )
@@ -880,7 +880,7 @@ fn refuses_interrupted_reshard_and_enforces_shard_root_lock_and_path_checks() {
                 topology_gen: 0,
                 partition: PART,
                 coordinator_epoch: 0,
-                coordinator_id: 0,
+                last_writer_id: None,
             },
             db_cfg(),
         )
@@ -1044,7 +1044,7 @@ fn rejects_epoch_jump_enforces_conn_limits_and_recovers_interrupted_init() {
         topology_gen: 0,
         partition: PART,
         coordinator_epoch: 0,
-        coordinator_id: 0,
+        last_writer_id: None,
     };
     init_shard(&s0, meta, db_cfg()).unwrap();
 
@@ -1267,7 +1267,7 @@ fn wiped_shard_db_fails_loudly_and_interrupted_truncate_to_zero_recovers() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
-            coordinator_id: 0,
+            last_writer_id: None,
         },
         db_cfg(),
     )
@@ -1642,7 +1642,7 @@ fn get_at_exceeding_max_frame_bytes_returns_invalid_and_drains_cleanly() {
             topology_gen: 0,
             partition: PART,
             coordinator_epoch: 0,
-            coordinator_id: 0,
+            last_writer_id: None,
         },
         cfg.clone(),
     )

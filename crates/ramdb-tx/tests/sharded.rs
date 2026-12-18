@@ -102,7 +102,7 @@ impl TestCluster {
                 topology_gen: 1,
                 partition,
                 coordinator_epoch: 0,
-                coordinator_id: 0,
+                last_writer_id: None,
             };
             init_shard(&dir, meta, fast_db_cfg()).unwrap();
             let srv = ShardServer::start_with_limits(
@@ -925,7 +925,7 @@ fn sharded_get_many_splits_oversized_response_at_same_lsn() {
             topology_gen: 1,
             partition: part,
             coordinator_epoch: 0,
-            coordinator_id: 0,
+            last_writer_id: None,
         },
         big_db_cfg.clone(),
     )
@@ -1331,7 +1331,7 @@ fn sharded_open_rejects_tc_max_item_bytes_exceeding_shard_limit() {
                 topology_gen: 1,
                 partition: part,
                 coordinator_epoch: 0,
-                coordinator_id: 0,
+                last_writer_id: None,
             },
             small_db_cfg.clone(),
         )
@@ -1451,25 +1451,13 @@ fn sharded_config_bounds_read_pool_conns_below_server_connection_cap() {
 }
 
 #[test]
-fn sharded_reopen_after_partial_hello_recovers_cleanly_while_foreign_coordinator_fails_closed() {
+fn sharded_reopen_after_partial_hello_and_operator_actions() {
     use ramdb_shard::proto::{Request, Response, read_response, write_request};
     use std::io::{BufReader, BufWriter};
     use std::net::TcpStream;
 
-    let cluster = TestCluster::start("partial-hello-recovery", 2, 64);
-    let tc_dir = cluster.tc_dir();
-
-    // 1. Open TC, commit LSN 1, and close cleanly.
-    {
-        let engine =
-            TxEngine::open_sharded(&tc_dir, cluster.sharded_tx_cfg(), TxConfig::default()).unwrap();
-        engine.transact(|tx| tx.put(b"k1", b"v1")).unwrap();
-        assert_eq!(engine.stats().current_lsn, 1);
-    }
-
-    // 2. Probe shard 0 to inspect its persisted (coordinator_epoch, coordinator_id).
-    let shard0_meta = {
-        let stream = TcpStream::connect(cluster.endpoints[0]).unwrap();
+    let probe_meta = |addr: SocketAddr| {
+        let stream = TcpStream::connect(addr).unwrap();
         let mut r = BufReader::new(stream.try_clone().unwrap());
         let mut w = BufWriter::new(stream);
         write_request(&mut w, &Request::Probe).unwrap();
@@ -1478,12 +1466,71 @@ fn sharded_reopen_after_partial_hello_recovers_cleanly_while_foreign_coordinator
             other => panic!("unexpected Probe response: {other:?}"),
         }
     };
-    assert_eq!(shard0_meta.coordinator_epoch, 1);
-    assert_ne!(shard0_meta.coordinator_id, 0);
 
-    // 3. Simulate a partial Hello from the SAME TC (shard 0 persists epoch 2 with the same
-    //    coordinator_id while shard 1 remains at epoch 1 — e.g. network glitch or crash before
-    //    finalize_after_fence). Reopening with the same tc_wal_dir MUST succeed, not self-brick.
+    let cluster = TestCluster::start("partial-hello-and-ops", 2, 64);
+    let tc_a_dir = cluster.tc_dir();
+    let tc_b_dir = cluster.root.path().join("tc-misconfigured-fresh");
+
+    // 1. TC A commits 3 LSNs and closes cleanly.
+    {
+        let engine =
+            TxEngine::open_sharded(&tc_a_dir, cluster.sharded_tx_cfg(), TxConfig::default())
+                .unwrap();
+        engine.transact(|tx| tx.put(b"k1", b"v1")).unwrap();
+        engine.transact(|tx| tx.put(b"k2", b"v2")).unwrap();
+        engine.transact(|tx| tx.put(b"k3", b"v3")).unwrap();
+        assert_eq!(engine.stats().current_lsn, 3);
+    }
+
+    let meta_after_a = probe_meta(cluster.endpoints[0]);
+    assert_eq!(meta_after_a.coordinator_epoch, 1);
+    let tc_a_id = meta_after_a
+        .last_writer_id
+        .expect("ApplyBlock must stamp last_writer_id");
+    assert_ne!(tc_a_id, 0);
+
+    // 2. P2c: A misconfigured fresh TC B opens against the same cluster.
+    //    It MUST fail in pre_hello BEFORE sending Hello (leaving shard epochs untouched),
+    //    and TC A MUST reopen cleanly afterward.
+    let err_b = TxEngine::open_sharded(&tc_b_dir, cluster.sharded_tx_cfg(), TxConfig::default());
+    assert!(
+        err_b.is_err(),
+        "fresh TC B must fail against cluster at LSN 3"
+    );
+    assert_eq!(
+        probe_meta(cluster.endpoints[0]).coordinator_epoch,
+        1,
+        "failed fresh TC B must not fence shards"
+    );
+    assert_eq!(
+        probe_meta(cluster.endpoints[0]).last_writer_id,
+        Some(tc_a_id)
+    );
+
+    {
+        let engine_a =
+            TxEngine::open_sharded(&tc_a_dir, cluster.sharded_tx_cfg(), TxConfig::default())
+                .unwrap();
+        assert_eq!(engine_a.stats().current_lsn, 3);
+        let mut ro = engine_a.begin().unwrap();
+        assert_eq!(ro.get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(ro.get(b"k3").unwrap(), Some(b"v3".to_vec()));
+        ro.commit().unwrap();
+    }
+
+    // 3. P2d (read-only): A plain Coordinator::connect_and_recover (no ApplyBlock, no Truncate)
+    //    bumps coordinator_epoch but does NOT overwrite last_writer_id -> TC A reopens cleanly.
+    let op_ro = Coordinator::connect_and_recover(cluster.cluster_cfg()).unwrap();
+    assert_eq!(op_ro.confirmed_lsn(), 3);
+    let epoch_after_op_ro = op_ro.coordinator_epoch();
+    drop(op_ro);
+    assert_eq!(
+        probe_meta(cluster.endpoints[0]).last_writer_id,
+        Some(tc_a_id)
+    );
+
+    // 4. Partial Hello from the SAME TC (shard 0 advances epoch while shard 1 does not)
+    //    also reopens cleanly without self-bricking.
     {
         let stream = TcpStream::connect(cluster.endpoints[0]).unwrap();
         let mut r = BufReader::new(stream.try_clone().unwrap());
@@ -1491,13 +1538,13 @@ fn sharded_reopen_after_partial_hello_recovers_cleanly_while_foreign_coordinator
         write_request(
             &mut w,
             &Request::Hello {
-                cluster_id: shard0_meta.cluster_id,
-                shard_id: shard0_meta.shard_id,
-                num_shards: shard0_meta.num_shards,
-                topology_gen: shard0_meta.topology_gen,
-                partition: shard0_meta.partition,
-                coordinator_epoch: 2,
-                coordinator_id: shard0_meta.coordinator_id,
+                cluster_id: meta_after_a.cluster_id,
+                shard_id: meta_after_a.shard_id,
+                num_shards: meta_after_a.num_shards,
+                topology_gen: meta_after_a.topology_gen,
+                partition: meta_after_a.partition,
+                coordinator_epoch: epoch_after_op_ro + 1,
+                coordinator_id: tc_a_id,
             },
         )
         .unwrap();
@@ -1506,26 +1553,96 @@ fn sharded_reopen_after_partial_hello_recovers_cleanly_while_foreign_coordinator
             Response::HelloOk(_)
         ));
     }
-
     {
-        let reopened =
-            TxEngine::open_sharded(&tc_dir, cluster.sharded_tx_cfg(), TxConfig::default()).unwrap();
-        assert_eq!(reopened.stats().current_lsn, 1);
-        let mut ro = reopened.begin().unwrap();
-        assert_eq!(ro.get(b"k1").unwrap(), Some(b"v1".to_vec()));
-        ro.commit().unwrap();
-        reopened.transact(|tx| tx.put(b"k2", b"v2")).unwrap();
-        assert_eq!(reopened.stats().current_lsn, 2);
+        let engine_a =
+            TxEngine::open_sharded(&tc_a_dir, cluster.sharded_tx_cfg(), TxConfig::default())
+                .unwrap();
+        assert_eq!(engine_a.stats().current_lsn, 3);
+        engine_a.transact(|tx| tx.put(b"k4", b"v4")).unwrap();
+        assert_eq!(engine_a.stats().current_lsn, 4);
     }
 
-    // 4. Conversely, if a foreign coordinator (even an untagged Coordinator with coordinator_id=0)
-    //    fences the cluster, reopening the original TC log MUST fail closed before Hello.
-    let foreign = Coordinator::connect_and_recover(cluster.cluster_cfg()).unwrap();
-    drop(foreign);
+    // 5. P2d (mutating operator Truncate): An operator Truncate that rolls back shard 0 from
+    //    LSN 4 -> LSN 3 changes shard history and stamps last_writer_id = Some(0), so TC A's
+    //    reopen MUST fail closed.
+    let next_epoch = probe_meta(cluster.endpoints[0]).coordinator_epoch + 1;
+    {
+        let stream = TcpStream::connect(cluster.endpoints[0]).unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut w = BufWriter::new(stream);
+        write_request(
+            &mut w,
+            &Request::Hello {
+                cluster_id: meta_after_a.cluster_id,
+                shard_id: meta_after_a.shard_id,
+                num_shards: meta_after_a.num_shards,
+                topology_gen: meta_after_a.topology_gen,
+                partition: meta_after_a.partition,
+                coordinator_epoch: next_epoch,
+                coordinator_id: 0,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_response(&mut r).unwrap(),
+            Response::HelloOk(_)
+        ));
+        write_request(&mut w, &Request::Truncate { target_lsn: 3 }).unwrap();
+        assert!(matches!(
+            read_response(&mut r).unwrap(),
+            Response::TruncateOk { current_lsn: 3, .. }
+        ));
+    }
+    assert_eq!(probe_meta(cluster.endpoints[0]).last_writer_id, Some(0));
 
-    let err = TxEngine::open_sharded(&tc_dir, cluster.sharded_tx_cfg(), TxConfig::default());
+    let err_after_trunc =
+        TxEngine::open_sharded(&tc_a_dir, cluster.sharded_tx_cfg(), TxConfig::default());
     assert!(
-        err.is_err(),
-        "reopen must fail closed when shard coordinator_id changed to foreign coordinator"
+        err_after_trunc.is_err(),
+        "reopen must fail closed after an operator Truncate modified shard history"
     );
+}
+
+#[test]
+fn sharded_async_split_brain_when_stale_tc_log_is_ahead_fails_closed() {
+    let cluster = TestCluster::start("async-split-brain-ahead", 2, 64);
+    let tc_a_dir = cluster.root.path().join("tc-a");
+    let tc_b_dir = cluster.root.path().join("tc-b");
+
+    // 1. TC A commits LSN 1 and LSN 2 (leaving tc-a durably at LSN 2) and closes.
+    {
+        let engine_a =
+            TxEngine::open_sharded(&tc_a_dir, cluster.sharded_tx_cfg(), TxConfig::default())
+                .unwrap();
+        engine_a.transact(|tx| tx.put(b"k", b"from-A-1")).unwrap();
+        engine_a.transact(|tx| tx.put(b"k2", b"from-A-2")).unwrap();
+        assert_eq!(engine_a.stats().current_lsn, 2);
+    }
+
+    // 2. Stand up a second cluster with identical topology where TC B commits only LSN 1
+    //    (`k = from-B`), modeling a split-brain where TC A's redo log (LSN 2) is strictly ahead
+    //    of TC B's shard history (LSN 1).
+    let cluster_b = TestCluster::start("async-split-brain-ahead-b", 2, 64);
+    let engine_b =
+        TxEngine::open_sharded(&tc_b_dir, cluster_b.sharded_tx_cfg(), TxConfig::default()).unwrap();
+    engine_b.transact(|tx| tx.put(b"k", b"from-B")).unwrap();
+    assert_eq!(engine_b.stats().current_lsn, 1);
+
+    // 3. Pointing TC A's ahead redo log (LSN 2) at cluster_b (LSN 1, owned by TC B) MUST fail
+    //    closed before sending Hello — it must NOT replay A's LSN 2 onto B's LSN 1, and must
+    //    NOT fence TC B.
+    let mut cfg_a_at_b = cluster_b.sharded_tx_cfg();
+    cfg_a_at_b.max_inflight_epochs = 16;
+    let reopen_res = TxEngine::open_sharded(&tc_a_dir, cfg_a_at_b, TxConfig::default());
+    assert!(
+        reopen_res.is_err(),
+        "stale TC A with ahead log must fail closed instead of replaying onto B's history"
+    );
+
+    let mut ro_b = engine_b.begin().unwrap();
+    assert_eq!(ro_b.get(b"k").unwrap(), Some(b"from-B".to_vec()));
+    assert_eq!(ro_b.get(b"k2").unwrap(), None);
+    ro_b.commit().unwrap();
+    engine_b.transact(|tx| tx.put(b"k3", b"still-B")).unwrap();
+    assert_eq!(engine_b.stats().current_lsn, 2);
 }

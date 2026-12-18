@@ -507,9 +507,16 @@ impl TxEngine {
     /// Open a disaggregated transaction engine backed by a `ramdb-shard` cluster and a local
     /// TC durable redo log in `tc_wal_dir`.
     ///
-    /// Recovery fences all shards, checks TC redo log bounds strictly before any shard is
-    /// truncated, and deterministically replays any epochs logged in `tc_wal_dir` beyond the
-    /// cluster's common LSN before accepting new transactions.
+    /// Recovery checks shard `max_item_bytes`, probed heights, and `SHARD_META.last_writer_id` on
+    /// read-only `Probe` before sending `Hello`, then fences all shards, re-checks exact post-`Hello`
+    /// bounds and `last_writer_id` strictly before any shard is truncated, and deterministically
+    /// replays any epochs logged in `tc_wal_dir` beyond the cluster's common LSN before accepting
+    /// new transactions.
+    ///
+    /// Operator actions that only read (`Probe`, `ShardReadPool`, or a read-only
+    /// `Coordinator::connect_and_recover` that executes neither `Truncate` nor `ApplyBlock`) do not
+    /// modify `last_writer_id` and leave the TC free to reopen. Any foreign `ApplyBlock` or
+    /// `Truncate` modifies `last_writer_id` and causes this TC's reopen to fail closed.
     ///
     /// By default (`ShardedTxConfig::max_inflight_epochs == 0`), commits wait synchronously for
     /// shard confirmation and reads are shard-fenced. Setting `max_inflight_epochs > 0` enables

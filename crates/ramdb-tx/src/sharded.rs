@@ -216,9 +216,27 @@ impl ShardedBackend {
         let torn_tail_bytes_truncated = tc_log.torn_tail_bytes_truncated;
         let torn_tail_reason = tc_log.torn_tail_reason;
 
-        // Check shard max_item_bytes and coordinator-owner continuity BEFORE Hello (read-only
-        // Probe), then fence all N shards with `tc_id` and verify TC-log recovery bounds strictly
-        // BEFORE any ahead shard is truncated and BEFORE any deferred TC log mutation hits disk.
+        // Check shard max_item_bytes, probed LSN bounds, and last-writer continuity BEFORE Hello
+        // (read-only Probe) so a misconfigured or stale TC fails without fencing anyone. Then
+        // fence all N shards with `tc_id` and re-check exact post-Hello LSN bounds and
+        // `last_writer_id` strictly BEFORE any ahead shard is truncated and BEFORE any deferred
+        // TC log mutation hits disk.
+        let check_last_writer = |statuses: &[ramdb_shard::ShardStatus]| -> io::Result<()> {
+            if tc_meta_persisted
+                && let Some(s) = statuses
+                    .iter()
+                    .find(|s| matches!(s.meta.last_writer_id, Some(w) if w != tc_id))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "shard {} history was modified by a different coordinator (shard last_writer_id={:?}, TC_META tc_id={:#018x}, shard lsn={}); refusing to reopen stale TC log",
+                        s.meta.shard_id, s.meta.last_writer_id, tc_id, s.current_lsn
+                    ),
+                ));
+            }
+            Ok(())
+        };
         let tc_max_item_bytes = sharded_cfg.max_item_bytes;
         let mut invalid_arg: Option<String> = None;
         let coord_res = Coordinator::connect_and_recover_with_hooks(
@@ -237,20 +255,31 @@ impl ShardedBackend {
                     invalid_arg = Some(msg.clone());
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
                 }
-                if tc_meta_persisted
-                    && let Some(s) = probed.iter().find(|s| s.meta.coordinator_id != tc_id)
-                {
+                let probe_max_lsn = probed.iter().map(|s| s.current_lsn).max().unwrap_or(0);
+                if probe_max_lsn > tc_wal_lsn {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "shard {} is owned by a different coordinator (shard coordinator_id={:#018x}, TC_META tc_id={:#018x}, shard epoch={}); refusing to reopen stale TC log",
-                            s.meta.shard_id, s.meta.coordinator_id, tc_id, s.meta.coordinator_epoch
+                            "cluster shard height ({probe_max_lsn}) exceeds TC redo log LSN ({tc_wal_lsn}); refusing to fence cluster"
                         ),
                     ));
                 }
+                let probe_common_lsn = probed.iter().map(|s| s.current_lsn).min().unwrap_or(0);
+                // At most one block can be in flight, so if even `probe_common_lsn + 1 < tc_gc_base`
+                // the cluster cannot possibly reach `tc_gc_base` by the time Hello runs.
+                if probe_common_lsn.saturating_add(1) < tc_gc_base {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "cluster common_lsn ({probe_common_lsn}) is below TC redo log gc_base_lsn ({tc_gc_base}); refusing to fence cluster"
+                        ),
+                    ));
+                }
+                check_last_writer(probed)?;
                 Ok(())
             },
             |statuses| {
+                check_last_writer(statuses)?;
                 let common_lsn = statuses.iter().map(|s| s.current_lsn).min().unwrap_or(0);
                 let max_lsn = statuses.iter().map(|s| s.current_lsn).max().unwrap_or(0);
                 if max_lsn > tc_wal_lsn {

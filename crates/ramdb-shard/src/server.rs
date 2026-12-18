@@ -132,6 +132,7 @@ struct WriterState {
     db: Option<Database>,
     inflight_snap: Option<SnapshotHandle>,
     active_session: Option<u64>,
+    active_coordinator_id: u64,
     last_snapshot_error: Option<String>,
 }
 
@@ -228,6 +229,7 @@ impl ServerInner {
                 db: Some(db),
                 inflight_snap: None,
                 active_session: None,
+                active_coordinator_id: 0,
                 last_snapshot_error: None,
             }),
             ring: Mutex::new(RingState {
@@ -247,6 +249,22 @@ impl ServerInner {
             stop: AtomicBool::new(false),
             _root_lock: root_lock,
         })
+    }
+
+    /// Durably record `st.active_coordinator_id` as `SHARD_META.last_writer_id` before the
+    /// session's first history-changing operation (`ApplyBlock` or `Truncate`) mutates `Database`.
+    fn persist_last_writer_id(&self, st: &mut WriterState) -> Result<(), Response> {
+        let want = Some(st.active_coordinator_id);
+        if st.meta.last_writer_id == want {
+            return Ok(());
+        }
+        let mut updated = st.meta;
+        updated.last_writer_id = want;
+        if let Err(e) = updated.save_atomic(&self.shard_root) {
+            return Err(self.fail_stop(st, format!("failed to persist SHARD_META: {e}")));
+        }
+        st.meta = updated;
+        Ok(())
     }
 
     fn status_from(&self, st: &WriterState) -> Result<ShardStatus, Response> {
@@ -356,7 +374,7 @@ impl ServerInner {
                     topology_gen,
                     partition,
                     coordinator_epoch,
-                    coordinator_id,
+                    last_writer_id: None,
                 };
                 if !st.meta.matches_topology(&expected) {
                     return ServerReply::Response(Response::Err {
@@ -389,7 +407,6 @@ impl ServerInner {
                 }
                 let mut updated = st.meta;
                 updated.coordinator_epoch = coordinator_epoch;
-                updated.coordinator_id = coordinator_id;
                 if let Err(e) = updated.save_atomic(&self.shard_root) {
                     return ServerReply::Response(
                         self.fail_stop(&mut st, format!("failed to persist SHARD_META: {e}")),
@@ -397,6 +414,7 @@ impl ServerInner {
                 }
                 st.meta = updated;
                 st.active_session = Some(session_id);
+                st.active_coordinator_id = coordinator_id;
                 self.active_epoch
                     .store(updated.coordinator_epoch, Ordering::Release);
                 self.active_session_id.store(session_id, Ordering::Release);
@@ -470,6 +488,12 @@ impl ServerInner {
                     });
                 }
 
+                // Durably stamp `last_writer_id` before this session's first ApplyBlock takes effect.
+                if let Err(resp) = self.persist_last_writer_id(&mut st) {
+                    return ServerReply::Response(resp);
+                }
+
+                let db = st.db.as_mut().unwrap();
                 // Install confirmed retention floor BEFORE mutating or snapshotting:
                 // because only one block is in flight at a time, receiving block `expected_lsn`
                 // guarantees all shards have already confirmed `expected_lsn`.
@@ -638,6 +662,11 @@ impl ServerInner {
                             "Truncate only permits 1-block rollback: current_lsn={cur_lsn}, target_lsn={target_lsn}"
                         ),
                     });
+                }
+
+                // Durably stamp `last_writer_id` before Truncate modifies shard history on disk.
+                if let Err(resp) = self.persist_last_writer_id(&mut st) {
+                    return ServerReply::Response(resp);
                 }
 
                 // Stop admitting reads, clear ring, and wait for all in-flight cloned ReadViews
