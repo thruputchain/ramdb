@@ -76,6 +76,23 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt --no-self-update
           rustup default 1.96.0
 
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        with:
+          tool: cargo-hack@0.6.45
+
+      - name: Check PACKAGES lists every published crate
+        run: |
+          set -euo pipefail
+          expected=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.publish != []) | .name' | sort)
+          listed=$(tr -s '[:space:]' '\n' <<<"$PACKAGES" | sed '/^$/d' | sort)
+          if [ "$expected" != "$listed" ]; then
+            echo "::error::PACKAGES in publish.yml doesn't match the workspace's published crates"
+            diff <(echo "$expected") <(echo "$listed") || true
+            exit 1
+          fi
+
       - name: Publish dry run
         uses: thruputchain/actions/cargo-publish-dry-run@03853c0d1d77375688e5a243392545c8e3f2a6a4
         with:
