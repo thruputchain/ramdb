@@ -1,0 +1,77 @@
+# The ramdb Religion
+
+Every storage engine is a bundle of opinions about which costs are real and which ones only show up in benchmarks. This document states ours — the systems beliefs behind `ramdb`, the engineering rules enforced in the codebase today, and the open directions where the current implementation still compromises.
+
+If [docs/architecture.md](architecture.md) explains *how* `ramdb` works, this file explains *why* it is built that way — and what not to trade away when changing it.
+
+## Priority Order
+
+When design goals conflict, resolve them in this order:
+
+1. **Correctness and durability** — never silently lose a committed epoch, corrupt state, or publish uncommitted writes.
+2. **Predictable aged behavior** — bounded RSS under size-class churn, bounded recovery memory, and no compaction cliffs.
+3. **Sustained throughput and tail latency** — millions of batched durable writes per second with flat p99s.
+4. **API convenience** — keep the core surface small, explicit, and honest about its tradeoffs.
+
+---
+
+## Systems Beliefs
+
+### 1. DRAM is for live state; SSD is for recovery
+
+Disk-backed engines spend most of their complexity fighting random I/O, buffer-pool eviction, and LSM compaction stalls. Following [RAMCloud](https://doi.org/10.1145/2806887), `ramdb` assumes live state fits in RAM (on one machine or sharded across several) and uses persistent storage strictly as a sequential recovery medium. Reads never touch disk. Commits pay one sequential `writev` + `fdatasync` per epoch.
+
+### 2. Fungibility over slab ossification
+
+General-purpose slab allocators look fast on fresh workloads and fail slowly in production. When a workload shifts from 16-byte keys to 1 KiB values and back, slab allocators trap free memory in the wrong size classes or thread caches ("ossification"). Adding a slab rebalancer later is a band-aid on the wrong abstraction.
+
+Log-structured memory gives **fungibility**: any free byte can hold an item of any size class at any moment. Instead of hoping a third-party allocator returns pages to the OS, `ramdb` manages its own 64 KiB `mmap`-backed segments ([`src/arena.rs`](../src/arena.rs)) and explicitly trades a small, bounded amount of cleaning CPU for flat RSS under arbitrary size-class shifts.
+
+### 3. Bimodal cleaning beats `1/(1-u)`
+
+The textbook objection to log-structured memory is cleaning write amplification: at 95% utilization, naive cleaning appears to copy 19 bytes to reclaim 1 byte (`1/(1-u)`). That math assumes uniform random deaths and FIFO cleaning order.
+
+Real workloads are not uniform:
+
+- **Objects born together tend to die together.** Segments naturally separate into mostly-dead and mostly-live (a bimodal distribution).
+- **Cost-benefit victim selection** targets the emptiest, oldest segments first, pushing copy amplification below `1.0x` even at high utilization.
+- **Survivor regrouping reinforces locality.** Copying surviving records out of `fresh_head` segments into a separate `survivor_head` segregates long-lived cold data from short-lived churn, making future cleaning *cheaper*, not more expensive.
+- **Memory bandwidth is cheap.** On a key-value store, copying live bytes out of a 64 KiB segment in DRAM is negligible next to heap fragmentation, allocator lock contention, or SSD `fdatasync`.
+
+### 4. Benchmark aged workloads, not fresh heaps
+
+Unaged microbenchmarks flatter slab allocators and hide fragmentation, retention leaks, and cleaner starvation. Every memory or layout change must be measured under **aged churn**: multi-cycle size-class shifts (`16B -> 1 KiB -> 16 KiB -> 16B`), concurrent snapshots, pinned `ReadView`s, and delete-all reclamation. Peak throughput on a cold heap does not count if RSS ratchets upward over time.
+
+### 5. Build a narrow toolkit, not a monolith
+
+Following [Deuteronomy](https://www.microsoft.com/en-us/research/publication/deuteronomy-transaction-support-for-cloud-data/), keep the record store narrow and decoupled from replication, consensus, and SQL/ACID transactions. A small, deterministic epoch-batched engine can be embedded directly in-process for minimal latency, or composed underneath a sharding coordinator (`ramdb-shard`), a consensus host, or a dedicated transaction layer — without paying for two-phase commit inside the storage core.
+
+---
+
+## Engineering Contract (Enforced Today)
+
+Inspired by [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted for an embedded variable-size Rust store:
+
+- **Minimal dependency tree (`libc`-only):** The core `ramdb` and `ramdb-shard` crates depend only on `libc`. No C++ toolchain, no external allocator dependency, no transitive dependency drift. CI enforces the dependency count.
+- **Isolated `unsafe` leaves:** `unsafe` is restricted to thin OS/hardware leaf modules (`src/os.rs`, `src/crc32c.rs`, `src/arena.rs`), each with `SAFETY:` invariants. The hash table, MVCC chains, segment cleaner, WAL, snapshots, and recovery (`src/map.rs`, `src/wal.rs`, `src/snapshot.rs`, `src/recovery.rs`) stay 100% safe Rust.
+- **Validate once at the trust boundary:**
+  - *Untrusted input* (on-disk files, wire frames, peer messages): validate at decode time and return a typed `Error`. Never panic, never allocate unbounded memory before checking length/count limits.
+  - *Trusted internal state* (same-node bugs, worker panic under a lock, dirty `Epoch` drop, WAL `EIO`): **fail-stop** via assertions, lock poisoning, or permanent `Database` poisoning. Do not add speculative recovery loops for bugs inside the same trust boundary.
+- **Explicit bounds and strict lock order:** Cap every wire frame, record size, per-shard bucket count, warm segment pool, and recovery buffer. Document and enforce a strict acyclic lock hierarchy ([docs/architecture.md](architecture.md#lock-hierarchy)); never hold a pool or shard lock across OS `mmap`/`madvise`/`munmap` or disk I/O.
+- **Keep hot-path layouts mechanical:** `Option<Entry>` is 32 bytes (two per cache line), guarded by layout assertions in tests. Same-size overwrites allocate zero bytes. MVCC history up to 32 bytes lives inline in a flat per-shard slab with non-recursive drop.
+- **Test the failure modes disks actually produce:** Happy-path tests are table stakes. Rely on deterministic POSIX crash-reordering simulation (`src/crash_sim.rs`), live `EIO`/`ENOSPC`/`EACCES` injection (`tests/io_faults.rs`), parser and wire fuzzing, and multi-process `SIGKILL` crash oracles ([docs/testing.md](testing.md)).
+
+---
+
+## Open Architectural Directions
+
+Being honest about doctrine means naming where the current implementation still compromises:
+
+1. **Snapshotless defragmented WAL (RAMCloud):**
+   Today `ramdb` uses a WAL plus periodic online full snapshots. That keeps recovery simple and bounded, but pays snapshot space amplification and write amplification. A unified design where the persistent WAL *is* the backing store — cleaned alongside in-memory segments, with parallel out-of-order convergent replay on recovery — would eliminate full snapshots entirely.
+2. **Disaggregated MVCC and serializable transactions (Deuteronomy):**
+   Today MVCC lives inside each shard and commits are coarse epochs. Moving serializable concurrency control and short-horizon MVCC (only back to the oldest active transaction) into a thin layer above single-version or redo-only shards would enable both fused single-node serializable transactions and scale-out zero-2PC clusters from the same toolkit.
+3. **Hard memory ceiling, `O_DIRECT`, and cold-file CRC scrubbing:**
+   - Wire `Config::heap_bytes` to real per-shard live + retained arena accounting so callers get a clean `Error::NoMemory` before OOM and stuck `ReadView` retention is directly observable.
+   - Optional Linux `O_DIRECT` for WAL and snapshots to avoid double-buffering RAM and eliminate Linux page-cache `errseq_t` ambiguity after a failed `fdatasync`.
+   - Background read-only CRC scrubbing of cold WAL/snapshot files to catch silent bitrot before a restart or rollback depends on them.

@@ -93,6 +93,7 @@ Its design draws on a decade of systems and database research:
 
 | Path | Contents |
 | --- | --- |
+| [docs/religion.md](docs/religion.md) | Systems beliefs, engineering contract (invariants & boundaries), and open architectural directions |
 | [docs/architecture.md](docs/architecture.md) | Architecture, lock hierarchy, durability & failure contract, MVCC/GC proof, online snapshots, allocator guide, and `unsafe` audit |
 | [docs/storage-format.md](docs/storage-format.md) | Versioned v1 binary format specification, CRC32C framing, and torn-tail / `verify` / `verify_recoverable` / `open_truncate` rules |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full Linux EPYC 9554 and macOS M4 Max benchmark suites, glibc vs. `jemalloc`, and sharded cluster measurements |
