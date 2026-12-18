@@ -3,7 +3,7 @@
 On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
 - **`dependency-policy` & `workflow-lint` jobs (`thruputchain/actions`):** `cargo-deny` (`deny.toml`), 8-day `Cargo.lock` publish-age cooldown (`.cargo/cooldown.toml`), `actionlint`, and `zizmor`.
 - **`check` job (`x86_64` Linux):** formatting (`cargo fmt --all -- --check`), Clippy (`-D warnings`), rustdoc (`-D warnings` on `ramdb`, `ramdb-shard`, and `ramdb-tx`), and library dependency-tree checks.
-- **`test` matrix (`x86_64` Linux, `aarch64` Linux, and `aarch64` macOS):** debug and release workspace test suites, runnable examples, and both multi-process `SIGKILL` crash oracles (`crash_test` and `cluster_crash_test`).
+- **`test` matrix (`x86_64` Linux, `aarch64` Linux, and `aarch64` macOS):** debug and release workspace test suites, runnable examples, and the multi-process `SIGKILL` crash oracles (`crash_test`, `cluster_crash_test`, and `tc_crash_test`).
 - **Scheduled `sanitizers` workflow (`.github/workflows/sanitizers.yml`, daily + `workflow_dispatch` on `x86_64` Linux):** Miri (`-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check` over in-memory and `unsafe`-bearing unit tests; `arena.rs` swaps `mmap` for heap under `#[cfg(miri)]`, while native `mmap`/`madvise`/`munmap` reclamation stays verified by `ci.yml`, ASan, and TSan), AddressSanitizer (`--workspace --lib --tests`), and ThreadSanitizer (`-Zbuild-std` across concurrent `ramdb`, `ramdb-shard`, and `ramdb-tx` suites).
 
 ## Verification Layers
@@ -27,8 +27,9 @@ On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
   - Uses `#[cfg(test)]` synchronization gates across `lib.rs`, `map.rs`, `version.rs`, and `snapshot.rs` to force deterministic thread interleavings on core concurrency boundaries: commit publish vs. `Reader::get*` and `Reader::snapshot` (`pin_view`), `ReadView` unpin vs. background GC and inline `can_reuse_prev` fast reuse, concurrent same-key writes across `Epoch::writer` and `Database::apply_parallel` (verified against both live state and single-/multi-threaded WAL replay), `Database::apply_partitions` (inline, worker-pool `>= 64`-op, and `TooBig` pre-validation paths), and online `sync_and_snapshot` mid-scan overlap (including `Error::Busy` rejection). Runs engine `debug_assert!` invariants (`map.rs` slot/slab/segment counts and `prev`-chain LSN monotonicity, `version.rs` `ViewsState` and `fast_gc_safe` monotonicity) plus full shard audits, shrinks failures, and includes three negative-control tests (`RAMDB_SCHED_SEED=<hex>` replays one seed, or sets the start seed when combined with `RAMDB_SCHED_ITERS=<n>`).
 - **Deterministic parser, recovery & wire fuzzing (`crates/ramdb/src/{format,recovery}.rs`, `crates/ramdb-shard/src/proto.rs`):**
   - 20,000 mutated/random inputs each against WAL/snapshot record decoders and `ramdb-shard` TCP wire framing (including length/count-bomb rejection before allocation), plus 240 mutated-seed on-disk file recovery iterations verifying every successful open matches an exact committed LSN prefix.
-- **Multi-process `SIGKILL` crash oracles (`crates/ramdb-tools/src/bin/crash_test.rs`, `crates/ramdb-shard/src/bin/cluster_crash_test.rs`):**
+- **Multi-process `SIGKILL` crash oracles (`crates/ramdb-tools/src/bin/crash_test.rs`, `crates/ramdb-shard/src/bin/cluster_crash_test.rs`, `crates/ramdb-tx/src/bin/tc_crash_test.rs`):**
   - Continuously commit batches with WAL rollovers and online snapshots, kill child processes with `SIGKILL` at random intervals, and verify `recovered_lsn >= acked_lsn` (or aligned cluster `common_lsn`) and exact deterministic state on every restart.
+  - `tc_crash_test` spawns 4 shard child processes and a separate `ramdb-tx` TC child process, stalls `ApplyBlock` delivery to force acked-but-unshipped epochs (including `max_inflight_epochs` backpressure and simultaneous TC + shard `SIGKILL`s), proves `min_shard_lsn < max_acked_lsn` via pre-recovery `Probe`, and verifies exact recovered balances, auxiliary puts/tombstones, acked/aborted/indeterminate tx sets, fencing continuity, and post-genesis `.tlog` GC across cycles (`crates/ramdb-tx/tests/tc_crash.rs` runs a 4-cycle smoke test and `--negative-control`).
 
 ## Commands
 
@@ -55,6 +56,8 @@ cargo run -p ramdb --example group_commit
 cargo run --release -p ramdb-tools --bin crash_test -- /tmp/ramdb-crash 15
 cargo build --release -p ramdb-shard --bins
 cargo run --release -p ramdb-shard --bin cluster_crash_test -- /tmp/ramdb-cluster-crash 16
+cargo run --release -p ramdb-tx --bin tc_crash_test -- /tmp/ramdb-tc-crash 16
+cargo run --release -p ramdb-tx --bin tc_crash_test -- /tmp/ramdb-tc-crash-neg --negative-control
 
 # Longer model-based op fuzzer soak (2,000 seeds; replay a failing seed with RAMDB_MODEL_SEED=<hex>)
 RAMDB_MODEL_ITERS=2000 cargo test --release -p ramdb --lib model_fuzz::model_based_op_fuzzer
