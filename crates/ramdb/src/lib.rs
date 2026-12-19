@@ -113,7 +113,12 @@ pub struct Config {
     /// Initial total item capacity hint distributed across `lock_shards` (rounded up per shard
     /// to a power-of-two slot table sized for 7/8 max load; max `2^32`).
     pub initial_buckets: usize,
-    /// Number of lock shards (must be a power of 2; default scales with parallelism, capped at 4096).
+    /// Number of lock shards (must be a power of 2; default `(cores * 16).next_power_of_two().clamp(256, 1024)`).
+    ///
+    /// Each populated shard leases at least one 64 KiB `fresh_head` segment (and up to a second
+    /// 64 KiB `survivor_head` after cleaning), creating a post-churn allocation floor of roughly
+    /// `lock_shards * 64..=128 KiB` regardless of live dataset size. Small embedded databases can
+    /// set a lower value (e.g. `64`); large high-core workloads can set `2048` or `4096`.
     pub lock_shards: usize,
     /// Number of WAL write heads (must be a power of 2; default 8..=64).
     pub write_heads: usize,
@@ -160,7 +165,7 @@ impl Default for Config {
         let cores = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let lock_shards = (cores * 256).next_power_of_two().clamp(256, 4096);
+        let lock_shards = (cores * 16).next_power_of_two().clamp(256, 1024);
         let write_heads = (cores * 2).next_power_of_two().clamp(8, 64);
         Self {
             initial_buckets: 1 << 16,
@@ -179,6 +184,12 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns `true` if a non-empty key (`<= u16::MAX` bytes) and value fit within
+    /// `self.max_item_bytes`.
+    pub const fn item_fits(&self, key_len: usize, val_len: usize) -> bool {
+        format::item_fits(key_len, val_len, self.max_item_bytes)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.lock_shards == 0 || !self.lock_shards.is_power_of_two() {
             return Err(Error::invalid("lock_shards must be a non-zero power of 2"));
@@ -361,6 +372,13 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         st.last_error = None;
+    }
+
+    fn request_gc(&self) {
+        let (mu, cv) = &*self.bg_wakeup;
+        let mut st = mu.lock().unwrap();
+        st.gc_requested = true;
+        cv.notify_one();
     }
 
     fn request_cleanup(&self) {
@@ -572,13 +590,20 @@ impl ReadOnlyDatabase {
     }
 
     /// Calls `f` with a shared borrow of the value while holding the shard read lock.
-    /// The callback must not re-enter the database.
+    ///
+    /// The callback must not call back into the same database — including read-only calls
+    /// through any handle (`ReadOnlyDatabase`, `Database`, `Reader`, `ReadView`, `LatestReader`,
+    /// `memory_stats`, `collect_garbage`) — because re-entry can deadlock once a writer queues
+    /// on the same shard (caught by a debug assertion in debug builds).
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.map.get_latest_with(key, f)
     }
 
     /// Calls `f` with the 1-byte record tag and a shared borrow of the value while holding
-    /// the shard read lock. The callback must not re-enter the database.
+    /// the shard read lock.
+    ///
+    /// The callback must not call back into the same database (including read-only calls
+    /// through any handle), because re-entry can deadlock once a writer queues on the shard.
     pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
         self.map.get_latest_tagged_with(key, f)
     }
@@ -589,13 +614,14 @@ impl ReadOnlyDatabase {
     }
 
     /// Visits every live item. The callback runs under each shard read lock and must not
-    /// re-enter the database.
+    /// call back into the same database (including read-only calls through any handle).
     pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
         self.map.for_each_latest(f);
     }
 
     /// Visits every live item with its 1-byte record tag. The callback runs under each shard
-    /// read lock and must not re-enter the database.
+    /// read lock and must not call back into the same database (including read-only calls
+    /// through any handle).
     pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
         self.map.for_each_latest_tagged(f);
     }
@@ -679,14 +705,20 @@ impl ReadView {
         self.map.get_at_tagged_into(key, self.view_lsn, out)
     }
 
-    /// Calls `f` while holding the shard read lock. Callback must not re-enter the database.
+    /// Calls `f` while holding the shard read lock.
+    ///
+    /// The callback must not call back into the same database — including read-only calls
+    /// through any handle (`Reader`, `ReadView`, `Database`, `LatestReader`) — because a nested
+    /// read deadlocks once a writer queues on the same shard.
     #[inline]
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.map.get_at_with(key, self.view_lsn, f)
     }
 
     /// Calls `f` with the 1-byte record tag and value while holding the shard read lock.
-    /// Callback must not re-enter the database.
+    ///
+    /// The callback must not call back into the same database (including read-only calls
+    /// through any handle), because a nested read deadlocks once a writer queues on the shard.
     #[inline]
     pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
         self.map.get_at_tagged_with(key, self.view_lsn, f)
@@ -699,13 +731,15 @@ impl ReadView {
     }
 
     /// Visits every item live at [`ReadView::lsn`]. Callback runs under each shard read lock
-    /// and must not re-enter the database.
+    /// and must not call back into the same database (including read-only calls through any
+    /// handle), or it can deadlock once a writer queues on the shard.
     pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
         self.map.for_each_at(self.view_lsn, f);
     }
 
     /// Visits every item live at [`ReadView::lsn`] with its 1-byte record tag. Callback runs
-    /// under each shard read lock and must not re-enter the database.
+    /// under each shard read lock and must not call back into the same database (including
+    /// read-only calls through any handle), or it can deadlock once a writer queues on the shard.
     pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
         self.map.for_each_at_tagged(self.view_lsn, f);
     }
@@ -764,14 +798,20 @@ impl Reader {
     }
 
     /// Committed single-key read calling `f` under the shard read lock.
-    /// Callback must not re-enter the database.
+    ///
+    /// The callback must not call back into the same database — including read-only calls
+    /// through any handle (`Reader`, `ReadView`, `Database`, `LatestReader`) — because a nested
+    /// read deadlocks once a writer queues on the same shard.
     #[inline]
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.map.get_committed_with(key, &self.tracker, f)
     }
 
     /// Committed single-key read calling `f` with the 1-byte record tag and value under the
-    /// shard read lock. Callback must not re-enter the database.
+    /// shard read lock.
+    ///
+    /// The callback must not call back into the same database (including read-only calls
+    /// through any handle), because a nested read deadlocks once a writer queues on the shard.
     #[inline]
     pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
         self.map.get_committed_tagged_with(key, &self.tracker, f)
@@ -784,14 +824,18 @@ impl Reader {
     }
 
     /// Consistent committed scan across all shards (internally pins a [`ReadView`]).
-    /// Callback runs under each shard read lock and must not re-enter the database.
+    /// Callback runs under each shard read lock and must not call back into the same database
+    /// (including read-only calls through any handle), or it can deadlock once a writer queues
+    /// on the shard.
     pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
         let view = self.snapshot();
         view.for_each(f);
     }
 
     /// Consistent committed tagged scan across all shards (internally pins a [`ReadView`]).
-    /// Callback runs under each shard read lock and must not re-enter the database.
+    /// Callback runs under each shard read lock and must not call back into the same database
+    /// (including read-only calls through any handle), or it can deadlock once a writer queues
+    /// on the shard.
     pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
         let view = self.snapshot();
         view.for_each_tagged(f);
@@ -1002,6 +1046,9 @@ impl Database {
     /// Verify the integrity of all database files on disk without mutating or truncating them.
     /// Returns the highest valid committed LSN.
     ///
+    /// Fails closed with [`Error::Io`] if `dir` does not exist (unlike [`Database::open`],
+    /// verification never treats a missing directory as an empty LSN-0 database).
+    ///
     /// Uses the hard on-disk format record ceiling (`format::MAX_CHUNK_BYTES`) so databases
     /// written with a custom `Config::max_item_bytes` verify cleanly.
     pub fn verify(dir: impl AsRef<Path>) -> Result<u64> {
@@ -1009,6 +1056,8 @@ impl Database {
     }
 
     /// Verify the integrity of all database files using `cfg.recovery_threads`.
+    ///
+    /// Fails closed with [`Error::Io`] if `dir` does not exist.
     ///
     /// Strict mode: rejects any non-zero trailing garbage or bad header/payload/commit CRC on
     /// the final WAL file with [`Error::Corruption`]. Use [`Database::verify_recoverable`] for
@@ -1031,6 +1080,8 @@ impl Database {
     }
 
     /// Read-only recovery check using the same final-WAL torn-tail rules as [`Database::open`].
+    ///
+    /// Fails closed with [`Error::Io`] if `dir` does not exist.
     ///
     /// Validates every snapshot, every non-final WAL file, below-snapshot WAL continuity, and
     /// all committed frames strictly without modifying files on disk. If the final WAL file ends
@@ -1196,10 +1247,30 @@ impl Database {
         })
     }
 
-    /// Returns `true` if a non-empty key (`<= u16::MAX` bytes) and value fit within
-    /// [`DEFAULT_MAX_ITEM_BYTES`].
-    pub const fn item_fits(key_len: usize, val_len: usize) -> bool {
-        format::item_fits(key_len, val_len, DEFAULT_MAX_ITEM_BYTES)
+    /// Returns `true` if a non-empty key (`<= u16::MAX` bytes) and value fit within this
+    /// database's configured [`Config::max_item_bytes`].
+    ///
+    /// Use [`Config::item_fits`] or [`format::item_fits`] when validating before opening a
+    /// `Database`.
+    pub fn item_fits(&self, key_len: usize, val_len: usize) -> bool {
+        format::item_fits(key_len, val_len, self.inner.cfg.max_item_bytes)
+    }
+
+    /// Returns `true` if this `Database` handle is poisoned and must be dropped and reopened
+    /// before accepting further writes.
+    ///
+    /// Covers sticky epoch poisoning (dropped or forgotten dirty [`Epoch`], failed/unwound
+    /// mutating [`Database::apply_parallel`] / [`Database::apply_partitions`], `NoMemory` on
+    /// write, or unexpected background thread exit) as well as WAL I/O or WAL worker failure.
+    /// Snapshot failures (`SnapshotHandle::wait()`) do not poison the database.
+    ///
+    /// Point-in-time observation: an asynchronous WAL rollover failure can poison the WAL
+    /// after a prior `sync()` returned `Ok`.
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.epoch_poisoned.load(Ordering::Acquire)
+            || (self.inner.epoch_open.load(Ordering::Acquire)
+                && self.inner.epoch_mutated.load(Ordering::Acquire))
+            || self.inner.wal.is_poisoned()
     }
 
     /// Create a cloneable [`Reader`] that observes strictly committed state.
@@ -1272,13 +1343,21 @@ impl Database {
         self.inner.map.get_latest_tagged_into(key, out)
     }
 
-    /// Read latest value via callback (including uncommitted writes). Callback must not re-enter.
+    /// Read latest value via callback (including uncommitted writes).
+    ///
+    /// Runs under the shard read lock. The callback must not call back into the same database —
+    /// including read-only calls through any handle (`Database`, `Reader`, `ReadView`,
+    /// `LatestReader`, `memory_stats`, `collect_garbage`) — because a nested read deadlocks once
+    /// a writer queues on the shard.
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.inner.map.get_latest_with(key, f)
     }
 
     /// Read latest 1-byte record tag and value via callback (including uncommitted writes).
-    /// Callback must not re-enter.
+    ///
+    /// Runs under the shard read lock. The callback must not call back into the same database
+    /// (including read-only calls through any handle), because a nested read deadlocks once a
+    /// writer queues on the shard.
     pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
         self.inner.map.get_latest_tagged_with(key, f)
     }
@@ -1288,13 +1367,20 @@ impl Database {
         self.inner.map.get_latest_size(key)
     }
 
-    /// Visit all latest live items (including uncommitted writes). Callback must not re-enter.
+    /// Visit all latest live items (including uncommitted writes).
+    ///
+    /// Runs under each shard read lock. The callback must not call back into the same database
+    /// (including read-only calls through any handle), or it can deadlock once a writer queues
+    /// on the shard.
     pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
         self.inner.map.for_each_latest(f);
     }
 
-    /// Visit all latest live items with their 1-byte record tags (including uncommitted
-    /// writes). Callback must not re-enter.
+    /// Visit all latest live items with their 1-byte record tags (including uncommitted writes).
+    ///
+    /// Runs under each shard read lock. The callback must not call back into the same database
+    /// (including read-only calls through any handle), or it can deadlock once a writer queues
+    /// on the shard.
     pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
         self.inner.map.for_each_latest_tagged(f);
     }
@@ -1776,13 +1862,20 @@ impl Database {
     }
 
     /// Synchronously run one serialized MVCC version-GC sweep and return reclaimed version count.
+    ///
+    /// If background segment cleaning hits its per-hold victim cap or OOM on any shard, this
+    /// schedules `ramdb-bg` to continue sweeping remaining segments asynchronously.
     pub fn collect_garbage(&self) -> usize {
-        let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
-        let (gc_committed, active_views) = self.inner.tracker.gc_watermark();
-        self.inner
-            .map
-            .gc_dirty_shards(gc_committed, &active_views)
-            .0
+        self.inner.map.assert_not_in_callback();
+        let sweep = {
+            let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
+            let (gc_committed, active_views) = self.inner.tracker.gc_watermark();
+            self.inner.map.gc_dirty_shards(gc_committed, &active_views)
+        };
+        if sweep.more_clean_work || sweep.hit_oom {
+            self.inner.request_gc();
+        }
+        sweep.reclaimed
     }
 
     /// Set or clear the minimum LSN that background and post-snapshot cleanup must keep
@@ -1905,7 +1998,7 @@ impl Drop for Database {
         // 2. Stop background maintenance thread.
         {
             let (mu, cv) = &*self.inner.bg_wakeup;
-            let mut st = mu.lock().unwrap();
+            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
             st.stop = true;
             cv.notify_all();
         }
@@ -1935,19 +2028,30 @@ fn background_loop(inner: Arc<Inner>) {
     let (mu, cv) = &*inner.bg_wakeup;
     let mut gc_retry_delay: Option<Duration> = None;
     let mut gc_retry_at: Option<Instant> = None;
-    #[cfg(test)]
-    struct BgExitGuard<'a>(&'a Mutex<BgState>, &'a Condvar);
-    #[cfg(test)]
+    struct BgExitGuard<'a> {
+        inner: &'a Inner,
+        clean_stop: bool,
+    }
     impl Drop for BgExitGuard<'_> {
         fn drop(&mut self) {
-            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            st.busy = false;
-            st.exited = true;
-            self.1.notify_all();
+            if !self.clean_stop {
+                self.inner.epoch_poisoned.store(true, Ordering::Release);
+            }
+            let (mu, cv) = &*self.inner.bg_wakeup;
+            #[cfg_attr(not(test), allow(unused_mut, unused_variables))]
+            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                st.busy = false;
+                st.exited = true;
+            }
+            cv.notify_all();
         }
     }
-    #[cfg(test)]
-    let _exit_guard = BgExitGuard(mu, cv);
+    let mut exit_guard = BgExitGuard {
+        inner: &inner,
+        clean_stop: false,
+    };
 
     loop {
         let (should_cleanup, force_cleanup, should_gc);
@@ -1960,6 +2064,7 @@ fn background_loop(inner: Arc<Inner>) {
             }
             loop {
                 if st.stop {
+                    exit_guard.clean_stop = true;
                     return;
                 }
                 let paused = gc_paused(&st);
@@ -1992,14 +2097,14 @@ fn background_loop(inner: Arc<Inner>) {
         }
 
         if should_gc {
-            let hit_oom = {
+            let sweep = {
                 let _sweep = inner.gc_sweep_mu.lock().unwrap();
                 let (gc_committed, active_views) = inner.tracker.gc_watermark();
                 #[cfg(test)]
                 sync_point::hit(sync_point::SyncPoint::GcAfterWatermarkBeforeSweep);
-                inner.map.gc_dirty_shards(gc_committed, &active_views).1
+                inner.map.gc_dirty_shards(gc_committed, &active_views)
             };
-            if hit_oom {
+            if sweep.hit_oom {
                 let delay = match gc_retry_delay {
                     None => GC_OOM_RETRY_INITIAL,
                     Some(prev) => prev.saturating_mul(2).min(GC_OOM_RETRY_MAX),
@@ -2009,6 +2114,23 @@ fn background_loop(inner: Arc<Inner>) {
             } else {
                 gc_retry_delay = None;
                 gc_retry_at = None;
+                if sweep.more_clean_work {
+                    // Re-arm `gc_requested` before clearing `st.busy` so idle databases keep
+                    // sweeping remaining fragmented segments across bounded lock holds (and
+                    // `wait_for_background_idle` does not observe a premature idle gap), while
+                    // still honoring `stop` and `gc_paused` at the top of the loop. Under OOM,
+                    // `gc_retry_at` backoff takes precedence and dirty shards retry on timer.
+                    let stop = {
+                        let mut st = mu.lock().unwrap();
+                        if !st.stop {
+                            st.gc_requested = true;
+                        }
+                        st.stop
+                    };
+                    if !stop {
+                        thread::yield_now();
+                    }
+                }
             }
         }
 
@@ -2322,6 +2444,155 @@ mod tests {
         assert_eq!(stats.end_lsn, 1);
         assert_eq!(stats.items, 1);
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_gc_bounded_cleaner_reclaims_backlog_without_writes() {
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = temp_dir("bg_bounded_clean");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 1024,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+
+        // ~4 KiB values -> ~15 items per 64 KiB segment; 600 keys span ~40 segments (>4x the
+        // per-hold victim cap of 8).
+        let val = vec![0x4Au8; 4064];
+        for i in 0..600u32 {
+            db.put(format!("k-{i:04}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+        let segs_full = db.checked_out_segments();
+        assert!(segs_full >= 35, "expected >= 35 segments, got {segs_full}");
+
+        // Pin a view while deleting 80% of keys so all segments become fragmented once unpinned.
+        let pin = db.snapshot();
+        for i in 0..600u32 {
+            if i % 5 != 0 {
+                db.remove(format!("k-{i:04}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+
+        // Dropping the last view with NO subsequent writes or manual `collect_garbage()` calls
+        // must drive `ramdb-bg` through all bounded cleaning slices until fully compacted.
+        drop(pin);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.checked_out_segments() > 12 {
+            assert!(
+                Instant::now() < deadline,
+                "ramdb-bg did not drain bounded cleaning backlog (segs={})",
+                db.checked_out_segments()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let reader = db.reader();
+        for i in 0..600u32 {
+            let k = format!("k-{i:04}");
+            if i % 5 == 0 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_garbage_schedules_bg_continuation_on_budget_exhaustion() {
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = temp_dir("collect_gc_continue");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 1024,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        db.set_bg_gc_paused(true);
+
+        // 480 keys x 4 KiB = 30 segments. Delete 7 of every 16 keys (~56% live per segment,
+        // above the 50% foreground cap and below the 65% background cap) so all ~30 segments
+        // remain closed victims waiting for background cleaning.
+        let val = vec![0x6Bu8; 4064];
+        for i in 0..480u32 {
+            db.put(format!("c-{i:04}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+        let pin = db.snapshot();
+        for i in 0..480u32 {
+            if i % 16 < 7 {
+                db.remove(format!("c-{i:04}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+        drop(pin);
+
+        // One synchronous call prunes history and cleans only the per-hold victim cap (8),
+        // leaving >20 fragmented segments and re-arming `ramdb-bg`.
+        let _ = db.collect_garbage();
+        let segs_after_one = db.checked_out_segments();
+        assert!(
+            segs_after_one >= 24,
+            "single collect_garbage should clean only a bounded slice (after_one={segs_after_one})"
+        );
+
+        // Unpausing `ramdb-bg` with no new writes must finish the remaining backlog.
+        db.set_bg_gc_paused(false);
+        db.wait_for_background_idle();
+        let segs_final = db.checked_out_segments();
+        assert!(
+            segs_final < segs_after_one && segs_final <= 20,
+            "ramdb-bg did not finish backlog scheduled by collect_garbage (after_one={segs_after_one}, final={segs_final})"
+        );
+
+        let reader = db.reader();
+        for i in 0..480u32 {
+            let k = format!("c-{i:04}");
+            if i % 16 >= 7 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_gc_shutdown_during_backlog_exits_cleanly() {
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = temp_dir("bg_backlog_shutdown");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 2048,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        let val = vec![0x9Cu8; 4064];
+        for i in 0..1024u32 {
+            db.put(format!("s-{i:04}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+        let pin = db.snapshot();
+        for i in 0..1024u32 {
+            if i % 5 != 0 {
+                db.remove(format!("s-{i:04}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+        drop(pin);
+        // Immediately drop `db` while `ramdb-bg` has a large multi-sweep backlog.
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -210,9 +210,13 @@ impl ShardMeta {
                 .create(true)
                 .truncate(true)
                 .open(&tmp)?;
+            #[cfg(test)]
+            meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::WriteTmp)?;
             f.write_all(&raw)?;
-            f.sync_all()?;
+            sync_meta_tmp(&f)?;
         }
+        #[cfg(test)]
+        meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::Rename)?;
         fs::rename(&tmp, &final_path)?;
         sync_dir(shard_root)?;
         Ok(())
@@ -228,55 +232,61 @@ impl ShardMeta {
     }
 }
 
+#[inline]
+fn retry_eintr(mut op: impl FnMut() -> libc::c_int) -> io::Result<()> {
+    loop {
+        let rc = op();
+        if rc != -1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 /// Sync a file's data to durable storage (`fdatasync` on Linux, `F_FULLFSYNC` when `full_fsync`
-/// is true or `fsync` when false on macOS, and `fsync` on other Unix platforms).
+/// is true or `fsync` when false on macOS, and `fsync` on other Unix platforms), retrying
+/// interrupted syscalls (`EINTR`).
 pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
     let fd = file.as_raw_fd();
     #[cfg(target_os = "macos")]
     {
-        let rc = if full_fsync {
+        if full_fsync {
             // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
-            unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }
-        } else {
-            // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
-            unsafe { libc::fsync(fd) }
-        };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
+            return retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) });
         }
-        Ok(())
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
+        retry_eintr(|| unsafe { libc::fsync(fd) })
     }
     #[cfg(target_os = "linux")]
     {
         let _ = full_fsync;
         // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
-        let rc = unsafe { libc::fdatasync(fd) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fdatasync(fd) })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = full_fsync;
         // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
-        let rc = unsafe { libc::fsync(fd) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fsync(fd) })
     }
 }
 
-/// Sync a directory entry table to durable storage.
+/// Sync a metadata staging file to durable storage before renaming it into place.
+fn sync_meta_tmp(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::SyncTmp)?;
+    file.sync_all()
+}
+
+/// Sync a directory entry table to durable storage (`F_FULLFSYNC` on macOS, `fsync` elsewhere,
+/// retrying `EINTR` via `std::fs::File::sync_all`).
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    let f = File::open(dir)?;
-    // SAFETY: `f` is an open directory descriptor for the duration of this call.
-    let rc = unsafe { libc::fsync(f.as_raw_fd()) };
-    if rc == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    #[cfg(test)]
+    meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::SyncDir)?;
+    File::open(dir)?.sync_all()
 }
 
 /// Create `dir` (and any missing ancestors), syncing each newly created directory and its parent.
@@ -476,5 +486,147 @@ impl SipHasher24 {
         self.sipround();
         self.sipround();
         self.v0 ^ self.v1 ^ self.v2 ^ self.v3
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod meta_io_hook {
+    use std::io;
+    use std::sync::{Mutex, MutexGuard};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum MetaIoOp {
+        WriteTmp,
+        SyncTmp,
+        Rename,
+        SyncDir,
+    }
+
+    struct HookState {
+        recording: bool,
+        ops: Vec<MetaIoOp>,
+        fail_on: Option<MetaIoOp>,
+    }
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static STATE: Mutex<HookState> = Mutex::new(HookState {
+        recording: false,
+        ops: Vec::new(),
+        fail_on: None,
+    });
+
+    pub(crate) struct MetaIoGuard {
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl MetaIoGuard {
+        pub(crate) fn start() -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.recording = true;
+            st.ops.clear();
+            st.fail_on = None;
+            Self { _serial: serial }
+        }
+
+        pub(crate) fn clear(&self) {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).ops.clear();
+        }
+
+        pub(crate) fn set_fail_on(&self, op: Option<MetaIoOp>) {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).fail_on = op;
+        }
+
+        pub(crate) fn ops(&self) -> Vec<MetaIoOp> {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).ops.clone()
+        }
+    }
+
+    impl Drop for MetaIoGuard {
+        fn drop(&mut self) {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.recording = false;
+            st.ops.clear();
+            st.fail_on = None;
+        }
+    }
+
+    pub(crate) fn record_and_check(op: MetaIoOp) -> io::Result<()> {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.recording {
+            st.ops.push(op);
+        }
+        if st.fail_on == Some(op) {
+            return Err(io::Error::other(format!(
+                "injected SHARD_META {op:?} failure"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::meta_io_hook::{MetaIoGuard, MetaIoOp};
+    use super::*;
+
+    #[test]
+    fn save_atomic_syncs_tmp_renames_and_syncs_dir_in_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "ramdb-shard-meta-sync-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let meta = ShardMeta {
+            cluster_id: 1,
+            shard_id: 0,
+            num_shards: 2,
+            topology_gen: 1,
+            partition: PartitionConfig {
+                seed_k0: 10,
+                seed_k1: 20,
+                prefix_len: 0,
+            },
+            coordinator_epoch: 3,
+            last_writer_id: Some(7),
+        };
+
+        let guard = MetaIoGuard::start();
+        meta.save_atomic(&dir).unwrap();
+        assert_eq!(
+            guard.ops(),
+            vec![
+                MetaIoOp::WriteTmp,
+                MetaIoOp::SyncTmp,
+                MetaIoOp::Rename,
+                MetaIoOp::SyncDir,
+            ],
+            "save_atomic must write tmp, sync tmp, rename, then sync_dir"
+        );
+        assert_eq!(ShardMeta::load(&dir).unwrap(), meta);
+
+        // Injecting failure on post-rename SyncDir must propagate an error instead of returning Ok.
+        guard.clear();
+        guard.set_fail_on(Some(MetaIoOp::SyncDir));
+        let mut next = meta;
+        next.coordinator_epoch = 4;
+        let err = next
+            .save_atomic(&dir)
+            .expect_err("save_atomic must propagate post-rename sync_dir error");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            guard.ops(),
+            vec![
+                MetaIoOp::WriteTmp,
+                MetaIoOp::SyncTmp,
+                MetaIoOp::Rename,
+                MetaIoOp::SyncDir,
+            ]
+        );
+        drop(guard);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -126,6 +126,11 @@ pub struct TxStats {
     pub poisoned: bool,
     /// Last non-fatal background snapshot error observed, if any.
     pub last_snapshot_error: Option<String>,
+    /// Cumulative number of non-fatal TC redo-log GC failures since open (`0` in local mode).
+    pub tc_gc_failures: u64,
+    /// Diagnostic message from the most recent TC redo-log GC failure (cleared on the next
+    /// successful GC; always `None` in local mode).
+    pub last_tc_gc_error: Option<String>,
     /// Trailing WAL bytes truncated as a torn tail when this engine opened (`0` on clean open).
     pub torn_tail_bytes_truncated: u64,
     /// Reason a torn WAL tail was truncated on open, if [`TxStats::torn_tail_bytes_truncated`] > 0.
@@ -633,16 +638,18 @@ impl TxEngine {
 
     /// Return a point-in-time snapshot of transaction engine statistics.
     pub fn stats(&self) -> TxStats {
-        let (current_lsn, dc_confirmed_lsn, last_snapshot_error) = match self.inner.backend {
-            Backend::Local(ref local) => {
-                let lsn = local.latest_lsn();
-                (lsn, lsn, local.last_snapshot_error())
-            }
-            Backend::Sharded(ref sharded) => {
-                let (cur, dc) = sharded.lsns();
-                (cur, dc, None)
-            }
-        };
+        let (current_lsn, dc_confirmed_lsn, last_snapshot_error, tc_gc_failures, last_tc_gc_error) =
+            match self.inner.backend {
+                Backend::Local(ref local) => {
+                    let lsn = local.latest_lsn();
+                    (lsn, lsn, local.last_snapshot_error(), 0, None)
+                }
+                Backend::Sharded(ref sharded) => {
+                    let (cur, dc) = sharded.lsns();
+                    let (gc_failures, gc_err) = sharded.tc_gc_status();
+                    (cur, dc, None, gc_failures, gc_err)
+                }
+            };
         let poisoned = self.inner.poisoned.load(Ordering::Acquire);
         TxStats {
             current_lsn,
@@ -653,6 +660,8 @@ impl TxEngine {
             batches_committed: self.inner.batches_committed.load(Ordering::Relaxed),
             poisoned,
             last_snapshot_error,
+            tc_gc_failures,
+            last_tc_gc_error,
             torn_tail_bytes_truncated: self.inner.torn_tail_bytes_truncated,
             torn_tail_reason: self.inner.torn_tail_reason,
         }
@@ -728,7 +737,9 @@ impl Tx {
     /// Zero-copy read of `key` via callback `f` (observing prior writes in this transaction).
     ///
     /// In local mode, `f` runs while holding a shard read lock for keys not in the local write
-    /// set; `f` must remain short and must not re-enter the engine.
+    /// set; `f` must remain short and must not call back into the same engine (including
+    /// read-only calls through another handle or transaction), because a nested read can
+    /// deadlock once a writer queues on the shard.
     pub fn get_with<R>(&mut self, key: &[u8], f: impl FnOnce(Option<&[u8]>) -> R) -> Result<R> {
         if self.poisoned {
             return Err(TxError::TxPoisoned);
@@ -1139,6 +1150,188 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharded_batch_deferral_preserves_fifo_order_and_commits_every_acked_tx() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use ramdb_shard::{ClusterConfig, PartitionConfig, ShardMeta, ShardServer, init_shard};
+
+        // Serialize against `tc_log::tests` fault-injection tests because `tc_fault` is
+        // process-global within the `ramdb-tx` unit test binary.
+        let _tc_io_lock = tc_log::tc_fault::io_test_lock();
+
+        let root = temp_unit_dir("sharded-deferral");
+        let shard_dir = root.join("shard-0");
+        let tc_dir = root.join("tc-wal");
+        let db_cfg = Config {
+            lock_shards: 16,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let part = PartitionConfig {
+            seed_k0: 1,
+            seed_k1: 2,
+            prefix_len: 0,
+        };
+        init_shard(
+            &shard_dir,
+            ShardMeta {
+                cluster_id: 98,
+                shard_id: 0,
+                num_shards: 1,
+                topology_gen: 1,
+                partition: part,
+                coordinator_epoch: 0,
+                last_writer_id: None,
+            },
+            db_cfg.clone(),
+        )
+        .unwrap();
+        let srv = ShardServer::start(
+            &shard_dir,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            db_cfg,
+            16,
+        )
+        .unwrap();
+        let cluster_cfg = ClusterConfig {
+            cluster_id: 98,
+            topology_gen: 1,
+            partition: part,
+            endpoints: vec![srv.local_addr()],
+            connect_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(10),
+        };
+        let mut scfg = ShardedTxConfig::new(cluster_cfg.clone());
+        scfg.full_fsync = false;
+        let engine = TxEngine::open_sharded(&tc_dir, scfg.clone(), TxConfig::default()).unwrap();
+
+        // Cap per-batch frame bytes to 256 B on this backend instance: each tx writes a 128 B
+        // value (~142 B encoded + 14 B header = 156 B), so 1 tx fits per batch while any 2nd tx
+        // (~298 B > 256 B) MUST defer.
+        if let Backend::Sharded(ref sharded) = engine.inner.backend {
+            sharded.set_test_max_batch_frame_bytes(256);
+        } else {
+            unreachable!();
+        }
+
+        // Hold `leader_active` so followers f1, f2, f3 deterministically enqueue in strict FIFO
+        // order before the leader batch starts draining `q.pending`.
+        {
+            let mut q = engine.inner.commit_mu.lock().unwrap();
+            q.leader_active = true;
+        }
+
+        let (done_tx, done_rx) = mpsc::channel::<(usize, Result<u64>)>();
+        let mut follower_handles = Vec::new();
+        for idx in 1..=3usize {
+            let eng = engine.clone();
+            let tx_ch = done_tx.clone();
+            follower_handles.push(thread::spawn(move || {
+                let mut tx = eng.begin().unwrap();
+                let k = format!("defer-k-{idx}");
+                let v = vec![(0xA0 + idx) as u8; 128];
+                tx.put(k.as_bytes(), &v).unwrap();
+                let res = tx.commit();
+                let _ = tx_ch.send((idx, res));
+            }));
+            // Wait until this follower is sitting in `q.pending` before spawning the next,
+            // guaranteeing FIFO arrival order [f1, f2, f3].
+            let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let pending = engine.inner.commit_mu.lock().unwrap().pending.len();
+                if pending >= idx {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < wait_deadline,
+                    "timed out waiting for follower {idx} to enqueue"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        // Execute leader `l0` directly through `run_as_leader`, which drains [f1, f2, f3],
+        // commits `l0`, defers [f1, f2, f3], and promotes them in FIFO order across 4 batches.
+        let l0_key = b"defer-k-0".to_vec();
+        let l0_hash = engine.inner.hash_key(&l0_key);
+        let l0_req = PendingCommit {
+            read_ts: 0,
+            read_hashes: Vec::new(),
+            write_hashes: vec![l0_hash],
+            writes: vec![(l0_key, Some(vec![0xA0u8; 128]))],
+            reply: None,
+        };
+        let l0_lsn = engine
+            .inner
+            .run_as_leader(l0_req)
+            .expect("leader l0 must commit");
+        assert_eq!(l0_lsn, 1);
+
+        // Collect all 3 follower completions with a bounded timeout so a stranded follower
+        // fails fast instead of hanging the test suite.
+        let mut lsns = [0u64; 4];
+        lsns[0] = l0_lsn;
+        for _ in 0..3 {
+            let (idx, res) = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("deferred follower timed out (stranded without promotion or reply)");
+            lsns[idx] = res.unwrap_or_else(|e| panic!("follower {idx} failed: {e:?}"));
+        }
+        for h in follower_handles {
+            h.join().unwrap();
+        }
+
+        // Strict FIFO batch-by-batch deferral: l0=1, f1=2, f2=3, f3=4.
+        assert_eq!(
+            lsns,
+            [1, 2, 3, 4],
+            "expected strict FIFO deferral across 4 batches, got {lsns:?}"
+        );
+        let st = engine.stats();
+        assert_eq!(st.tx_committed, 4);
+        assert_eq!(
+            st.batches_committed, 4,
+            "expected 4 separate batches due to deferral, got {}",
+            st.batches_committed
+        );
+
+        // Verify all 4 acked values both before close and after reopening the sharded engine.
+        {
+            let mut ro = engine.begin().unwrap();
+            for idx in 0..4usize {
+                let k = format!("defer-k-{idx}");
+                let got = ro
+                    .get(k.as_bytes())
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("acked key {k} missing before reopen"));
+                assert_eq!(got, vec![(0xA0 + idx) as u8; 128]);
+            }
+            ro.commit().unwrap();
+        }
+        drop(engine);
+
+        let reopened = TxEngine::open_sharded(&tc_dir, scfg, TxConfig::default()).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 4);
+        {
+            let mut ro = reopened.begin().unwrap();
+            for idx in 0..4usize {
+                let k = format!("defer-k-{idx}");
+                let got = ro
+                    .get(k.as_bytes())
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("acked key {k} missing after reopen"));
+                assert_eq!(got, vec![(0xA0 + idx) as u8; 128]);
+            }
+            ro.commit().unwrap();
+        }
+        drop(reopened);
+        srv.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

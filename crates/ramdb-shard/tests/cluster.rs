@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -947,9 +947,27 @@ fn tainted_coordinator_rejects_second_commit_after_partial_failure() {
         1
     );
 
-    // Block 1: shard 0 gets a valid write (commits LSN 2), while shard 1 receives an oversized
-    // value (> default 64 KiB max_item_bytes) and rejects with ErrorCode::Invalid (a protocol
-    // error, NOT a transport error, so neither TCP stream is broken).
+    // Fence shard 1 with a higher coordinator_epoch directly so Block 1 commits on shard 0
+    // (LSN 2) while shard 1 rejects with ErrorCode::Fenced (a post-dispatch protocol error,
+    // NOT a transport error, leaving TCP streams intact).
+    {
+        let mut s1 = TcpStream::connect(srvs[1].local_addr()).unwrap();
+        let fence_req = Request::Hello {
+            cluster_id: CLUSTER_ID,
+            shard_id: 1,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: coord.coordinator_epoch() + 1,
+            coordinator_id: 777,
+        };
+        write_request(&mut s1, &fence_req).unwrap();
+        assert!(matches!(
+            read_response(&mut s1).unwrap(),
+            Response::HelloOk(_)
+        ));
+    }
+
     let err = coord
         .commit_block(
             &[
@@ -959,15 +977,15 @@ fn tainted_coordinator_rejects_second_commit_after_partial_failure() {
                 },
                 WriteOp::Put {
                     key: key_s1.clone(),
-                    value: vec![b'x'; 70 * 1024],
+                    value: b"v2_s1".to_vec(),
                 },
             ],
             false,
         )
         .unwrap_err();
     assert!(
-        err.to_string().contains("Invalid"),
-        "expected shard 1 Invalid error, got: {err}"
+        err.to_string().contains("Fenced"),
+        "expected shard 1 Fenced error, got: {err}"
     );
 
     // A second commit_block on the same coordinator MUST fail immediately because it is tainted,
@@ -1854,19 +1872,23 @@ fn coordinator_chunks_large_get_multi_at_and_encode_invalid_input_does_not_poiso
     assert_eq!(vals[1], None);
     assert_eq!(vals[MAX_GET_AT_KEYS].as_deref(), Some(b"found".as_slice()));
 
-    // 2. Oversized ApplyBlock fails encode-side validation with InvalidInput without tainting
+    // 2. Oversized aggregate ApplyBlock (many individually valid items summing past
+    //    MAX_FRAME_BYTES) fails pre-dispatch validation with InvalidInput without tainting
     //    or poisoning the Coordinator writer session.
-    let oversized_val = vec![0xAAu8; MAX_FRAME_BYTES];
-    let err = coord
-        .commit_block(
-            &[WriteOp::Put {
-                key: b"too-big".to_vec(),
-                value: oversized_val,
-            }],
-            false,
-        )
-        .unwrap_err();
+    let max_val_len = coord.max_item_bytes() - 24 - b"too-big".len();
+    let ops_to_exceed = (MAX_FRAME_BYTES / max_val_len) + 2;
+    let big_batch: Vec<WriteOp> = (0..ops_to_exceed)
+        .map(|_| WriteOp::Put {
+            key: b"too-big".to_vec(),
+            value: vec![0xAAu8; max_val_len],
+        })
+        .collect();
+    let err = coord.commit_block(&big_batch, false).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("MAX_FRAME_BYTES"),
+        "expected aggregate MAX_FRAME_BYTES error, got: {err}"
+    );
 
     // Subsequent valid commit_block on the exact same Coordinator must still succeed.
     assert_eq!(
@@ -1986,4 +2008,376 @@ fn short_idle_read_timeout_does_not_cut_off_slow_response_reader() {
         }
         other => panic!("expected GetAtOk, got {other:?}"),
     }
+}
+
+fn find_key_for_shard(target_sid: u32, num_shards: u32, part: PartitionConfig) -> Vec<u8> {
+    for i in 0u64..100_000 {
+        let k = format!("k-{i}").into_bytes();
+        if part.shard_for(&k, num_shards) == target_sid {
+            return k;
+        }
+    }
+    panic!("failed to find key for shard {target_sid}");
+}
+
+#[test]
+fn coordinator_prevalidates_empty_keys_and_min_max_item_bytes_without_partial_commit() {
+    let dir = TempDir::new("prevalidate-item-size");
+    let mut cfg0 = db_cfg();
+    cfg0.max_item_bytes = 64 * 1024;
+    let mut cfg1 = db_cfg();
+    cfg1.max_item_bytes = 1024; // Tighter limit on shard 1.
+
+    let d0 = dir.path().join("s0");
+    let d1 = dir.path().join("s1");
+    init_shard(
+        &d0,
+        ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+            last_writer_id: None,
+        },
+        cfg0.clone(),
+    )
+    .unwrap();
+    init_shard(
+        &d1,
+        ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 1,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+            last_writer_id: None,
+        },
+        cfg1.clone(),
+    )
+    .unwrap();
+
+    let s0 = ShardServer::start(&d0, "127.0.0.1:0".parse().unwrap(), cfg0, 16).unwrap();
+    let s1 = ShardServer::start(&d1, "127.0.0.1:0".parse().unwrap(), cfg1, 16).unwrap();
+    let srvs = [s0, s1];
+
+    let mut coord = Coordinator::connect_and_recover(cluster_cfg(&srvs, 0, PART)).unwrap();
+    assert_eq!(coord.max_item_bytes(), 1024);
+
+    let key_s0 = find_key_for_shard(0, 2, PART);
+    let key_s1 = find_key_for_shard(1, 2, PART);
+
+    // 1. Oversized item for shard 1 (> min 1024 B) is refused before tainting or dispatching
+    //    to shard 0.
+    let bad_oversized = [
+        WriteOp::Put {
+            key: key_s0.clone(),
+            value: b"valid-s0".to_vec(),
+        },
+        WriteOp::Put {
+            key: key_s1.clone(),
+            value: vec![0xBBu8; 2000],
+        },
+    ];
+    assert_eq!(
+        coord.validate_block(&bad_oversized).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        coord
+            .commit_block(&bad_oversized, false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // 2. Empty key (Put and Remove) is also refused locally without tainting.
+    let bad_empty_put = [
+        WriteOp::Put {
+            key: key_s0.clone(),
+            value: b"valid-s0".to_vec(),
+        },
+        WriteOp::Put {
+            key: Vec::new(),
+            value: b"v".to_vec(),
+        },
+    ];
+    assert_eq!(
+        coord
+            .commit_block(&bad_empty_put, false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let bad_empty_remove = [WriteOp::Remove { key: Vec::new() }];
+    assert_eq!(
+        coord
+            .commit_block(&bad_empty_remove, false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Coordinator stayed healthy and neither shard advanced past LSN 0.
+    assert_eq!(coord.confirmed_lsn(), 0);
+    let good = [
+        WriteOp::Put {
+            key: key_s0.clone(),
+            value: b"ok-s0".to_vec(),
+        },
+        WriteOp::Put {
+            key: key_s1.clone(),
+            value: b"ok-s1".to_vec(),
+        },
+    ];
+    coord.validate_block(&good).unwrap();
+    assert_eq!(coord.commit_block(&good, false).unwrap(), 1);
+    assert_eq!(
+        coord.get_multi_at(1, &[key_s0, key_s1]).unwrap(),
+        vec![Some(b"ok-s0".to_vec()), Some(b"ok-s1".to_vec())]
+    );
+}
+
+#[test]
+fn poisoned_read_connection_prevents_partial_commit_on_healthy_peer() {
+    // Shard 0 is a mock that stalls on GetAt (timing out and poisoning conn[0]);
+    // Shard 1 is a real healthy ShardServer. After GetAt times out, commit_block MUST fail
+    // fast with BrokenPipe without committing to shard 1.
+    let dir = TempDir::new("poisoned-read-no-partial-commit");
+    let d1 = dir.path().join("s1");
+    init_shard(
+        &d1,
+        ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 1,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+            last_writer_id: None,
+        },
+        db_cfg(),
+    )
+    .unwrap();
+    let real_s1 = ShardServer::start(&d1, "127.0.0.1:0".parse().unwrap(), db_cfg(), 16).unwrap();
+
+    let listener0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr0 = listener0.local_addr().unwrap();
+    let stop0 = Arc::new(AtomicBool::new(false));
+    let stop0_c = Arc::clone(&stop0);
+    let mock0 = thread::spawn(move || {
+        let (stream, _) = listener0.accept().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut w = BufWriter::new(stream);
+        let meta = ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 2,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+            last_writer_id: None,
+        };
+        let mut epoch = 0u64;
+        while let Ok(Some(req)) = read_request(&mut r) {
+            let resp = match req {
+                Request::Probe => Response::ProbeOk(ShardStatus {
+                    meta: ShardMeta {
+                        coordinator_epoch: epoch,
+                        ..meta
+                    },
+                    current_lsn: 0,
+                    oldest_recoverable_lsn: 0,
+                    max_snapshot_end_lsn: 0,
+                    max_item_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES as u32,
+                }),
+                Request::Hello {
+                    coordinator_epoch, ..
+                } => {
+                    epoch = coordinator_epoch;
+                    Response::HelloOk(ShardStatus {
+                        meta: ShardMeta {
+                            coordinator_epoch: epoch,
+                            ..meta
+                        },
+                        current_lsn: 0,
+                        oldest_recoverable_lsn: 0,
+                        max_snapshot_end_lsn: 0,
+                        max_item_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES as u32,
+                    })
+                }
+                Request::GetAt { .. } => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while std::time::Instant::now() < deadline && !stop0_c.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Response::GetAtOk { values: vec![None] }
+                }
+                _ => Response::Err {
+                    code: ErrorCode::Invalid,
+                    message: "unexpected".into(),
+                },
+            };
+            if write_response(&mut w, &resp).is_err() || stop0_c.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    });
+
+    let cfg = ClusterConfig {
+        cluster_id: CLUSTER_ID,
+        topology_gen: 0,
+        partition: PART,
+        endpoints: vec![addr0, real_s1.local_addr()],
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(1),
+    };
+    let mut coord = Coordinator::connect_and_recover(cfg).unwrap();
+
+    let key_s0 = find_key_for_shard(0, 2, PART);
+    let key_s1 = find_key_for_shard(1, 2, PART);
+
+    // Trigger read timeout on shard 0, poisoning conn[0].
+    let err = coord
+        .get_multi_at(0, std::slice::from_ref(&key_s0))
+        .unwrap_err();
+    assert!(err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::TimedOut);
+
+    // Subsequent commit_block must refuse locally before touching healthy shard 1.
+    let err2 = coord
+        .commit_block(
+            &[
+                WriteOp::Put {
+                    key: key_s0,
+                    value: b"a".to_vec(),
+                },
+                WriteOp::Put {
+                    key: key_s1,
+                    value: b"b".to_vec(),
+                },
+            ],
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+
+    // Verify shard 1 stayed at LSN 0 (no partial commit).
+    let mut probe_stream = TcpStream::connect(real_s1.local_addr()).unwrap();
+    write_request(&mut probe_stream, &Request::Probe).unwrap();
+    match read_response(&mut probe_stream).unwrap() {
+        Response::ProbeOk(st) => assert_eq!(st.current_lsn, 0),
+        other => panic!("expected ProbeOk, got {other:?}"),
+    }
+
+    stop0.store(true, Ordering::Relaxed);
+    drop(coord);
+    mock0.join().unwrap();
+}
+
+#[test]
+fn wire_protocol_mismatch_rejected_without_mutating_shard_meta_and_by_read_pool() {
+    use ramdb_shard::proto::WIRE_PROTOCOL_VERSION;
+
+    // 1. Live ShardServer rejects a Hello carrying an unknown wire protocol version before
+    //    persisting a new coordinator_epoch.
+    let dir = TempDir::new("wire-version-live");
+    let d0 = dir.path().join("s0");
+    init_shard(
+        &d0,
+        ShardMeta {
+            cluster_id: CLUSTER_ID,
+            shard_id: 0,
+            num_shards: 1,
+            topology_gen: 0,
+            partition: PART,
+            coordinator_epoch: 0,
+            last_writer_id: None,
+        },
+        db_cfg(),
+    )
+    .unwrap();
+    let srv = ShardServer::start(&d0, "127.0.0.1:0".parse().unwrap(), db_cfg(), 16).unwrap();
+
+    let hello = Request::Hello {
+        cluster_id: CLUSTER_ID,
+        shard_id: 0,
+        num_shards: 1,
+        topology_gen: 0,
+        partition: PART,
+        coordinator_epoch: 42,
+        coordinator_id: 9,
+    };
+    let mut wire = Vec::new();
+    write_request(&mut wire, &hello).unwrap();
+    wire[5] = WIRE_PROTOCOL_VERSION.wrapping_add(1);
+
+    {
+        let mut s = TcpStream::connect(srv.local_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(&wire).unwrap();
+        s.flush().unwrap();
+        // Server closes the connection on decode InvalidData (or returns Err) without mutating epoch.
+        let _ = read_response(&mut s);
+    }
+
+    // Probe confirms coordinator_epoch stayed 0 on disk and in memory.
+    let mut probe = TcpStream::connect(srv.local_addr()).unwrap();
+    write_request(&mut probe, &Request::Probe).unwrap();
+    match read_response(&mut probe).unwrap() {
+        Response::ProbeOk(st) => assert_eq!(st.meta.coordinator_epoch, 0),
+        other => panic!("expected ProbeOk, got {other:?}"),
+    }
+    assert_eq!(ShardMeta::load(&d0).unwrap().coordinator_epoch, 0);
+
+    // 2. ShardReadPool rejects a server replying to Probe with a mismatched wire version byte.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_addr = listener.local_addr().unwrap();
+    let mock = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        let st = ShardStatus {
+            meta: ShardMeta {
+                cluster_id: CLUSTER_ID,
+                shard_id: 0,
+                num_shards: 1,
+                topology_gen: 0,
+                partition: PART,
+                coordinator_epoch: 1,
+                last_writer_id: None,
+            },
+            current_lsn: 0,
+            oldest_recoverable_lsn: 0,
+            max_snapshot_end_lsn: 0,
+            max_item_bytes: ramdb::DEFAULT_MAX_ITEM_BYTES as u32,
+        };
+        let mut resp = Vec::new();
+        write_response(&mut resp, &Response::ProbeOk(st)).unwrap();
+        resp[5] = WIRE_PROTOCOL_VERSION.wrapping_add(1);
+        let _ = stream.write_all(&resp);
+        let _ = stream.flush();
+    });
+    let pool_cfg = ClusterConfig {
+        cluster_id: CLUSTER_ID,
+        topology_gen: 0,
+        partition: PART,
+        endpoints: vec![bad_addr],
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+    };
+    let pool = ShardReadPool::new(pool_cfg, 2).unwrap();
+    let err = pool.get_multi_at(0, &[b"k".as_slice()]).unwrap_err();
+    match err {
+        ReadAtError::Io(e) => {
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                e.to_string()
+                    .contains("unsupported shard wire protocol version"),
+                "unexpected error: {e}"
+            );
+        }
+        other => panic!("expected ReadAtError::Io, got {other:?}"),
+    }
+    mock.join().unwrap();
 }

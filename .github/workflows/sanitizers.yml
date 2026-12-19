@@ -102,3 +102,4 @@ jobs:
           cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb --test integration
           cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb-shard --lib --tests
           cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb-tx --lib --tests
+          cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p ramdb-tools --test tc_crash

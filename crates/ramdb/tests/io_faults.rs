@@ -403,11 +403,15 @@ fn background_cleanup_updates_oldest_recoverable_lsn_and_expired_lsn_returns_not
     assert!(!dir.path().join("0.log").exists());
     drop(db);
 
-    // Requesting expired LSN 1 must return `Error::NotFound` (not `Error::Corruption`),
+    // Requesting expired LSN 1 must return `Error::LsnNotRecoverable` (not `Error::Corruption`),
     // while LSN 2 (the snapshot floor) still opens cleanly.
     assert!(matches!(
         Database::open_at_lsn(dir.path(), 1, cfg.clone()),
-        Err(Error::NotFound)
+        Err(Error::LsnNotRecoverable {
+            requested: 1,
+            oldest: 2,
+            latest: None,
+        })
     ));
     let ro = Database::open_at_lsn(dir.path(), 2, cfg).unwrap();
     assert_eq!(ro.loaded_lsn(), 2);

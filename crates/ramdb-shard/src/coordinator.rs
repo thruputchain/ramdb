@@ -228,6 +228,7 @@ pub struct Coordinator {
     conns: Vec<ShardConn>,
     coordinator_epoch: u64,
     confirmed_lsn: Arc<AtomicU64>,
+    max_item_bytes: usize,
     tainted: bool,
 }
 
@@ -432,13 +433,30 @@ impl Coordinator {
             res?;
         }
 
+        let max_item_bytes = statuses
+            .iter()
+            .map(|s| s.max_item_bytes as usize)
+            .min()
+            .unwrap_or(ramdb::DEFAULT_MAX_ITEM_BYTES);
+
         Ok(Self {
             cfg,
             conns,
             coordinator_epoch: new_epoch,
             confirmed_lsn: Arc::new(AtomicU64::new(common_lsn)),
+            max_item_bytes,
             tainted: false,
         })
+    }
+
+    /// Cluster-wide maximum logical item size (`min(shard.max_item_bytes)` observed in `HelloOk`).
+    ///
+    /// [`Coordinator::validate_block`] and [`Coordinator::commit_block`] enforce this ceiling
+    /// across all shards before dispatching any RPC so a single shard's limit cannot cause a
+    /// partial commit. When raising or lowering `Config::max_item_bytes` across a cluster, ensure
+    /// every shard supports all outstanding logged blocks before replay.
+    pub fn max_item_bytes(&self) -> usize {
+        self.max_item_bytes
     }
 
     /// Cluster-wide confirmed exclusive LSN (safe upper bound for `get_multi_at`).
@@ -457,34 +475,42 @@ impl Coordinator {
         self.coordinator_epoch
     }
 
-    /// Commit one deterministic block across all `N` shards in parallel (1 RTT + 1 fsync, no 2PC).
+    /// Validate and partition `ops` against empty keys, [`Coordinator::max_item_bytes`],
+    /// `MAX_APPLY_OPS`, and `MAX_FRAME_BYTES` without sending any RPC or tainting the coordinator.
     ///
-    /// Precondition: the caller has already durably persisted this block's deterministic replay
-    /// input in the consensus/block log before invoking `commit_block`.
-    ///
-    /// On any error (including a lost `ApplyOk`), the commit outcome is uncertain and the
-    /// caller MUST drop this coordinator and run [`Coordinator::connect_and_recover`] to
-    /// reconcile heights before attempting another block.
-    pub fn commit_block(&mut self, ops: &[WriteOp], force_snapshot: bool) -> io::Result<u64> {
-        if self.tainted {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "coordinator tainted after failed commit_block; drop and run connect_and_recover",
-            ));
-        }
-        let num_shards = self.conns.len() as u32;
-        let expected_lsn = self.confirmed_lsn.load(Ordering::Relaxed);
-        let target_lsn = expected_lsn
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("LSN overflow"))?;
+    /// Call this **before** appending a block to your durable consensus/block log so an invalid
+    /// block is never logged and later replayed in a loop.
+    pub fn validate_block(&self, ops: &[WriteOp]) -> io::Result<()> {
+        let _ = self.prepare_block_ops(ops)?;
+        Ok(())
+    }
 
-        let mut per_shard: Vec<Vec<&WriteOp>> = vec![Vec::new(); self.conns.len()];
+    fn prepare_block_ops<'a>(&self, ops: &'a [WriteOp]) -> io::Result<Vec<Vec<&'a WriteOp>>> {
+        let num_shards = self.conns.len() as u32;
+        let mut per_shard: Vec<Vec<&'a WriteOp>> = vec![Vec::new(); self.conns.len()];
         let mut per_shard_bytes: Vec<usize> = vec![APPLY_BLOCK_HEADER_BYTES; self.conns.len()];
         for op in ops {
             let (k, val_len) = match op {
                 WriteOp::Put { key, value } => (key.as_slice(), Some(value.len())),
                 WriteOp::Remove { key } => (key.as_slice(), None),
             };
+            if k.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ApplyBlock key must be non-empty",
+                ));
+            }
+            if !ramdb::format::item_fits(k.len(), val_len.unwrap_or(0), self.max_item_bytes) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ApplyBlock item exceeds cluster max_item_bytes (key_len={}, val_len={}, max_item_bytes={})",
+                        k.len(),
+                        val_len.unwrap_or(0),
+                        self.max_item_bytes
+                    ),
+                ));
+            }
             let sid = self.cfg.partition.shard_for(k, num_shards) as usize;
             per_shard[sid].push(op);
             if per_shard[sid].len() > MAX_APPLY_OPS {
@@ -507,6 +533,34 @@ impl Coordinator {
             }
             per_shard_bytes[sid] = next_bytes;
         }
+        Ok(per_shard)
+    }
+
+    /// Commit one deterministic block across all `N` shards in parallel (1 RTT + 1 fsync, no 2PC).
+    ///
+    /// Precondition: the caller has already validated the block (via [`Coordinator::validate_block`])
+    /// and durably persisted its deterministic replay input in the consensus/block log before
+    /// invoking `commit_block`.
+    ///
+    /// Local pre-dispatch validation errors (`io::ErrorKind::InvalidInput` for empty keys,
+    /// items exceeding [`Coordinator::max_item_bytes`], or per-shard frame/op caps) are rejected
+    /// before touching any socket and do **not** taint the coordinator. On any post-dispatch error
+    /// (including a lost `ApplyOk`), the commit outcome is uncertain, the coordinator is tainted,
+    /// and the caller MUST drop this coordinator and run [`Coordinator::connect_and_recover`] to
+    /// reconcile heights before attempting another block.
+    pub fn commit_block(&mut self, ops: &[WriteOp], force_snapshot: bool) -> io::Result<u64> {
+        if self.tainted || self.conns.iter().any(|c| c.poisoned) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "coordinator tainted or connection poisoned; drop and run connect_and_recover",
+            ));
+        }
+        let expected_lsn = self.confirmed_lsn.load(Ordering::Relaxed);
+        let target_lsn = expected_lsn
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("LSN overflow"))?;
+
+        let per_shard = self.prepare_block_ops(ops)?;
 
         // Mark tainted before dispatching ApplyBlock; clear only once all N shards confirm
         // `target_lsn` so a partial failure can never lead to a second divergent commit.
@@ -549,6 +603,12 @@ impl Coordinator {
     /// automatically chunked within `MAX_GET_AT_KEYS` and `MAX_FRAME_BYTES`, and bisected
     /// if a response exceeds `MAX_FRAME_BYTES`.
     pub fn get_multi_at(&mut self, lsn: u64, keys: &[Vec<u8>]) -> io::Result<Vec<Option<Vec<u8>>>> {
+        if self.tainted || self.conns.iter().any(|c| c.poisoned) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "coordinator tainted or connection poisoned; drop and run connect_and_recover",
+            ));
+        }
         let confirmed = self.confirmed_lsn.load(Ordering::Acquire);
         if lsn > confirmed {
             return Err(io::Error::new(

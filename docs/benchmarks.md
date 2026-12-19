@@ -264,12 +264,12 @@ cargo run --release -p ramdb-tools --bin churn -- /tmp/ramdb-churn 16384 200
 cargo run --release -p ramdb-tools --bin hotread -- /tmp/ramdb-hotread 2
 
 # shard_bench: NEW_DIR SHARDS TOTAL_KEYS BATCH_OPS ROUNDS VAL_BYTES [RESHARD_TO]
-cargo build --release -p ramdb-shard --bins
-cargo run --release -p ramdb-shard --bin shard_bench -- /tmp/ramdb-shard-bench 4 200000 20000 30 128 8
+cargo build --release -p ramdb-shard --bin shardd
+cargo run --release -p ramdb-tools --bin shard_bench -- /tmp/ramdb-shard-bench 4 200000 20000 30 128 8
 
 # tx_bench: --mode local|sharded [--shards N] [--async-epochs N] [--threads N] [--secs N] [--dir NEW_DIR]
-cargo run --release -p ramdb-tx --bin tx_bench -- --mode local --threads 32 --secs 5
-cargo run --release -p ramdb-tx --bin tx_bench -- --mode sharded --shards 4 --async-epochs 64 --threads 32 --secs 5
+cargo run --release -p ramdb-tools --bin tx_bench -- --mode local --threads 32 --secs 5
+cargo run --release -p ramdb-tools --bin tx_bench -- --mode sharded --shards 4 --async-epochs 64 --threads 32 --secs 5
 ```
 
 To place a disk on the [performance model](#storage-and-the-performance-model), run `storage_probe` on it. To compare mounts, run `qualify` (64 workers, `WA=16384`), `churn` (200 rounds) and `tx_bench` (local, 4-shard sync and async, `--dir` on the mount) on each mount, and follow the [noise](#noise) rules.

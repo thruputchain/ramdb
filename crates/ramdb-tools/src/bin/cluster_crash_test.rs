@@ -199,7 +199,7 @@ fn main() {
     let shardd_bin = exe.parent().unwrap().join("shardd");
     assert!(
         shardd_bin.is_file(),
-        "shardd binary not found at {}; build --bins first",
+        "shardd binary not found at {}; run `cargo build --release -p ramdb-shard --bin shardd` first",
         shardd_bin.display()
     );
 
@@ -247,6 +247,7 @@ fn main() {
     let mut attempted_lsn = 0u64;
     let mut kill_events = 0usize;
     let mut mid_flight_aborts = 0usize;
+    let mut observed_skew_rollbacks = 0usize;
 
     for cycle in 0..cycles {
         let cluster_cfg = ClusterConfig {
@@ -257,8 +258,15 @@ fn main() {
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(10),
         };
-        let mut coord =
-            Coordinator::connect_and_recover(cluster_cfg).expect("connect_and_recover failed");
+        let mut coord = Coordinator::connect_and_recover_with_check(cluster_cfg, |statuses| {
+            let min_lsn = statuses.iter().map(|s| s.current_lsn).min().unwrap_or(0);
+            let max_lsn = statuses.iter().map(|s| s.current_lsn).max().unwrap_or(0);
+            if max_lsn > min_lsn {
+                observed_skew_rollbacks += 1;
+            }
+            Ok(())
+        })
+        .expect("connect_and_recover failed");
         let recovered_lsn = coord.confirmed_lsn();
         assert!(
             recovered_lsn >= acked_lsn,
@@ -511,10 +519,10 @@ fn main() {
 
     assert!(
         mid_flight_aborts > 0,
-        "expected at least one mid-flight SIGKILL abort to exercise partial-commit rollback"
+        "expected at least one mid-flight SIGKILL commit failure"
     );
     println!(
-        "cluster_crash_test PASSED: cycles={cycles} sigkills={kill_events} mid_flight_aborts={mid_flight_aborts} reader_audits={} reshard=4->8@{} final_lsn={} items={} elapsed={:.2}s",
+        "cluster_crash_test PASSED: cycles={cycles} sigkills={kill_events} mid_flight_aborts={mid_flight_aborts} skew_rollbacks={observed_skew_rollbacks} reader_audits={} reshard=4->8@{} final_lsn={} items={} elapsed={:.2}s",
         reader_checks.load(Ordering::Relaxed),
         final_gen0_lsn,
         final_lsn,

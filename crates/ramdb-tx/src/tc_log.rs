@@ -1304,7 +1304,7 @@ impl TcLog {
 
 // Mirrors `ramdb::os::fault`; test-only modules cannot be shared across crates without a feature flag.
 #[cfg(test)]
-mod tc_fault {
+pub(crate) mod tc_fault {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
@@ -1364,7 +1364,7 @@ mod tc_fault {
         }
     }
 
-    pub(super) fn io_test_lock() -> MutexGuard<'static, ()> {
+    pub(crate) fn io_test_lock() -> MutexGuard<'static, ()> {
         TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -2319,5 +2319,49 @@ mod tests {
             );
             assert_eq!(fs::read(dir.0.join("0.tlog")).unwrap(), v1_hdr);
         }
+    }
+
+    #[test]
+    fn append_epoch_fsyncs_data_before_advancing_lsn() {
+        let guard = FaultGuard::disarmed();
+        let dir = TempDirGuard(temp_log_dir("append-epoch-fsync-guard"));
+        let cfg = test_cluster_cfg();
+        // Large segment threshold ensures `append_epoch` does NOT roll a segment, so the ONLY
+        // `SyncFile` call in `append_epoch` is the epoch durability `sync_file_data` call.
+        let mut log = TcLog::open(&dir.0, &cfg, 64 * 1024 * 1024, false).unwrap();
+        log.finalize_after_fence().unwrap();
+        assert_eq!(log.current_lsn(), 0);
+
+        let ops = vec![ShardWriteOp::Put {
+            key: b"durability-key".to_vec(),
+            value: b"durability-val".to_vec(),
+        }];
+
+        // Arm fault on op #1 (skip op #0 = Write, fail op #1 = SyncFile).
+        guard.set(Some(FailNth {
+            skip: 1,
+            kind: io::ErrorKind::Other,
+            partial_write_bytes: None,
+            persistent: false,
+        }));
+        let err = log
+            .append_epoch(1, &ops)
+            .expect_err("append_epoch must fail when data fsync fails");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            guard.fired_count(),
+            1,
+            "expected append_epoch to invoke SyncFile after Write"
+        );
+        assert_eq!(
+            guard.first_fired_op(),
+            Some(TcFaultOp::SyncFile),
+            "op #1 in non-rolling append_epoch must be SyncFile"
+        );
+        assert_eq!(
+            log.current_lsn(),
+            0,
+            "in-memory current_lsn must not advance when data fsync fails"
+        );
     }
 }

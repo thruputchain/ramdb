@@ -137,7 +137,7 @@ jobs:
         run: |
           rm -rf "${RUNNER_TEMP}/ramdb-crash" "${RUNNER_TEMP}/ramdb-cluster-crash" "${RUNNER_TEMP}/ramdb-tc-crash"
           cargo run --locked --release -p ramdb-tools --bin crash_test -- "${RUNNER_TEMP}/ramdb-crash" 10
-          cargo build --locked --release -p ramdb-shard --bins
-          cargo run --locked --release -p ramdb-shard --bin cluster_crash_test -- "${RUNNER_TEMP}/ramdb-cluster-crash" 8
-          cargo run --locked --release -p ramdb-tx --bin tc_crash_test -- "${RUNNER_TEMP}/ramdb-tc-crash" 8
+          cargo build --locked --release -p ramdb-shard --bin shardd
+          cargo run --locked --release -p ramdb-tools --bin cluster_crash_test -- "${RUNNER_TEMP}/ramdb-cluster-crash" 8
+          cargo run --locked --release -p ramdb-tools --bin tc_crash_test -- "${RUNNER_TEMP}/ramdb-tc-crash" 8
           rm -rf "${RUNNER_TEMP}/ramdb-crash" "${RUNNER_TEMP}/ramdb-cluster-crash" "${RUNNER_TEMP}/ramdb-tc-crash"

@@ -209,21 +209,64 @@ fn write_ahead_stats_rollover_and_uncommitted_tail() {
             assert!(st.bytes_early + st.bytes_synced > 0);
         }
 
-        // Write uncommitted records that flush via write-ahead, then close without sync().
+        // Write uncommitted records that flush via write-ahead, wait until the active WAL file
+        // grows on disk, then close cleanly without sync().
+        let total_log_bytes = || -> u64 {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
+                .map(|e| e.metadata().unwrap().len())
+                .sum()
+        };
+        let synced_log_bytes = total_log_bytes();
         for i in 0..200u64 {
             db.put(&key_bytes(90_000 + i), &val_bytes(i, 200)).unwrap();
         }
+        // Wait for at least one full write-ahead chunk (> 2048 B, well above a 32 B async
+        // rollover header) to reach disk before clean shutdown.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while total_log_bytes() < synced_log_bytes + 2048 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for write-ahead chunk to flush to disk"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
-    // Verify leaves uncommitted tail in place; open truncates it cleanly.
+    // Recovery owns uncommitted WAL tail cleanup: clean shutdown leaves already-flushed
+    // write-ahead chunks for recovery, which reports them distinctly as UncommittedDataChunk
+    // (not damage) and truncates them on writable open.
     assert_eq!(Database::verify(dir.path()).unwrap(), 3);
+    let rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
+    assert_eq!(rep.loaded_lsn, 3);
+    assert!(
+        rep.torn_tail_bytes >= 2048,
+        "expected flushed uncommitted chunks in WAL tail, got {}",
+        rep.torn_tail_bytes
+    );
+    assert_eq!(
+        rep.torn_tail_reason,
+        Some(TornTailReason::UncommittedDataChunk)
+    );
     let db = Database::open(dir.path(), test_cfg()).unwrap();
     assert_eq!(db.stats().current_lsn, 3);
+    assert_eq!(db.stats().torn_tail_bytes_truncated, rep.torn_tail_bytes);
+    assert_eq!(
+        db.stats().torn_tail_reason,
+        Some(TornTailReason::UncommittedDataChunk)
+    );
     assert_eq!(db.stats().items, oracle.len());
     for (k, v) in &oracle {
         assert_eq!(db.get(&key_bytes(*k)).as_ref(), Some(v));
     }
     assert_eq!(db.get(&key_bytes(90_000)), None);
+    drop(db);
+    let clean_rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
+    assert_eq!(clean_rep.loaded_lsn, 3);
+    assert_eq!(clean_rep.torn_tail_bytes, 0);
+    assert_eq!(clean_rep.torn_tail_reason, None);
 }
 
 #[test]
@@ -474,7 +517,11 @@ fn open_at_lsn_and_open_truncate() {
     // Truncate to missing future LSN fails without mutating disk.
     assert!(matches!(
         Database::open_truncate(dir.path(), 99, cfg),
-        Err(Error::NotFound)
+        Err(Error::LsnNotRecoverable {
+            requested: 99,
+            oldest: 5,
+            latest: Some(7),
+        })
     ));
     assert_eq!(Database::verify(dir.path()).unwrap(), 7);
 }
@@ -1764,7 +1811,7 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
     // 8. A stale older snapshot left behind by an interrupted cleanup (S1.end_lsn < first_wal.begin_lsn
     //    <= S2.end_lsn) is NOT corruption: verify/verify_recoverable/open succeed, open_at_lsn and
-    //    open_truncate to S1.end_lsn return NotFound, and subsequent cleanup removes S1.
+    //    open_truncate to S1.end_lsn return LsnNotRecoverable, and subsequent cleanup removes S1.
     {
         let dir = TempDir::new("verify-allows-stale-older-snapshot");
         let mut cfg = test_cfg();
@@ -1816,19 +1863,31 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
         assert_eq!(report.torn_tail_bytes, 0);
         assert_eq!(report.torn_tail_reason, None);
 
-        // Historical reads and truncation to the stale snapshot LSN must return NotFound,
+        // Historical reads and truncation to the stale snapshot LSN must return LsnNotRecoverable,
         // never load stale 1.snap or report Corruption.
         assert!(matches!(
             Database::open_at_lsn(dir.path(), 1, cfg.clone()),
-            Err(Error::NotFound)
+            Err(Error::LsnNotRecoverable {
+                requested: 1,
+                oldest: 4,
+                latest: None,
+            })
         ));
         assert!(matches!(
             Database::open_at_lsn(dir.path(), 2, cfg.clone()),
-            Err(Error::NotFound)
+            Err(Error::LsnNotRecoverable {
+                requested: 2,
+                oldest: 4,
+                latest: None,
+            })
         ));
         assert!(matches!(
             Database::open_truncate(dir.path(), 1, cfg.clone()),
-            Err(Error::NotFound)
+            Err(Error::LsnNotRecoverable {
+                requested: 1,
+                oldest: 4,
+                latest: None,
+            })
         ));
         let ro4 = Database::open_at_lsn(dir.path(), 4, cfg.clone()).unwrap();
         assert_eq!(ro4.loaded_lsn(), 4);
@@ -2258,8 +2317,10 @@ fn tagged_point_reads_writes_visibility_boundaries_and_bitflip_verify() {
         let max_val = vec![0x77u8; 65_479]; // 24 + 33 + 65,479 = 65,536 = DEFAULT_MAX_ITEM_BYTES
         let over_val = vec![0x77u8; 65_480];
 
-        assert!(Database::item_fits(max_key.len(), max_val.len()));
-        assert!(!Database::item_fits(max_key.len(), over_val.len()));
+        assert!(db.item_fits(max_key.len(), max_val.len()));
+        assert!(!db.item_fits(max_key.len(), over_val.len()));
+        assert!(cfg.item_fits(max_key.len(), max_val.len()));
+        assert!(!cfg.item_fits(max_key.len(), over_val.len()));
         assert!(matches!(
             db.put_tagged(&max_key, u8::MAX, &over_val),
             Err(Error::TooBig {
@@ -3840,4 +3901,100 @@ fn memory_stats_reports_arena_large_items_table_retained_and_cleaner_bytes() {
         (large_key.len() + large_val.len()) as u64
     );
     assert_eq!(m_ro.retained_version_bytes, 0);
+}
+
+#[test]
+fn database_is_poisoned_and_configured_item_fits() {
+    let dir = TempDir::new("is-poisoned-and-item-fits");
+    let cfg = Config {
+        lock_shards: 16,
+        max_item_bytes: 256,
+        full_fsync: false,
+        ..Config::default()
+    };
+    let mut db = Database::open(dir.path(), cfg.clone()).unwrap();
+    assert!(!db.is_poisoned());
+
+    // `item_fits` uses the configured limit (256 B), not DEFAULT_MAX_ITEM_BYTES (64 KiB).
+    assert!(cfg.item_fits(8, 224)); // 24 + 8 + 224 = 256
+    assert!(!cfg.item_fits(8, 225));
+    assert!(db.item_fits(8, 224));
+    assert!(!db.item_fits(8, 225));
+    assert!(db.put(b"12345678", &[0x11; 224]).is_ok());
+    assert!(matches!(
+        db.put(b"12345678", &[0x11; 225]),
+        Err(Error::TooBig {
+            key_len: 8,
+            val_len: 225,
+            max_bytes: 256,
+        })
+    ));
+    assert!(!db.is_poisoned());
+    assert_eq!(db.sync().unwrap(), 1);
+    assert!(!db.is_poisoned());
+
+    // Dropping a dirty epoch poisons the DB.
+    {
+        let epoch = db.begin_epoch();
+        epoch.put(b"k1", b"v1").unwrap();
+    }
+    assert!(db.is_poisoned());
+    drop(db);
+
+    // Leaking a dirty epoch via `mem::forget` is also detected by `is_poisoned()`.
+    let dir2 = TempDir::new("is-poisoned-forget");
+    let mut db2 = Database::open(dir2.path(), cfg.clone()).unwrap();
+    {
+        let epoch = db2.begin_epoch();
+        epoch.put(b"k1", b"v1").unwrap();
+        std::mem::forget(epoch);
+    }
+    assert!(db2.is_poisoned());
+    drop(db2);
+
+    // Partial-batch failure inside `apply_parallel` poisons the DB even though the returned error
+    // is `Error::TooBig` (not `Error::Poisoned`).
+    let dir3 = TempDir::new("is-poisoned-apply-parallel");
+    let mut db3 = Database::open(dir3.path(), cfg).unwrap();
+    let err = db3
+        .apply_parallel(|w| {
+            w.put(b"ok", b"v")?;
+            w.put(b"big", &[0x22; 250])
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::TooBig { .. }));
+    assert!(db3.is_poisoned());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "re-entered the same database")]
+fn debug_callback_reentry_guard_catches_nested_reader_get() {
+    let dir = TempDir::new("reentry-guard");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+    db.put(b"k1", b"v1").unwrap();
+    db.sync().unwrap();
+    let reader = db.reader();
+    db.for_each(|k, _| {
+        let _ = reader.get(k);
+    });
+}
+
+#[test]
+fn callback_may_read_distinct_database_without_triggering_reentry_guard() {
+    let dir1 = TempDir::new("reentry-distinct-1");
+    let dir2 = TempDir::new("reentry-distinct-2");
+    let mut db1 = Database::open(dir1.path(), test_cfg()).unwrap();
+    let mut db2 = Database::open(dir2.path(), test_cfg()).unwrap();
+    db1.put(b"k1", b"v1").unwrap();
+    db1.sync().unwrap();
+    db2.put(b"k1", b"v2").unwrap();
+    db2.sync().unwrap();
+
+    let mut seen = Vec::new();
+    db1.for_each(|k, v1| {
+        let v2 = db2.get(k).unwrap();
+        seen.push((v1.to_vec(), v2));
+    });
+    assert_eq!(seen, vec![(b"v1".to_vec(), b"v2".to_vec())]);
 }

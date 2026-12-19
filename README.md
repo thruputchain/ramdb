@@ -77,14 +77,15 @@ See [inventory](crates/ramdb/examples/inventory.rs) for a report that spans a co
 | --- | --- |
 | **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and online snapshots that drop shard locks before disk I/O. If you only need a volatile in-memory map without durability or consistent snapshots, use a plain map directly. |
 | **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing — single-node, with no built-in replication. |
-| **RocksDB (LSM)** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no compaction stalls or LSM write amplification, and zero C++ toolchain (`libc`-only). |
+| **RocksDB (LSM)** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no LSM compaction or multi-level LSM write amplification (using bounded incremental in-memory segment cleaning and ~2× disk writes from WAL + full snapshots), and zero C++ toolchain (`libc`-only). |
 | **`redb` / LMDB / SQLite (B-tree)** | Trades disk-backed datasets and range/SQL queries for parallel multi-threaded writes inside an epoch and append-only WAL commits instead of copy-on-write B-tree page amplification. |
 
 **Tradeoffs & non-goals:**
 
-- **Dataset fits in RAM, hash-indexed only:** no ordered range/prefix scans, secondary indexes, or empty keys.
-- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](crates/ramdb-shard/README.md) for zero-2PC sharding, or [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable key-value transactions.
-- **Recovery and full snapshots scale with live state size:** startup streams the latest snapshot plus WALs into RAM, and long-lived `ReadView`s retain overwritten versions until dropped.
+- **Dataset fits in RAM, hash-indexed only:** no ordered range/prefix scans, secondary indexes, or empty keys. Budget ~50–90 B/key of index/header overhead, a post-churn segment floor of `lock_shards × 64..=128 KiB` (default `lock_shards` is `(cores * 16).next_power_of_two().clamp(256, 1024)` → ~16–64 MiB single-head floor), and up to +1× live memory for overwritten versions pinned while a full snapshot scans.
+- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](crates/ramdb-shard/README.md) for zero-2PC sharding, or [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable key-value transactions. Under default single-snapshot retention (`min_retained_lsn = None`), the newest snapshot is a local single point of failure once older WALs are reclaimed; use external replication/backups or `min_retained_lsn` for redundancy.
+- **Disk and recovery scale with live state size and uncovered WAL:** steady-state disk writes are ~2× (WAL + full snapshot), peak disk during a snapshot is `old snapshot + new snapshot + uncovered WAL` (~3× snapshot size once live state exceeds the 512 MiB `snapshot_recommended()` floor), and recovery streams one snapshot plus all uncovered WAL since that snapshot into RAM (~0.95 GB/s warm; up to `max(512 MiB, previous snapshot size)` when snapshotting on recommendation, or more if snapshots are delayed or failing). See [docs/architecture.md](docs/architecture.md#capacity-recovery-time--snapshot-pin-sizing) for formulas.
+- **Embedding with live reads:** host engines with their own thread pool can use `Database::put_tagged`, `Database::apply_parallel`, `Database::sync`, and `live::LatestReader`. Check `Database::is_poisoned()` and fail-stop live reads immediately on poison, keep the `#[must_use]` `SnapshotHandle` (and monitor `DbStats::snapshot_failures` / `last_snapshot_error` and `Database::memory_stats()`), and treat `sync()` `Error::Io` as an uncertain commit until reopen. See [AGENTS.md](AGENTS.md#embedding-with-live-reads).
 
 ## Documentation & Workspace Map
 
@@ -99,7 +100,7 @@ See [inventory](crates/ramdb/examples/inventory.rs) for a report that spans a co
 | [crates/ramdb/](crates/ramdb/) | Core storage engine, integration tests, and I/O fault tests |
 | [crates/ramdb-shard/README.md](crates/ramdb-shard/README.md) | `ramdb-shard` multi-process / multi-host zero-2PC sharding protocol, `shardd` CLI, `ShardReadPool`, sizing guide, and offline resharding |
 | [crates/ramdb-tx/README.md](crates/ramdb-tx/README.md) | `ramdb-tx` Deuteronomy-style strictly serializable OCC transaction layer (`open_local` fused and `open_sharded` disaggregated with opt-in async redo shipping) |
-| [crates/ramdb-tools/](crates/ramdb-tools/) | Internal benchmark (`qualify`, `churn`, `hotread`, `storage_probe`) and `SIGKILL` crash-oracle (`crash_test`) binaries |
+| [crates/ramdb-tools/](crates/ramdb-tools/) | Internal benchmark (`qualify`, `churn`, `hotread`, `shard_bench`, `tx_bench`, `storage_probe`) and `SIGKILL` crash-oracle (`crash_test`, `cluster_crash_test`, `tc_crash_test`) binaries (`publish = false`) |
 
 ```bash
 cargo test --workspace

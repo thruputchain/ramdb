@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Safe, per-shard independently resizable MVCC hash map backed by shard-owned 64 KiB segments.
 //!
 //! Design:
@@ -19,6 +21,48 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
+
+#[cfg(debug_assertions)]
+mod reentry_guard {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ACTIVE_MAPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) struct Guard {
+        map_addr: usize,
+    }
+
+    impl Guard {
+        #[inline]
+        pub(super) fn enter(map_addr: usize) -> Self {
+            ACTIVE_MAPS.with(|stack| stack.borrow_mut().push(map_addr));
+            Self { map_addr }
+        }
+    }
+
+    impl Drop for Guard {
+        #[inline]
+        fn drop(&mut self) {
+            ACTIVE_MAPS.with(|stack| {
+                let popped = stack.borrow_mut().pop();
+                debug_assert_eq!(popped, Some(self.map_addr));
+            });
+        }
+    }
+
+    #[inline]
+    pub(super) fn assert_not_in_callback(map_addr: usize) {
+        ACTIVE_MAPS.with(|stack| {
+            debug_assert!(
+                !stack.borrow().contains(&map_addr),
+                "ramdb callback re-entered the same database while holding a shard read lock; \
+                 nested reads or writes can deadlock once a writer queues on the shard"
+            );
+        });
+    }
+}
 
 use crate::arena::{CHUNK_BYTES, MAX_SEGMENT_RECORD_BYTES, SEGMENT_BYTES, Segment, SegmentPool};
 use crate::crc32c::crc32c;
@@ -43,6 +87,39 @@ const INLINE_OLD_VAL_BYTES: usize = 32;
 /// Per-shard warm retention bounds for pooled `OldVersion` slots across background GC sweeps.
 const MIN_WARM_OLD_VERSIONS_PER_SHARD: usize = 16;
 const MAX_WARM_OLD_VERSIONS_PER_SHARD: usize = 2048;
+/// Maximum closed victim segments relocated during a single background shard write-lock hold.
+/// At the 65% live threshold, each victim holds at most ~42 KiB of live records (~333 KiB max
+/// relocated per hold), bounding reader/writer stall duration while `ramdb-bg` re-sweeps until done.
+const BG_CLEAN_MAX_VICTIMS_PER_HOLD: usize = 8;
+
+/// Outcome of a bounded `clean_fragmented_segments` pass under a shard write lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanOutcome {
+    Complete,
+    BudgetExhausted,
+    Oom,
+}
+
+/// Result of a single shard `prune_dirty` call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PruneResult {
+    reclaimed: usize,
+    still_dirty: bool,
+    more_clean_work: bool,
+    clean_oom: bool,
+}
+
+/// Result of a `ShardedMap::gc_dirty_shards` sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcSweepResult {
+    /// Number of dead `OldVersion` nodes and committed tombstones reclaimed.
+    pub reclaimed: usize,
+    /// True if at least one shard hit its per-hold background cleaning victim cap and needs
+    /// another sweep even with no new writes or view unpins.
+    pub more_clean_work: bool,
+    /// True if any shard skipped segment cleaning due to segment allocation failure (OOM).
+    pub hit_oom: bool,
+}
 
 /// 12-byte self-describing segment record header:
 /// `[0..4] owner: u32 | [4..6] key_len: u16 | [6..8] reserved: u16 | [8..12] val_len: u32`
@@ -681,17 +758,25 @@ impl ShardArena {
         best_idx
     }
 
-    /// Collect all eligible closed victim segments in one O(N) pass, sorted descending by score.
-    fn collect_victim_segments(&self, background: bool) -> Vec<(u64, u32)> {
+    /// Collect eligible closed victim segments in one O(N) pass, selecting and sorting
+    /// at most `max_victims` highest-scoring victims descending by score.
+    ///
+    /// Returns `(top_victims, has_more)` where `has_more` is `true` if strictly more than
+    /// `max_victims` closed segments were eligible.
+    fn collect_victim_segments(
+        &self,
+        background: bool,
+        max_victims: usize,
+    ) -> (Vec<(u64, u32)>, bool) {
         let active_heads =
             usize::from(self.fresh_head.is_some()) + usize::from(self.survivor_head.is_some());
-        if self.seg_count <= active_heads {
-            return Vec::new();
+        if self.seg_count <= active_heads || max_victims == 0 {
+            return (Vec::new(), false);
         }
         let max_live_pct: u64 = if background { 65 } else { 50 };
         let min_dead_bytes = (SEGMENT_BYTES / 2) * (100 - max_live_pct as usize) / 100;
         if self.total_used_bytes.saturating_sub(self.total_live_bytes) <= min_dead_bytes {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         let mut victims = Vec::new();
@@ -704,8 +789,14 @@ impl ShardArena {
                 victims.push((score, idx));
             }
         }
-        victims.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        victims
+        let cmp = |a: &(u64, u32), b: &(u64, u32)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        let has_more = victims.len() > max_victims;
+        if has_more {
+            victims.select_nth_unstable_by(max_victims, cmp);
+            victims.truncate(max_victims);
+        }
+        victims.sort_unstable_by(cmp);
+        (victims, has_more)
     }
 
     /// Drop empty active heads and close sparse half-written active heads during background GC
@@ -1069,38 +1160,43 @@ impl ShardTable {
 
     /// Clean up to `max_victims` fragmented closed segments under the shard write lock,
     /// copying surviving records into `survivor_head` and returning empty segments to `SegmentPool`.
-    ///
-    /// Returns `true` if cleaning stopped early because segment allocation failed (OOM).
-    fn clean_fragmented_segments(&mut self, max_victims: usize, background: bool) -> bool {
+    fn clean_fragmented_segments(&mut self, max_victims: usize, background: bool) -> CleanOutcome {
         if max_victims == 0 {
-            return false;
+            return CleanOutcome::Complete;
         }
         if max_victims == 1 {
             if let Some(victim_idx) = self.arena.pick_victim_segment(background) {
-                return !self.clean_one_victim(victim_idx);
+                return if self.clean_one_victim(victim_idx) {
+                    CleanOutcome::Complete
+                } else {
+                    CleanOutcome::Oom
+                };
             }
-            return false;
+            return CleanOutcome::Complete;
         }
-        // Single O(N) scan + O(K log K) sort avoids O(N^2) rescanning on heavily skewed shards.
+        // Single O(N) scan + O(N) partial selection avoids O(N^2) rescanning and O(N log N)
+        // full sorting on heavily skewed shards.
         // Only a pre-existing `survivor_head` with prior dead bytes can roll over into a newly
         // eligible closed segment during the sweep; newly created survivor heads are 100% live.
         let initial_survivor_head = self.arena.survivor_head;
         let max_live_pct: u64 = if background { 65 } else { 50 };
-        let victims = self.arena.collect_victim_segments(background);
+        let (victims, has_more) = self.arena.collect_victim_segments(background, max_victims);
         let mut cleaned = 0usize;
-        for (_, victim_idx) in victims.into_iter().take(max_victims) {
+        for (_, victim_idx) in victims {
             if self.arena.segments[victim_idx as usize].is_some()
                 && self.arena.fresh_head != Some(victim_idx)
                 && self.arena.survivor_head != Some(victim_idx)
             {
                 if !self.clean_one_victim(victim_idx) {
-                    return true;
+                    return CleanOutcome::Oom;
                 }
                 cleaned += 1;
             }
         }
-        if cleaned < max_victims
-            && let Some(old_surv) = initial_survivor_head
+        if has_more {
+            return CleanOutcome::BudgetExhausted;
+        }
+        if let Some(old_surv) = initial_survivor_head
             && self.arena.survivor_head != Some(old_surv)
             && self.arena.fresh_head != Some(old_surv)
             && let Some(s) = self.arena.segments[old_surv as usize].as_ref()
@@ -1108,11 +1204,15 @@ impl ShardTable {
                 .arena
                 .score_closed_segment(old_surv, s, max_live_pct)
                 .is_some()
-            && !self.clean_one_victim(old_surv)
         {
-            return true;
+            if cleaned >= max_victims {
+                return CleanOutcome::BudgetExhausted;
+            }
+            if !self.clean_one_victim(old_surv) {
+                return CleanOutcome::Oom;
+            }
         }
-        false
+        CleanOutcome::Complete
     }
 
     /// Relocate live records from `victim_idx` into `survivor_head`.
@@ -1662,22 +1762,27 @@ impl ShardTable {
     }
 
     /// Prune dead `OldVersion` nodes and dead committed tombstones for all queued `dirty_hashes`.
-    ///
-    /// Returns `(retained_removed, still_dirty, clean_oom)`.
     fn prune_dirty(
         &mut self,
         gc_committed: u64,
         active_views: &[u64],
         is_background: bool,
-    ) -> (usize, bool, bool) {
+    ) -> PruneResult {
         if self.dirty_hashes.is_empty() {
             if is_background {
                 self.arena.maybe_close_sparse_heads();
-                let clean_oom = self.clean_fragmented_segments(usize::MAX, true);
+                let outcome = self.clean_fragmented_segments(BG_CLEAN_MAX_VICTIMS_PER_HOLD, true);
                 self.trim_pools_if_idle();
-                return (0, clean_oom, clean_oom);
+                let more_clean_work = outcome == CleanOutcome::BudgetExhausted;
+                let clean_oom = outcome == CleanOutcome::Oom;
+                return PruneResult {
+                    reclaimed: 0,
+                    still_dirty: more_clean_work || clean_oom,
+                    more_clean_work,
+                    clean_oom,
+                };
             }
-            return (0, false, false);
+            return PruneResult::default();
         }
 
         let mut retained_removed = 0usize;
@@ -1738,15 +1843,22 @@ impl ShardTable {
 
         self.dirty_hashes.truncate(write);
         self.oldest_dirty_lsn = next_oldest;
-        let mut clean_oom = false;
+        let mut outcome = CleanOutcome::Complete;
         if is_background {
             self.arena.maybe_close_sparse_heads();
-            clean_oom = self.clean_fragmented_segments(usize::MAX, true);
+            outcome = self.clean_fragmented_segments(BG_CLEAN_MAX_VICTIMS_PER_HOLD, true);
             self.trim_pools_if_idle();
         }
-        let still_dirty = !self.dirty_hashes.is_empty() || clean_oom;
+        let more_clean_work = outcome == CleanOutcome::BudgetExhausted;
+        let clean_oom = outcome == CleanOutcome::Oom;
+        let still_dirty = !self.dirty_hashes.is_empty() || more_clean_work || clean_oom;
         self.debug_assert_counts();
-        (retained_removed, still_dirty, clean_oom)
+        PruneResult {
+            reclaimed: retained_removed,
+            still_dirty,
+            more_clean_work,
+            clean_oom,
+        }
     }
 
     fn trim_pools_if_idle(&mut self) {
@@ -2010,12 +2122,25 @@ impl ShardedMap {
     // --- Latest (uncommitted-inclusive) reads for Database, ReadOnlyDatabase, and LatestReader ---
 
     #[inline]
+    pub(crate) fn assert_not_in_callback(&self) {
+        #[cfg(debug_assertions)]
+        reentry_guard::assert_not_in_callback(std::ptr::from_ref(self) as usize);
+    }
+
+    #[inline]
+    #[cfg(debug_assertions)]
+    fn enter_callback(&self) -> reentry_guard::Guard {
+        reentry_guard::Guard::enter(std::ptr::from_ref(self) as usize)
+    }
+
+    #[inline]
     pub fn get_latest(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.get_latest_tagged(key).map(|(_, v)| v)
     }
 
     #[inline]
     pub fn get_latest_tagged(&self, key: &[u8]) -> Option<(u8, Vec<u8>)> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2031,6 +2156,7 @@ impl ShardedMap {
 
     #[inline]
     pub fn get_latest_tagged_into(&self, key: &[u8], out: &mut Vec<u8>) -> Option<u8> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2057,12 +2183,17 @@ impl ShardedMap {
         key: &[u8],
         f: impl FnOnce(u8, &[u8]) -> R,
     ) -> Option<R> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
-        table
-            .get_entry(hash, key)
-            .and_then(|e| table.latest_tagged(e).map(|(t, v)| f(t, v)))
+        table.get_entry(hash, key).and_then(|e| {
+            table.latest_tagged(e).map(|(t, v)| {
+                #[cfg(debug_assertions)]
+                let _cb = self.enter_callback();
+                f(t, v)
+            })
+        })
     }
 
     #[inline]
@@ -2075,8 +2206,11 @@ impl ShardedMap {
     }
 
     pub fn for_each_latest_tagged(&self, mut f: impl FnMut(&[u8], u8, &[u8])) {
+        self.assert_not_in_callback();
         for slot in &self.shards {
             let table = slot.lock.read().unwrap();
+            #[cfg(debug_assertions)]
+            let _cb = self.enter_callback();
             for (k, tag, v) in table.iter_latest_tagged() {
                 f(k, tag, v);
             }
@@ -2088,7 +2222,10 @@ impl ShardedMap {
         shard_idx: usize,
         mut f: impl FnMut(&[u8], u8, &[u8]),
     ) {
+        self.assert_not_in_callback();
         let table = self.shards[shard_idx].lock.read().unwrap();
+        #[cfg(debug_assertions)]
+        let _cb = self.enter_callback();
         for (k, tag, v) in table.iter_latest_tagged() {
             f(k, tag, v);
         }
@@ -2109,6 +2246,7 @@ impl ShardedMap {
         key: &[u8],
         tracker: &VersionTracker,
     ) -> Option<(u8, Vec<u8>)> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2139,6 +2277,7 @@ impl ShardedMap {
         tracker: &VersionTracker,
         out: &mut Vec<u8>,
     ) -> Option<u8> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2176,6 +2315,7 @@ impl ShardedMap {
         tracker: &VersionTracker,
         f: impl FnOnce(u8, &[u8]) -> R,
     ) -> Option<R> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2184,9 +2324,13 @@ impl ShardedMap {
         let view_lsn = tracker.committed_lsn();
         #[cfg(test)]
         crate::sync_point::hit(crate::sync_point::SyncPoint::ReaderAfterLsnBeforeLookup);
-        table
-            .get_entry(hash, key)
-            .and_then(|e| table.version_at(e, view_lsn).map(|(t, v)| f(t, v)))
+        table.get_entry(hash, key).and_then(|e| {
+            table.version_at(e, view_lsn).map(|(t, v)| {
+                #[cfg(debug_assertions)]
+                let _cb = self.enter_callback();
+                f(t, v)
+            })
+        })
     }
 
     #[inline]
@@ -2203,6 +2347,7 @@ impl ShardedMap {
 
     #[inline]
     pub fn get_at_tagged(&self, key: &[u8], view_lsn: u64) -> Option<(u8, Vec<u8>)> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2218,6 +2363,7 @@ impl ShardedMap {
 
     #[inline]
     pub fn get_at_tagged_into(&self, key: &[u8], view_lsn: u64, out: &mut Vec<u8>) -> Option<u8> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2250,12 +2396,17 @@ impl ShardedMap {
         view_lsn: u64,
         f: impl FnOnce(u8, &[u8]) -> R,
     ) -> Option<R> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
-        table
-            .get_entry(hash, key)
-            .and_then(|e| table.version_at(e, view_lsn).map(|(t, v)| f(t, v)))
+        table.get_entry(hash, key).and_then(|e| {
+            table.version_at(e, view_lsn).map(|(t, v)| {
+                #[cfg(debug_assertions)]
+                let _cb = self.enter_callback();
+                f(t, v)
+            })
+        })
     }
 
     #[inline]
@@ -2268,8 +2419,11 @@ impl ShardedMap {
     }
 
     pub fn for_each_at_tagged(&self, view_lsn: u64, mut f: impl FnMut(&[u8], u8, &[u8])) {
+        self.assert_not_in_callback();
         for slot in &self.shards {
             let table = slot.lock.read().unwrap();
+            #[cfg(debug_assertions)]
+            let _cb = self.enter_callback();
             for (k, tag, v) in table.iter_at(view_lsn) {
                 f(k, tag, v);
             }
@@ -2295,6 +2449,7 @@ impl ShardedMap {
 
     #[inline]
     pub fn lock_shard_write(&self, hash: u64) -> ShardWriteGuard<'_> {
+        self.assert_not_in_callback();
         #[cfg(test)]
         crate::sync_point::hit(crate::sync_point::SyncPoint::ShardWriteLockBeforeAcquire);
         let idx = self.shard_index(hash);
@@ -2579,11 +2734,10 @@ impl ShardedMap {
 
     /// Sweep all dirty shards and prune dead `OldVersion` nodes and dead committed tombstones
     /// under `(gc_committed, active_views)`. Caller must serialize concurrent sweeps.
-    ///
-    /// Returns `(reclaimed_versions, hit_oom)` where `hit_oom` is `true` if any shard skipped
-    /// segment cleaning due to allocation failure and should be retried later.
-    pub fn gc_dirty_shards(&self, gc_committed: u64, active_views: &[u64]) -> (usize, bool) {
+    pub fn gc_dirty_shards(&self, gc_committed: u64, active_views: &[u64]) -> GcSweepResult {
+        self.assert_not_in_callback();
         let mut total_reclaimed = 0usize;
+        let mut any_more_work = false;
         let mut any_oom = false;
 
         // `swap(0, AcqRel)` runs before `slot.lock.write()`, pairing with writers' `fetch_or(Release)`
@@ -2603,21 +2757,26 @@ impl ShardedMap {
                 crate::sync_point::hit(
                     crate::sync_point::SyncPoint::GcAfterDirtySwapBeforeShardLock,
                 );
-                let (reclaimed, still_dirty, clean_oom) = {
+                let res = {
                     let mut table = slot.lock.write().unwrap();
                     let res = table.prune_dirty(gc_committed, active_views, true);
                     slot.retained.store(table.retained_count, Ordering::Relaxed);
                     res
                 };
-                total_reclaimed += reclaimed;
-                any_oom |= clean_oom;
-                if still_dirty {
+                total_reclaimed += res.reclaimed;
+                any_more_work |= res.more_clean_work;
+                any_oom |= res.clean_oom;
+                if res.still_dirty {
                     self.mark_shard_dirty(shard_idx);
                 }
             }
         }
 
-        (total_reclaimed, any_oom)
+        GcSweepResult {
+            reclaimed: total_reclaimed,
+            more_clean_work: any_more_work,
+            hit_oom: any_oom,
+        }
     }
 
     #[cfg(test)]
@@ -2823,6 +2982,7 @@ impl ShardedMap {
 
     /// Collect point-in-time memory and arena metrics across all shards and the shared segment pool.
     pub fn memory_stats(&self) -> MemoryStats {
+        self.assert_not_in_callback();
         let mut arena_live_bytes = 0u64;
         let mut arena_used_bytes = 0u64;
         let mut large_items_bytes = 0u64;
@@ -3031,16 +3191,16 @@ mod tests {
             shard.put(h1, 1, b"acct1", &bal1, lsn, 0, false).unwrap();
         }
         assert!(shard.old_versions.len() > MIN_WARM_OLD_VERSIONS_PER_SHARD);
-        let (reclaimed, still_dirty, _) = shard.prune_dirty(300, &[], true);
-        assert_eq!(reclaimed, 201);
-        assert!(!still_dirty);
+        let res = shard.prune_dirty(300, &[], true);
+        assert_eq!(res.reclaimed, 201);
+        assert!(!res.still_dirty);
         assert_eq!(shard.old_versions.len(), MIN_WARM_OLD_VERSIONS_PER_SHARD);
         assert_eq!(shard.free_old.len(), MIN_WARM_OLD_VERSIONS_PER_SHARD);
 
         // Deleting the last key and background-pruning releases all segments back to SegmentPool.
         shard.remove(h1, b"acct1", 300, false).unwrap();
-        let (_, still_dirty, _) = shard.prune_dirty(301, &[], true);
-        assert!(!still_dirty);
+        let res = shard.prune_dirty(301, &[], true);
+        assert!(!res.still_dirty);
         assert_eq!(shard.live_len, 0);
         assert_eq!(shard.arena.seg_count, 0);
         assert_eq!(pool.checked_out_segments(), 0);
@@ -3154,8 +3314,8 @@ mod tests {
 
         shard.put(h3, 99, b"k3", b"live", 0, 0, false).unwrap();
         shard.put(h3, 88, b"k3", b"live2", 1, 0, false).unwrap();
-        let (reclaimed, _, _) = shard.prune_dirty(2, &[], false);
-        assert!(reclaimed >= 1);
+        let res = shard.prune_dirty(2, &[], false);
+        assert!(res.reclaimed >= 1);
         assert!(!shard.free_old.is_empty());
 
         shard.remove(h3, b"k3", 2, false).unwrap();
@@ -3213,9 +3373,9 @@ mod tests {
             let k = format!("rehash-{i}");
             shard.remove(0x5000 + i, k.as_bytes(), 5, false).unwrap();
         }
-        let (reclaimed, still_dirty, _) = shard.prune_dirty(6, &[], true);
-        assert!(reclaimed >= 3);
-        assert!(!still_dirty);
+        let res = shard.prune_dirty(6, &[], true);
+        assert!(res.reclaimed >= 3);
+        assert!(!res.still_dirty);
         assert!(shard.arena.relocated_bytes > 0);
 
         let idx = shard.find_slot(h1, b"k").unwrap();
@@ -3257,9 +3417,10 @@ mod tests {
             shard.put(h, 0, k.as_bytes(), b"b", 11, 0, false).unwrap();
         }
 
-        let (reclaimed, still_dirty, _) = shard.prune_dirty(100, &[2], true);
-        assert!(reclaimed >= 80);
-        assert!(still_dirty);
+        let res = shard.prune_dirty(100, &[2], true);
+        assert!(res.reclaimed >= 80);
+        assert!(res.still_dirty);
+        assert!(!res.more_clean_work);
         assert_eq!(shard.dirty_hashes, vec![h_pinned]);
         assert!(
             shard.old_versions.len()
@@ -3275,45 +3436,68 @@ mod tests {
         assert_eq!(shard.version_at(e_pin, 2), Some((2, b"p1".as_slice())));
         assert_eq!(shard.version_at(e_pin, 100), Some((4, b"p3".as_slice())));
 
-        let (reclaimed2, still_dirty2, _) = shard.prune_dirty(100, &[], true);
-        assert_eq!(reclaimed2, 1);
-        assert!(!still_dirty2);
+        let res2 = shard.prune_dirty(100, &[], true);
+        assert_eq!(res2.reclaimed, 1);
+        assert!(!res2.still_dirty);
+        assert!(!res2.more_clean_work);
         assert!(shard.dirty_hashes.is_empty());
         assert_eq!(shard.free_old.len(), shard.old_versions.len());
     }
 
     #[test]
-    fn background_gc_cleans_more_than_eight_fragmented_segments_in_one_sweep() {
+    fn background_gc_bounds_victims_per_hold_and_finishes_across_sweeps() {
         let pool = SegmentPool::new();
-        let mut shard = ShardTable::with_capacity(64, 0, Arc::clone(&pool));
-        let val = vec![0x33u8; 4096];
+        let mut shard = ShardTable::with_capacity(512, 0, Arc::clone(&pool));
+        let val = vec![0x33u8; 4064];
 
-        // Fill ~14 segments (64 KiB each, ~15 4 KiB records per segment) across 210 keys.
-        for i in 0..210u64 {
+        // Fill ~22 segments (64 KiB each, 16 x 4 KiB records per segment) across 352 keys.
+        for i in 0..352u64 {
             let k = format!("seg-{i:04}");
             shard
                 .put(0x2000 + i, 1, k.as_bytes(), &val, 0, 0, false)
                 .unwrap();
         }
-        assert!(shard.arena.seg_count >= 13);
+        assert!(shard.arena.seg_count >= 22);
 
-        // Delete 90% of keys at LSN 1 so >10 segments become heavily fragmented.
-        for i in 0..210u64 {
-            if i % 10 != 0 {
+        // Delete 7 of every 16 keys (~44% dead, ~56% live per segment): stays above the 50%
+        // foreground cleaning threshold so all ~22 segments remain closed victims for background GC
+        // (< 65% live threshold), well above `BG_CLEAN_MAX_VICTIMS_PER_HOLD` (8).
+        for i in 0..352u64 {
+            if i % 16 < 7 {
                 let k = format!("seg-{i:04}");
                 shard.remove(0x2000 + i, k.as_bytes(), 1, false).unwrap();
             }
         }
-        let (_, still_dirty, _) = shard.prune_dirty(2, &[], true);
-        assert!(!still_dirty);
-        // All ~21 surviving 4 KiB records (~86 KiB total) compact into <= 3 segments in one pass.
-        assert!(shard.arena.seg_count <= 3);
+        // First pass prunes dead tombstones/history and cleans only `BG_CLEAN_MAX_VICTIMS_PER_HOLD`
+        // closed victims, leaving remaining fragmented segments for subsequent passes.
+        let first = shard.prune_dirty(2, &[], true);
+        assert!(first.still_dirty);
+        assert!(first.more_clean_work);
+        assert!(!first.clean_oom);
+        assert!(shard.arena.pick_victim_segment(true).is_some());
+        let segs_after_first = shard.arena.seg_count;
+
+        // Subsequent bounded calls with empty `dirty_hashes` finish cleaning all remaining victims.
+        let mut passes = 1usize;
+        let mut last = first;
+        while last.more_clean_work {
+            assert!(passes < 16, "too many cleaning passes");
+            last = shard.prune_dirty(2, &[], true);
+            passes += 1;
+        }
+        assert!(!last.still_dirty);
+        assert!(!last.clean_oom);
+        assert!(
+            passes >= 2,
+            "expected multiple bounded passes, got {passes}"
+        );
+        assert!(shard.arena.seg_count < segs_after_first);
         assert!(shard.arena.pick_victim_segment(true).is_none());
 
-        for i in 0..210u64 {
+        for i in 0..352u64 {
             let k = format!("seg-{i:04}");
             let slot = shard.find_slot(0x2000 + i, k.as_bytes());
-            if i % 10 == 0 {
+            if i % 16 >= 7 {
                 let e = shard.slots[slot.unwrap()].as_ref().unwrap();
                 assert_eq!(shard.latest_tagged(e), Some((1, val.as_slice())));
             } else {
@@ -3459,43 +3643,63 @@ mod tests {
     }
 
     #[test]
-    fn background_cleaner_handles_many_fragmented_segments_in_single_pass() {
+    fn background_cleaner_handles_many_fragmented_segments_incrementally() {
         let pool = SegmentPool::new();
         let mut shard = ShardTable::with_capacity(4096, 0, Arc::clone(&pool));
-        // ~4 KiB records -> 16 records per 64 KiB segment; 2,048 keys span 128 closed segments.
+        // ~4 KiB records -> 16 records per 64 KiB segment; 1,024 keys span 64 closed segments.
         let val = vec![0x77u8; 4064];
-        for i in 0..2048u64 {
+        for i in 0..1024u64 {
             let k = format!("skew-{i:05}");
             shard
                 .put(0x9000 + i, (i % 7) as u8, k.as_bytes(), &val, 0, 0, false)
                 .unwrap();
         }
-        assert!(shard.arena.seg_count >= 128);
+        assert!(shard.arena.seg_count >= 64);
 
-        // Delete 4 of every 5 keys (leaving ~20% live per closed segment).
-        for i in 0..2048u64 {
-            if i % 5 != 0 {
+        // Delete 7 of every 16 keys (~56% live per closed segment -> above 50% foreground cap,
+        // below 65% background cap) so all 64 segments become background victims.
+        for i in 0..1024u64 {
+            if i % 16 < 7 {
                 let k = format!("skew-{i:05}");
                 shard.remove(0x9000 + i, k.as_bytes(), 1, false).unwrap();
             }
         }
-        let segs_before = shard.arena.seg_count;
-        let _ = shard.prune_dirty(2, &[], true);
+        let first = shard.prune_dirty(2, &[], true);
+        assert!(first.more_clean_work);
+        assert!(first.still_dirty);
+        assert!(shard.arena.pick_victim_segment(true).is_some());
+        let segs_after_first = shard.arena.seg_count;
+
+        let mut passes = 1usize;
+        let mut res = first;
+        while res.more_clean_work {
+            assert!(passes < 64, "bounded cleaner did not converge");
+            res = shard.prune_dirty(2, &[], true);
+            passes += 1;
+        }
+        assert!(!res.still_dirty);
+        assert!(!res.clean_oom);
+        assert!(
+            passes >= 8,
+            "expected >= 8 bounded passes for 64 victims, got {passes}"
+        );
 
         assert!(shard.arena.pick_victim_segment(true).is_none());
         assert!(
-            shard.arena.seg_count <= segs_before / 3,
-            "expected >3x segment reduction: before={segs_before}, after={}",
+            shard.arena.seg_count < segs_after_first,
+            "expected further segment reduction after first bounded pass: after_first={segs_after_first}, final={}",
             shard.arena.seg_count
         );
-        for i in (0..2048u64).step_by(5) {
-            let k = format!("skew-{i:05}");
-            let idx = shard.find_slot(0x9000 + i, k.as_bytes()).unwrap();
-            let e = shard.slots[idx].as_ref().unwrap();
-            assert_eq!(
-                shard.latest_tagged(e),
-                Some(((i % 7) as u8, val.as_slice()))
-            );
+        for i in 0..1024u64 {
+            if i % 16 >= 7 {
+                let k = format!("skew-{i:05}");
+                let idx = shard.find_slot(0x9000 + i, k.as_bytes()).unwrap();
+                let e = shard.slots[idx].as_ref().unwrap();
+                assert_eq!(
+                    shard.latest_tagged(e),
+                    Some(((i % 7) as u8, val.as_slice()))
+                );
+            }
         }
 
         // Pre-existing partially-dead `survivor_head` (25..65% live) rolling over during a sweep

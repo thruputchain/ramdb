@@ -72,8 +72,12 @@ struct SealedChunk {
 
 enum WorkItem {
     Chunk(SealedChunk),
-    Commit { lsn: u64 },
+    Commit {
+        lsn: u64,
+    },
     Shutdown,
+    #[cfg(test)]
+    PanicForTest(Option<Arc<(Mutex<bool>, Condvar)>>),
 }
 
 #[derive(Clone)]
@@ -112,6 +116,10 @@ struct QueueState {
     worker_busy: bool,
     #[cfg(test)]
     worker_exited: bool,
+    #[cfg(test)]
+    commit_waiters: usize,
+    #[cfg(test)]
+    space_waiters: usize,
 }
 
 struct Shared {
@@ -168,7 +176,15 @@ impl Shared {
         let n = chunk.data.len();
         let mut st = self.queue_mu.lock().unwrap();
         while st.queued_bytes >= MAX_QUEUED_BYTES && st.io_error.is_none() {
+            #[cfg(test)]
+            {
+                st.space_waiters += 1;
+            }
             st = self.space_cv.wait(st).unwrap();
+            #[cfg(test)]
+            {
+                st.space_waiters -= 1;
+            }
         }
         if let Some(ref err) = st.io_error {
             return Err(Error::Io(err.to_io()));
@@ -303,6 +319,10 @@ impl WalWriter {
                 worker_busy: false,
                 #[cfg(test)]
                 worker_exited: false,
+                #[cfg(test)]
+                commit_waiters: 0,
+                #[cfg(test)]
+                space_waiters: 0,
             }),
             worker_cv: Condvar::new(),
             commit_cv: Condvar::new(),
@@ -406,6 +426,12 @@ impl WalWriter {
         );
     }
 
+    /// Lock-free check for whether the background WAL writer is poisoned.
+    #[inline]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.shared.poisoned.load(Ordering::Acquire)
+    }
+
     /// Returns `Err(Error::Io)` with the original OS error if the background WAL writer is poisoned.
     #[inline]
     pub(crate) fn check_poisoned(&self) -> Result<()> {
@@ -481,7 +507,15 @@ impl WalWriter {
         let drain_dur = t_start.map(|t| t.elapsed()).unwrap_or_default();
 
         while st.synced_lsn < target_lsn && st.io_error.is_none() {
+            #[cfg(test)]
+            {
+                st.commit_waiters += 1;
+            }
             st = self.shared.commit_cv.wait(st).unwrap();
+            #[cfg(test)]
+            {
+                st.commit_waiters -= 1;
+            }
         }
         self.shared.sync_begin_ns.store(0, Ordering::Relaxed);
 
@@ -514,10 +548,14 @@ impl WalWriter {
     /// Synchronously stop and join the WAL worker thread. Safe to call multiple times.
     pub fn shutdown(&self) {
         let handle = {
-            let mut st = self.shared.queue_mu.lock().unwrap();
+            let mut st = self
+                .shared
+                .queue_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             st.queue.push_back(WorkItem::Shutdown);
             self.shared.worker_cv.notify_one();
-            self.worker.lock().unwrap().take()
+            self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
         };
         if let Some(h) = handle {
             let _ = h.join();
@@ -558,19 +596,36 @@ fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<(File
 }
 
 fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
-    #[cfg(test)]
-    struct WorkerExitGuard<'a>(&'a Shared);
-    #[cfg(test)]
+    struct WorkerExitGuard<'a> {
+        shared: &'a Shared,
+        clean_shutdown: bool,
+    }
     impl Drop for WorkerExitGuard<'_> {
         fn drop(&mut self) {
-            let mut st = self.0.queue_mu.lock().unwrap_or_else(|e| e.into_inner());
-            st.worker_busy = false;
-            st.worker_exited = true;
-            self.0.commit_cv.notify_all();
+            let mut st = self
+                .shared
+                .queue_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.clean_shutdown && st.io_error.is_none() {
+                st.io_error = Some(StoredIoError::from_io(&std::io::Error::other(
+                    "WAL worker thread terminated unexpectedly",
+                )));
+                self.shared.poisoned.store(true, Ordering::Release);
+            }
+            #[cfg(test)]
+            {
+                st.worker_busy = false;
+                st.worker_exited = true;
+            }
+            self.shared.commit_cv.notify_all();
+            self.shared.space_cv.notify_all();
         }
     }
-    #[cfg(test)]
-    let _exit_guard = WorkerExitGuard(&shared);
+    let mut exit_guard = WorkerExitGuard {
+        shared: &shared,
+        clean_shutdown: false,
+    };
 
     let mut file_bytes: u64 = FILE_HEADER_SIZE as u64;
     let mut last_synced_file_bytes: u64 = FILE_HEADER_SIZE as u64;
@@ -747,6 +802,17 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
                     shutdown = true;
                     break;
                 }
+                #[cfg(test)]
+                WorkItem::PanicForTest(gate) => {
+                    if let Some(gate) = gate {
+                        let (mu, cv) = &*gate;
+                        let mut go = mu.lock().unwrap();
+                        while !*go {
+                            go = cv.wait(go).unwrap();
+                        }
+                    }
+                    panic!("injected WAL worker panic for test");
+                }
             }
         }
 
@@ -755,6 +821,7 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
             for c in pending_chunks.drain(..) {
                 shared.return_buf(c.data);
             }
+            exit_guard.clean_shutdown = true;
             return;
         }
     }
@@ -1547,6 +1614,134 @@ mod tests {
         ));
         drop(db2);
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn worker_panic_poisons_and_wakes_sync_and_backpressured_producer() {
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use super::{MAX_QUEUED_BYTES, SealedChunk, WalWriter, WorkItem};
+
+        let _io_lock = crate::os::fault::io_test_lock();
+        let dir = fresh_dir("worker-panic-wakeup");
+        let _ = fs::create_dir_all(&dir);
+        let wal = Arc::new(
+            WalWriter::start(
+                &dir,
+                0,
+                1,
+                64 * 1024 * 1024,
+                16 * 1024,
+                0,
+                false,
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+
+        // First check: hold the worker on a gate, prove `sync()` is parked in `commit_cv.wait()`,
+        // then release the gate so the worker unwinds and wakes `sync()` with `Error::Io`.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let mut st = wal.shared.queue_mu.lock().unwrap();
+            st.queue
+                .push_back(WorkItem::PanicForTest(Some(Arc::clone(&gate))));
+            wal.shared.worker_cv.notify_one();
+        }
+        let (sync_tx, sync_rx) = mpsc::channel();
+        let wal_c = Arc::clone(&wal);
+        let sync_thread = thread::spawn(move || {
+            let _ = sync_tx.send(wal_c.sync());
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if wal.shared.queue_mu.lock().unwrap().commit_waiters == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for sync() to park on commit_cv"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let (mu, cv) = &*gate;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let err = sync_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sync() must wake promptly after worker panic instead of hanging")
+            .expect_err("sync must fail after worker panic");
+        sync_thread.join().expect("sync thread must not panic");
+        assert!(
+            matches!(err, Error::Io(_)),
+            "expected Error::Io, got {err:?}"
+        );
+        assert!(matches!(wal.check_poisoned(), Err(Error::Io(_))));
+        drop(wal);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Second check: prove a backpressured producer is parked in `space_cv.wait()`, then
+        // trigger a worker unwind and verify bounded wakeup with `Error::Io`.
+        let dir2 = fresh_dir("worker-panic-space-cv");
+        let _ = fs::create_dir_all(&dir2);
+        let wal2 = WalWriter::start(
+            &dir2,
+            0,
+            1,
+            64 * 1024 * 1024,
+            16 * 1024,
+            0,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let shared = Arc::clone(&wal2.shared);
+        {
+            let mut st = shared.queue_mu.lock().unwrap();
+            st.queued_bytes = MAX_QUEUED_BYTES;
+        }
+        let (prod_tx, prod_rx) = mpsc::channel();
+        let shared_c = Arc::clone(&shared);
+        let prod = thread::spawn(move || {
+            let res = shared_c.enqueue_chunk(SealedChunk {
+                data: vec![0u8; 64],
+                payload_crc: 0,
+            });
+            let _ = prod_tx.send(res);
+        });
+        let prod_wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if shared.queue_mu.lock().unwrap().space_waiters == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < prod_wait_deadline,
+                "timed out waiting for producer to park on space_cv"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let mut st = shared.queue_mu.lock().unwrap();
+            st.queue.push_back(WorkItem::PanicForTest(None));
+            shared.worker_cv.notify_one();
+        }
+        let prod_res = prod_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("backpressured producer must wake promptly after worker panic");
+        prod.join().expect("producer thread must not panic");
+        assert!(
+            matches!(prod_res, Err(Error::Io(_))),
+            "backpressured producer must wake with Error::Io, got {prod_res:?}"
+        );
+        drop(wal2);
         let _ = fs::remove_dir_all(&dir2);
     }
 }

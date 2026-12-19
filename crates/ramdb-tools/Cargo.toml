@@ -8,4 +8,6 @@ publish = false
 
 [dependencies]
 ramdb = { path = "../ramdb" }
+ramdb-shard = { path = "../ramdb-shard" }
+ramdb-tx = { path = "../ramdb-tx" }
 libc = "0.2"

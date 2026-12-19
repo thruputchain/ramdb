@@ -115,7 +115,7 @@ fn main() {
     let shardd_bin = exe.parent().unwrap().join("shardd");
     assert!(
         shardd_bin.is_file(),
-        "shardd binary missing beside shard_bench"
+        "shardd binary missing beside shard_bench; run `cargo build --release -p ramdb-shard --bin shardd` first"
     );
 
     let db_cfg = Config {

@@ -76,6 +76,9 @@ pub struct ShardedTxConfig {
     ///    until the background shipper observes `ErrorCode::Fenced`.
     /// 2. Configure shard servers with `ring_capacity > max_inflight_epochs` so readers pinned at
     ///    `dc_base` do not observe spurious [`TxError::SnapshotExpired`] while the pipeline drains.
+    /// 3. Memory scales roughly with `max_inflight_epochs × avg_epoch_bytes × 2` (in-flight
+    ///    overlay entries plus cloned shipping payloads queued for the background shipper, plus
+    ///    any epochs pinned by long-lived open transactions).
     pub max_inflight_epochs: usize,
 }
 
@@ -139,6 +142,11 @@ struct AsyncShipper {
     join: JoinHandle<()>,
 }
 
+struct TcGcState {
+    failures: u64,
+    last_error: Option<String>,
+}
+
 pub(crate) struct ShardedState {
     /// Owned inline when `max_inflight_epochs == 0` (sync mode); moved into the background
     /// shipper thread by `start_shipper` when `max_inflight_epochs > 0`.
@@ -155,6 +163,11 @@ pub(crate) struct ShardedBackend {
     pub(crate) overlay: Arc<TcOverlay>,
     pub(crate) read_pool: ShardReadPool,
     pub(crate) state: Mutex<ShardedState>,
+    /// Leaf mutex so `TxEngine::stats()` can read TC GC failure status without blocking on
+    /// `state` during shard commits or async shipping backpressure.
+    tc_gc_state: Mutex<TcGcState>,
+    #[cfg(test)]
+    test_max_batch_frame_bytes: std::sync::atomic::AtomicUsize,
     shipper: OnceLock<AsyncShipper>,
     pub(crate) torn_tail_bytes_truncated: u64,
     pub(crate) torn_tail_reason: Option<TornTailReason>,
@@ -172,10 +185,9 @@ impl Drop for ShardedBackend {
             let _ = sh.join.join();
             // Run one final opportunistic TC redo-log GC up to the last shard-confirmed LSN.
             let confirmed = self.overlay.dc_confirmed_lsn();
-            if let Ok(mut st) = self.state.lock()
-                && let Err(e) = st.tc_log.confirm_and_gc(confirmed)
-            {
-                log_tc_gc_error(&e);
+            if let Ok(mut st) = self.state.lock() {
+                let res = st.tc_log.confirm_and_gc(confirmed);
+                self.record_tc_gc_result(&res);
             }
         }
     }
@@ -346,7 +358,11 @@ impl ShardedBackend {
         assert_eq!(current_lsn, tc_wal_lsn);
 
         // Opportunistic GC of any closed segments already confirmed by all shards.
+        let mut init_tc_gc_failures = 0u64;
+        let mut init_last_tc_gc_error = None;
         if let Err(e) = tc_log.confirm_and_gc(current_lsn) {
+            init_tc_gc_failures = 1;
+            init_last_tc_gc_error = Some(e.to_string());
             log_tc_gc_error(&e);
         }
 
@@ -370,6 +386,12 @@ impl ShardedBackend {
                 conflict_table,
                 current_lsn,
             }),
+            tc_gc_state: Mutex::new(TcGcState {
+                failures: init_tc_gc_failures,
+                last_error: init_last_tc_gc_error,
+            }),
+            #[cfg(test)]
+            test_max_batch_frame_bytes: std::sync::atomic::AtomicUsize::new(0),
             shipper: OnceLock::new(),
             torn_tail_bytes_truncated,
             torn_tail_reason,
@@ -492,6 +514,45 @@ impl ShardedBackend {
         self.overlay.lsns()
     }
 
+    pub(crate) fn tc_gc_status(&self) -> (u64, Option<String>) {
+        let st = self.tc_gc_state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.failures, st.last_error.clone())
+    }
+
+    fn record_tc_gc_result(&self, res: &io::Result<()>) {
+        {
+            let mut gc = self.tc_gc_state.lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(_) => gc.last_error = None,
+                Err(e) => {
+                    gc.failures += 1;
+                    gc.last_error = Some(e.to_string());
+                }
+            }
+        }
+        if let Err(e) = res {
+            log_tc_gc_error(e);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_max_batch_frame_bytes(&self, limit: usize) {
+        self.test_max_batch_frame_bytes
+            .store(limit, Ordering::Release);
+    }
+
+    #[inline]
+    fn batch_frame_limit(&self) -> usize {
+        #[cfg(test)]
+        {
+            let override_limit = self.test_max_batch_frame_bytes.load(Ordering::Acquire);
+            if override_limit > 0 {
+                return override_limit;
+            }
+        }
+        MAX_FRAME_BYTES
+    }
+
     pub(crate) fn mark_poisoned(&self, reason: &str) {
         self.overlay.mark_poisoned(reason);
     }
@@ -597,6 +658,7 @@ impl ShardedBackend {
                     &shard_bytes,
                     partition,
                     self.num_shards,
+                    self.batch_frame_limit(),
                     &mut scratch_ops,
                     &mut scratch_bytes,
                 )
@@ -690,9 +752,8 @@ impl ShardedBackend {
             }
 
             let confirmed = self.overlay.dc_confirmed_lsn();
-            if let Err(e) = st.tc_log.confirm_and_gc(confirmed) {
-                log_tc_gc_error(&e);
-            }
+            let gc_res = st.tc_log.confirm_and_gc(confirmed);
+            self.record_tc_gc_result(&gc_res);
 
             tx_committed.fetch_add(validated_count, Ordering::Relaxed);
             batches_committed.fetch_add(1, Ordering::Relaxed);
@@ -716,9 +777,8 @@ impl ShardedBackend {
                 st.current_lsn = committed_lsn;
                 self.overlay.advance_sync_lsn(committed_lsn);
 
-                if let Err(e) = st.tc_log.confirm_and_gc(committed_lsn) {
-                    log_tc_gc_error(&e);
-                }
+                let gc_res = st.tc_log.confirm_and_gc(committed_lsn);
+                self.record_tc_gc_result(&gc_res);
 
                 tx_committed.fetch_add(validated_count, Ordering::Relaxed);
                 batches_committed.fetch_add(1, Ordering::Relaxed);
@@ -778,6 +838,7 @@ fn fits_in_batch_shard_limits(
     shard_bytes: &[usize],
     partition: PartitionConfig,
     num_shards: u32,
+    max_frame_bytes: usize,
     next_ops: &mut [usize],
     next_bytes: &mut [usize],
 ) -> bool {
@@ -795,7 +856,7 @@ fn fits_in_batch_shard_limits(
             next_ops[sid] += 1;
             next_bytes[sid] = next_bytes[sid].saturating_add(new_sz);
         }
-        if next_ops[sid] > MAX_APPLY_OPS || next_bytes[sid] > MAX_FRAME_BYTES {
+        if next_ops[sid] > MAX_APPLY_OPS || next_bytes[sid] > max_frame_bytes {
             return false;
         }
     }
@@ -851,6 +912,7 @@ mod tests {
             &shard_bytes,
             part,
             1,
+            MAX_FRAME_BYTES,
             &mut scratch_ops,
             &mut scratch_bytes
         ));
@@ -866,6 +928,7 @@ mod tests {
             &shard_bytes,
             part,
             1,
+            MAX_FRAME_BYTES,
             &mut scratch_ops,
             &mut scratch_bytes
         ));
