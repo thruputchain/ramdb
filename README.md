@@ -130,7 +130,7 @@ RamDB puts more than a decade of Stutsman’s research to work in Thruput’s st
 
 RamDB combines RAMCloud’s in-memory storage model with Silo’s epoch-based group commit. In Thruput, workers apply a block’s updates in parallel and commit them with a single sync.
 
-[Mark Mayo](https://www.vmunix.com/) built [`ramdb-tx`](crates/ramdb-tx/README.md) around Deuteronomy’s idea of separating transaction management from record storage. The same transaction API works with a single embedded database or across a cluster of shards.
+[`ramdb-tx`](crates/ramdb-tx/README.md) was added by [Mark Mayo](https://www.vmunix.com/) for the standalone Rust version, following Deuteronomy’s separation of transaction management from record storage.
 
 ### Parallel execution
 
