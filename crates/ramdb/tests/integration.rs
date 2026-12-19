@@ -209,16 +209,41 @@ fn write_ahead_stats_rollover_and_uncommitted_tail() {
             assert!(st.bytes_early + st.bytes_synced > 0);
         }
 
-        // Write uncommitted records that flush via write-ahead, then close without sync().
+        // Write uncommitted records that flush via write-ahead, wait until the active WAL file
+        // grows on disk, then close cleanly without sync().
+        let total_log_bytes = || -> u64 {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
+                .map(|e| e.metadata().unwrap().len())
+                .sum()
+        };
+        let synced_log_bytes = total_log_bytes();
         for i in 0..200u64 {
             db.put(&key_bytes(90_000 + i), &val_bytes(i, 200)).unwrap();
         }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while total_log_bytes() <= synced_log_bytes {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for write-ahead chunk to flush to disk"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
-    // Verify leaves uncommitted tail in place; open truncates it cleanly.
+    // Clean shutdown truncates unsynced write-ahead chunks back to the last synced commit,
+    // so both strict verify and reopen see a clean tail with zero torn bytes.
     assert_eq!(Database::verify(dir.path()).unwrap(), 3);
+    let rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
+    assert_eq!(rep.loaded_lsn, 3);
+    assert_eq!(rep.torn_tail_bytes, 0);
+    assert_eq!(rep.torn_tail_reason, None);
     let db = Database::open(dir.path(), test_cfg()).unwrap();
     assert_eq!(db.stats().current_lsn, 3);
+    assert_eq!(db.stats().torn_tail_bytes_truncated, 0);
+    assert_eq!(db.stats().torn_tail_reason, None);
     assert_eq!(db.stats().items, oracle.len());
     for (k, v) in &oracle {
         assert_eq!(db.get(&key_bytes(*k)).as_ref(), Some(v));
