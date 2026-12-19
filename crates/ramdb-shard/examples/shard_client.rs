@@ -57,7 +57,10 @@ fn replay_and_report(endpoints: [SocketAddr; 2]) -> std::io::Result<()> {
                 value: counts[1].to_le_bytes().to_vec(),
             },
         ];
-        // On error, exit and drop the coordinator. Reconnect before replaying.
+        // Validate blocks before appending them to your durable log so an invalid op can never
+        // be persisted and stall replay. On error from commit_block, exit and drop the
+        // coordinator, then reconnect before replaying.
+        coordinator.validate_block(&block)?;
         coordinator.commit_block(&block, false)?;
     }
 

@@ -939,9 +939,10 @@ impl ShardServer {
         self.addr
     }
 
-    /// Returns `true` if this shard fail-stopped after a fatal storage error and must be restarted.
+    /// Returns `true` if this shard fail-stopped after a fatal storage error or writer panic
+    /// and must be restarted.
     pub fn is_unavailable(&self) -> bool {
-        self.inner.unavailable.load(Ordering::SeqCst)
+        self.inner.unavailable.load(Ordering::SeqCst) || self.inner.writer.is_poisoned()
     }
 
     /// Last background snapshot error observed by this shard, if any.
@@ -975,13 +976,22 @@ impl ShardServer {
             let _ = h.join();
         }
         self.inner.active_conns.lock().unwrap().clear();
-        // Ensure Database drops cleanly (joining any in-flight snapshot and WAL thread).
-        let mut st = self.inner.writer.lock().unwrap();
+        // Ensure Database drops cleanly (joining any in-flight snapshot and WAL thread), even if
+        // a writer thread panicked and poisoned `writer` or `ring`.
+        let mut st = self
+            .inner
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = st.inflight_snap.take() {
             ServerInner::reap_snapshot(&mut st, prev);
         }
         {
-            let mut ring = self.inner.ring.lock().unwrap();
+            let mut ring = self
+                .inner
+                .ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             ring.accepting_reads = false;
             ring.views.clear();
         }
