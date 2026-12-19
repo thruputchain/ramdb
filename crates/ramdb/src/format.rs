@@ -268,6 +268,21 @@ impl FrameHeader {
     }
 }
 
+/// Commit fields accumulated in frame order without retaining per-chunk metadata.
+/// Count in u64 so an oversized batch cannot wrap to a valid u32 commit count.
+#[derive(Default)]
+pub(crate) struct ChunkSummary {
+    pub count: u64,
+    pub crc: u32,
+}
+
+impl ChunkSummary {
+    pub fn push(&mut self, payload_crc: u32) {
+        self.count += 1;
+        self.crc = crc32c_append(self.crc, &payload_crc.to_le_bytes());
+    }
+}
+
 /// 16-byte payload carried by a [`FrameKind::Commit`] frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitPayload {
