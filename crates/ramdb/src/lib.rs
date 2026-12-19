@@ -113,7 +113,12 @@ pub struct Config {
     /// Initial total item capacity hint distributed across `lock_shards` (rounded up per shard
     /// to a power-of-two slot table sized for 7/8 max load; max `2^32`).
     pub initial_buckets: usize,
-    /// Number of lock shards (must be a power of 2; default scales with parallelism, capped at 4096).
+    /// Number of lock shards (must be a power of 2; default `(cores * 16).next_power_of_two().clamp(256, 1024)`).
+    ///
+    /// Each populated shard leases at least one 64 KiB `fresh_head` segment (and up to a second
+    /// 64 KiB `survivor_head` after cleaning), creating a post-churn allocation floor of roughly
+    /// `lock_shards * 64..=128 KiB` regardless of live dataset size. Small embedded databases can
+    /// set a lower value (e.g. `64`); large high-core workloads can set `2048` or `4096`.
     pub lock_shards: usize,
     /// Number of WAL write heads (must be a power of 2; default 8..=64).
     pub write_heads: usize,
@@ -160,7 +165,7 @@ impl Default for Config {
         let cores = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let lock_shards = (cores * 256).next_power_of_two().clamp(256, 4096);
+        let lock_shards = (cores * 16).next_power_of_two().clamp(256, 1024);
         let write_heads = (cores * 2).next_power_of_two().clamp(8, 64);
         Self {
             initial_buckets: 1 << 16,
