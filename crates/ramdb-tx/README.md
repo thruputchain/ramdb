@@ -98,9 +98,9 @@ cargo test -p ramdb-tx
 cargo test --release -p ramdb-tx
 
 # Fused local benchmark
-cargo run --release -p ramdb-tx --bin tx_bench -- --mode local --threads 32 --secs 5
+cargo run --release -p ramdb-tools --bin tx_bench -- --mode local --threads 32 --secs 5
 
 # Disaggregated 4-shard benchmark (sync vs pipelined async)
-cargo run --release -p ramdb-tx --bin tx_bench -- --mode sharded --shards 4 --async-epochs 0 --threads 32 --secs 5
-cargo run --release -p ramdb-tx --bin tx_bench -- --mode sharded --shards 4 --async-epochs 64 --threads 32 --secs 5
+cargo run --release -p ramdb-tools --bin tx_bench -- --mode sharded --shards 4 --async-epochs 0 --threads 32 --secs 5
+cargo run --release -p ramdb-tools --bin tx_bench -- --mode sharded --shards 4 --async-epochs 64 --threads 32 --secs 5
 ```

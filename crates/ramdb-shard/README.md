@@ -84,7 +84,7 @@ The protocol avoids distributed two-phase commit (2PC) by allowing one block in 
   - Explicit initialization (`init_shard`) is separate from opening (`ShardServer::start`), which verifies that `db/` exists and (via `lstat` in `ramdb::recovery::list_db_files`) contains canonical regular WAL or snapshot files rather than symlinks. An empty, wiped, or symlink-only `db/` fails loudly with `NotFound` instead of bootstrapping at LSN 0 and rolling back healthy shards. Interrupted `init_shard` on an empty LSN-0 directory is safely recoverable on retry.
   - `ShardServer` canonicalizes `shard_root` once and holds an exclusive `flock` (`SHARD_LOCK`) for its full lifetime, including across `Truncate` drop/reopen windows.
   - `Hello` checks `(cluster_id, shard_id, num_shards, topology_gen, partition)`, requires strictly monotonic `coordinator_epoch` (bounded by `MAX_EPOCH_JUMP` and rejecting `u64::MAX` to prevent epoch-overflow bricking), atomically persists the new `coordinator_epoch` to `SHARD_META` before acknowledging, and binds write authority (`session_id` + `coordinator_id`) to the winning TCP session. `SHARD_META.last_writer_id` is updated durably only before a session's first history-changing operation (`ApplyBlock` or `Truncate`), never by `Probe` or `Hello` alone. `ProbeOk` and `HelloOk` (`ShardStatus`) include `SHARD_META` (including `last_writer_id`) and each shard's configured `max_item_bytes` so coordinators and `ramdb-tx` can verify write ceilings, heights, and last-writer continuity before fencing or logging.
-  - `ShardServer` enforces a connection cap (`DEFAULT_MAX_CONNECTIONS = 256`), `SO_KEEPALIVE`, separate socket read and write timeouts (`DEFAULT_IDLE_READ_TIMEOUT = 60s` for idle non-writer reaping and mid-frame stalls while quiet active writer sessions stay open between frames; `DEFAULT_WRITE_TIMEOUT = 60s` for response writes, configurable independently via `ShardServer::start_with_timeouts`), per-frame op/key count caps (`MAX_APPLY_OPS`, `MAX_GET_AT_KEYS`), and early rejection of oversized `ApplyBlock` frames on non-writer sessions.
+  - `ShardServer` enforces a connection cap (`DEFAULT_MAX_CONNECTIONS = 256`, excess connections are closed without sending an `Err` frame), `SO_KEEPALIVE`, separate socket read and write timeouts (`DEFAULT_IDLE_READ_TIMEOUT = 60s` for idle non-writer reaping and read stalls while quiet active writer sessions stay open between frames; `DEFAULT_WRITE_TIMEOUT = 60s` for response writes, configurable independently via `ShardServer::start_with_timeouts`), per-frame op/key count caps (`MAX_APPLY_OPS`, `MAX_GET_AT_KEYS`), and early rejection of oversized `ApplyBlock` frames on non-writer sessions. Note that socket read timeouts measure inactivity per `read()` call rather than whole-frame deadlines, so a slow mid-frame trickle can keep a connection open; and while `handle_get_at` drops its pinned `ReadView` before writing to the socket, a stalled/non-reading client can pin up to `MAX_FRAME_BYTES` (~64 MiB) of encoded response buffer per connection until the write timeout fires. Keep `shardd` on a trusted private network.
 - **Zero-2PC block commit (1 RTT + 1 local `fdatasync` per shard):**
   - The caller persists each deterministic block to its consensus/block log before calling `Coordinator::commit_block`.
   - Only one block is in flight at a time, so `ApplyBlock { expected_lsn: H, ... }` implies all shards already confirmed `H`. Each shard installs `db.set_min_retained_lsn(Some(H))` before mutating or snapshotting, guaranteeing local snapshots never reclaim history needed to roll back an incomplete block `H`.
@@ -120,12 +120,12 @@ See [`docs/benchmarks.md`](https://github.com/thruputchain/ramdb/blob/main/docs/
 # and offline reshard)
 cargo test -p ramdb-shard
 
-# Build shardd, cluster_crash_test, and shard_bench
-cargo build --release -p ramdb-shard --bins
+# Build shardd (required beside cluster_crash_test and shard_bench in target/release/)
+cargo build --release -p ramdb-shard --bin shardd
 
 # Multi-process SIGKILL crash test + concurrent GetAt audit + 4 -> 8 offline reshard
-cargo run --release -p ramdb-shard --bin cluster_crash_test -- /tmp/ramdb-cluster-crash 16
+cargo run --release -p ramdb-tools --bin cluster_crash_test -- /tmp/ramdb-cluster-crash 16
 
 # Multi-process throughput, latency, and offline reshard benchmark
-cargo run --release -p ramdb-shard --bin shard_bench -- /tmp/ramdb-shard-bench 4 200000 20000 30 128 8
+cargo run --release -p ramdb-tools --bin shard_bench -- /tmp/ramdb-shard-bench 4 200000 20000 30 128 8
 ```

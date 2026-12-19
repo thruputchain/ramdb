@@ -29,6 +29,8 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "ramdb",
+ "ramdb-shard",
+ "ramdb-tx",
 ]
 
 [[package]]

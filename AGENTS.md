@@ -97,6 +97,7 @@ regression test that reproduces the failure.
 - Prefer self-documenting code over comments that can drift from the implementation.
 - Comment non-obvious invariants, lock ordering, atomic memory ordering, wire/on-disk layouts, and `SAFETY:` preconditions. Avoid line-by-line narration, redundant formulas, and commit-history commentary.
 - Keep `ramdb` core, `ramdb-shard`, and `ramdb-tx` strictly `libc`-only with `crates/ramdb/src/map.rs` and `crates/ramdb-tx/src/` 100% safe Rust.
+- **Binary placement:** Published crates (`ramdb`, `ramdb-shard`, `ramdb-tx`) ship their library plus only binaries users run in production (currently `shardd` in `ramdb-shard`). Crash oracles, benchmarks, and probes live in `ramdb-tools` (`publish = false`).
 
 Read [religion.md](docs/religion.md) for core systems beliefs and engineering
 invariants, [architecture.md](docs/architecture.md) for the lock order,
@@ -115,7 +116,7 @@ directories. Never point them at an application database.
 | --- | --- |
 | Map, readers or GC | `cargo test -p ramdb --test integration` for pinned views, concurrent reads and same-key replay. Run `churn` for memory or throughput changes. |
 | WAL, recovery or snapshots | Run the library fault tests, `integration`, `io_faults` and the release `crash_test`. Check reopen, historical reads and rollback across cleanup. |
-| Shard protocol or retention | `cargo test -p ramdb-shard` and the release `cluster_crash_test`. Check fencing, partial commits, replay and resharding. |
+| Shard protocol or retention | `cargo test -p ramdb-shard`, `cargo build --release -p ramdb-shard --bin shardd`, and `cargo run --release -p ramdb-tools --bin cluster_crash_test -- <NEW_DIR> 16`. Check fencing, partial commits, replay and resharding. |
 | Public API | Run `cargo test --doc --workspace` and the affected examples. Update rustdoc and the relevant guides. |
 | Hot path | Compare before and after with the same workload, build, allocator, storage and sync settings. Follow [benchmarks.md](docs/benchmarks.md). |
 
