@@ -44,8 +44,8 @@ const FRAME_HEADER_SIZE: usize = 24;
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
-    tc_fault::check_op(tc_fault::TcFaultOp::SyncDir)?;
-    File::open(dir)?.sync_all()
+    tc_fault::check_sync_dir(dir)?;
+    ramdb_shard::meta::sync_dir(dir)
 }
 
 #[inline]
@@ -122,8 +122,9 @@ fn set_len_checked(file: &File, len: u64) -> io::Result<()> {
     file.set_len(len)
 }
 
-/// Create `dir` and any missing ancestors, syncing each newly created directory and the
-/// pre-existing parent directory so the directory path itself survives power loss.
+/// Publish each directory entry before creating children. An interrupted call
+/// can leave only its last mkdir waiting for a parent sync. Keep this ordering
+/// local so each sync passes through the TC fault hook even with older shards.
 fn create_dir_all_durable(dir: &Path) -> io::Result<PathBuf> {
     let abs = if dir.is_absolute() {
         dir.to_path_buf()
@@ -132,30 +133,42 @@ fn create_dir_all_durable(dir: &Path) -> io::Result<PathBuf> {
     };
     let mut missing = Vec::new();
     let mut cur = abs.as_path();
-    while !cur.exists() {
-        missing.push(cur.to_path_buf());
-        cur = match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => break,
-        };
-    }
-    let existing_ancestor = cur.to_path_buf();
-    for p in missing.iter().rev() {
-        match fs::create_dir(p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+    loop {
+        match fs::metadata(cur) {
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur);
+                cur = cur.parent().ok_or(e)?;
+            }
             Err(e) => return Err(e),
         }
     }
-    if !missing.is_empty() {
-        for p in missing.iter().rev() {
-            sync_dir(p)?;
-        }
-        if existing_ancestor.exists() {
-            sync_dir(&existing_ancestor)?;
-        }
+
+    let existing = fs::canonicalize(cur)?;
+    if let Some(parent) = existing.parent() {
+        sync_dir(parent)?;
     }
-    fs::canonicalize(&abs)
+    for path in missing.iter().rev() {
+        create_missing_dir(path)?;
+    }
+    let canon = if missing.is_empty() {
+        existing
+    } else {
+        fs::canonicalize(&abs)?
+    };
+    sync_dir(&canon)?;
+    Ok(canon)
+}
+
+fn create_missing_dir(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        Err(e) => return Err(e),
+    }
+    // A concurrent creator may not have synced the entry yet.
+    sync_dir(path.parent().unwrap())
 }
 
 fn sync_file_data(file: &File, full_fsync: bool) -> io::Result<()> {
@@ -1306,6 +1319,7 @@ impl TcLog {
 #[cfg(test)]
 pub(crate) mod tc_fault {
     use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
@@ -1345,6 +1359,7 @@ pub(crate) mod tc_fault {
         spec: Option<FailNth>,
         fired_count: usize,
         first_fired_op: Option<TcFaultOp>,
+        failed_dir: Option<PathBuf>,
     }
 
     impl FaultState {
@@ -1353,6 +1368,7 @@ pub(crate) mod tc_fault {
                 spec: None,
                 fired_count: 0,
                 first_fired_op: None,
+                failed_dir: None,
             }
         }
 
@@ -1360,6 +1376,7 @@ pub(crate) mod tc_fault {
             self.spec = spec;
             self.fired_count = 0;
             self.first_fired_op = None;
+            self.failed_dir = None;
             FAULT_ACTIVE.store(spec.is_some(), Ordering::Release);
         }
     }
@@ -1385,6 +1402,14 @@ pub(crate) mod tc_fault {
 
         pub(super) fn fired_count(&self) -> usize {
             ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).fired_count
+        }
+
+        pub(super) fn failed_dir(&self) -> Option<PathBuf> {
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .failed_dir
+                .clone()
         }
 
         pub(super) fn first_fired_op(&self) -> Option<TcFaultOp> {
@@ -1423,6 +1448,12 @@ pub(crate) mod tc_fault {
             FAULT_ACTIVE.store(false, Ordering::Release);
         }
         Some((partial, err))
+    }
+
+    pub(super) fn check_sync_dir(dir: &Path) -> io::Result<()> {
+        check_op(TcFaultOp::SyncDir).inspect_err(|_| {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).failed_dir = Some(dir.to_path_buf());
+        })
     }
 
     pub(super) fn check_op(op: TcFaultOp) -> io::Result<()> {
@@ -1486,6 +1517,94 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    fn fail_open_sync(guard: &FaultGuard, dir: &Path, skip: usize, expected: &Path) {
+        guard.set(Some(FailNth {
+            skip,
+            persistent: false,
+            partial_write_bytes: None,
+            kind: io::ErrorKind::Other,
+        }));
+        assert!(matches!(
+            TcLog::open(dir, &test_cluster_cfg(), 4096, false),
+            Err(TxError::Storage(ramdb::Error::Io(_)))
+        ));
+        assert_eq!(guard.failed_dir().as_deref(), Some(expected));
+        assert!(!dir.join(TC_LOCK_NAME).exists());
+    }
+
+    #[test]
+    fn durable_mkdir_syncs_a_concurrent_directory_and_rejects_files() {
+        let guard = FaultGuard::disarmed();
+        let dir = TempDirGuard(temp_log_dir("race"));
+        fs::create_dir(&dir.0).unwrap();
+        let leaf = fs::canonicalize(&dir.0).unwrap();
+        guard.set(Some(FailNth {
+            skip: 0,
+            persistent: false,
+            partial_write_bytes: None,
+            kind: io::ErrorKind::Other,
+        }));
+        create_missing_dir(&leaf).unwrap_err();
+        assert_eq!(guard.failed_dir().as_deref(), leaf.parent());
+
+        let file = leaf.join("file");
+        fs::write(&file, []).unwrap();
+        assert_eq!(
+            create_missing_dir(&file).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            create_dir_all_durable(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+    }
+
+    #[test]
+    fn durable_reopen_syncs_parent_and_leaf_before_lock() {
+        let guard = FaultGuard::disarmed();
+        let dir = TempDirGuard(temp_log_dir("reopen"));
+        fs::create_dir(&dir.0).unwrap();
+        let leaf = fs::canonicalize(&dir.0).unwrap();
+        fail_open_sync(&guard, &leaf, 0, leaf.parent().unwrap());
+        fail_open_sync(&guard, &leaf, 1, &leaf);
+        guard.set(None);
+        TcLog::open(&leaf, &test_cluster_cfg(), 4096, false).unwrap();
+    }
+
+    #[test]
+    fn durable_reopen_syncs_the_resolved_parent_through_a_symlink() {
+        let guard = FaultGuard::disarmed();
+        let dir = TempDirGuard(temp_log_dir("symlink"));
+        let target = dir.0.join("logs/tc");
+        fs::create_dir_all(&target).unwrap();
+        let alias = dir.0.join("alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let leaf = fs::canonicalize(target).unwrap();
+        fail_open_sync(&guard, &alias, 0, leaf.parent().unwrap());
+    }
+
+    #[test]
+    fn durable_creation_syncs_each_entry_before_descending() {
+        let guard = FaultGuard::disarmed();
+        let dir = TempDirGuard(temp_log_dir("nested"));
+        fs::create_dir(&dir.0).unwrap();
+        let root = fs::canonicalize(&dir.0).unwrap();
+        let child = root.join("subdir");
+        let leaf = child.join("tc");
+        fail_open_sync(&guard, &leaf, 0, root.parent().unwrap());
+        assert!(!child.exists());
+        fail_open_sync(&guard, &leaf, 1, &root);
+        assert!(child.is_dir());
+        assert!(!leaf.exists());
+        fail_open_sync(&guard, &leaf, 0, &root);
+        assert!(!leaf.exists());
+        fail_open_sync(&guard, &leaf, 1, &child);
+        assert!(leaf.is_dir());
+
+        let fresh = root.join("fresh");
+        fail_open_sync(&guard, &fresh, 2, &fresh);
     }
 
     #[test]
