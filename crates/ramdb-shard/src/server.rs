@@ -1211,7 +1211,7 @@ mod tests {
         .unwrap();
 
         guard.clear();
-        guard.set_fail_on(Some(MetaIoOp::SyncDir));
+        guard.set_fail_on(Some(MetaIoOp::SyncDir(inner1.shard_root.clone())));
         let mut resp_buf = Vec::new();
         let reply = inner1.handle_request(
             1,
@@ -1269,7 +1269,7 @@ mod tests {
         ));
 
         guard.clear();
-        guard.set_fail_on(Some(MetaIoOp::SyncDir));
+        guard.set_fail_on(Some(MetaIoOp::SyncDir(inner2.shard_root.clone())));
         let reply_apply = inner2.handle_request(
             1,
             BorrowedRequest::ApplyBlock {

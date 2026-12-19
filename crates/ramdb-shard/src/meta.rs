@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use ramdb::crc32c::crc32c;
@@ -285,11 +286,19 @@ fn sync_meta_tmp(file: &File) -> io::Result<()> {
 /// retrying `EINTR` via `std::fs::File::sync_all`).
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
-    meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::SyncDir)?;
-    File::open(dir)?.sync_all()
+    meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::SyncDir(dir.to_path_buf()))?;
+
+    // An existing path can be a FIFO. Do not wait for a writer.
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(dir)?
+        .sync_all()
 }
 
-/// Create `dir` (and any missing ancestors), syncing each newly created directory and its parent.
+/// Create `dir` and any missing ancestors. Sync the deepest existing entry before
+/// descending, each new entry before creating a child, and the final directory.
+/// This requires read access to the parent of the deepest existing directory.
 pub fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
     let abs = if dir.is_absolute() {
         dir.to_path_buf()
@@ -298,34 +307,35 @@ pub fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
     };
     let mut missing: Vec<PathBuf> = Vec::new();
     let mut cur = abs.as_path();
-    while !cur.exists() {
+    while !cur.try_exists()? {
         missing.push(cur.to_path_buf());
         match cur.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
             _ => break,
         }
     }
+    // A previous creator may have stopped between mkdir and its parent sync.
+    if let Some(parent) = fs::canonicalize(cur)?.parent() {
+        sync_dir(parent)?;
+    }
     for p in missing.iter().rev() {
-        match fs::create_dir(p) {
-            Ok(()) => {
-                if let Some(parent) = p.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    sync_dir(parent)?;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && p.is_dir() => {}
-            Err(e) => return Err(e),
-        }
+        create_missing_dir(p)?;
     }
-    if !missing.is_empty() {
-        sync_dir(&abs)?;
+    sync_dir(&abs)
+}
+
+fn create_missing_dir(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        Err(e) => return Err(e),
     }
-    Ok(())
+    // A concurrent creator may not have synced the entry yet.
+    sync_dir(path.parent().unwrap())
 }
 
 /// Atomically create a brand-new leaf directory at `dir` (failing with `AlreadyExists` if
-/// `dir` already exists), durably syncing any newly created parents, `dir`'s parent, and `dir`.
+/// `dir` already exists), durably syncing the parent path, `dir`'s parent, and `dir`.
 pub fn create_dir_exclusive_durable(dir: &Path) -> io::Result<()> {
     let abs = if dir.is_absolute() {
         dir.to_path_buf()
@@ -334,7 +344,6 @@ pub fn create_dir_exclusive_durable(dir: &Path) -> io::Result<()> {
     };
     if let Some(parent) = abs.parent()
         && !parent.as_os_str().is_empty()
-        && !parent.exists()
     {
         create_dir_all_durable(parent)?;
     }
@@ -492,14 +501,15 @@ impl SipHasher24 {
 #[cfg(test)]
 pub(crate) mod meta_io_hook {
     use std::io;
+    use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) enum MetaIoOp {
         WriteTmp,
         SyncTmp,
         Rename,
-        SyncDir,
+        SyncDir(PathBuf),
     }
 
     struct HookState {
@@ -554,9 +564,9 @@ pub(crate) mod meta_io_hook {
     pub(crate) fn record_and_check(op: MetaIoOp) -> io::Result<()> {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if st.recording {
-            st.ops.push(op);
+            st.ops.push(op.clone());
         }
-        if st.fail_on == Some(op) {
+        if st.fail_on.as_ref() == Some(&op) {
             return Err(io::Error::other(format!(
                 "injected SHARD_META {op:?} failure"
             )));
@@ -569,6 +579,87 @@ pub(crate) mod meta_io_hook {
 mod tests {
     use super::meta_io_hook::{MetaIoGuard, MetaIoOp};
     use super::*;
+
+    fn syncs(paths: &[&Path]) -> Vec<MetaIoOp> {
+        paths
+            .iter()
+            .map(|p| MetaIoOp::SyncDir(p.to_path_buf()))
+            .collect()
+    }
+
+    fn interrupted_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ramdb-shard-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::canonicalize(dir).unwrap()
+    }
+
+    #[test]
+    fn durable_mkdir_syncs_parent_when_another_creator_won() {
+        let guard = MetaIoGuard::start();
+        let root = interrupted_root("race");
+        create_missing_dir(&root).unwrap();
+        assert_eq!(guard.ops(), syncs(&[root.parent().unwrap()]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn durable_reopen_syncs_existing_entry_and_leaf() {
+        let guard = MetaIoGuard::start();
+        let root = interrupted_root("reopen");
+        create_dir_all_durable(&root).unwrap();
+        assert_eq!(guard.ops(), syncs(&[root.parent().unwrap(), &root]));
+
+        let file = root.join("file");
+        fs::write(&file, []).unwrap();
+        assert!(create_dir_all_durable(&file).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn durable_creation_stops_before_descending_past_unsynced_entry() {
+        let guard = MetaIoGuard::start();
+        let root = interrupted_root("nested");
+        let child = root.join("subdir");
+        let leaf = child.join("manifest");
+        guard.set_fail_on(Some(MetaIoOp::SyncDir(root.parent().unwrap().to_owned())));
+        create_dir_all_durable(&leaf).unwrap_err();
+        assert!(!child.exists());
+
+        guard.set_fail_on(Some(MetaIoOp::SyncDir(root.clone())));
+        create_dir_all_durable(&leaf).unwrap_err();
+        assert!(child.is_dir());
+        assert!(!leaf.exists());
+
+        guard.clear();
+        guard.set_fail_on(None);
+        create_dir_all_durable(&leaf).unwrap();
+        assert_eq!(guard.ops(), syncs(&[&root, &child, &leaf]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn durable_exclusive_creation_prepares_existing_parent_first() {
+        let guard = MetaIoGuard::start();
+        let root = interrupted_root("exclusive");
+        let leaf = root.join("shard");
+        guard.set_fail_on(Some(MetaIoOp::SyncDir(root.parent().unwrap().to_owned())));
+        create_dir_exclusive_durable(&leaf).unwrap_err();
+        assert!(!leaf.exists());
+
+        guard.clear();
+        guard.set_fail_on(None);
+        create_dir_exclusive_durable(&leaf).unwrap();
+        assert_eq!(
+            guard.ops(),
+            syncs(&[root.parent().unwrap(), &root, &root, &leaf])
+        );
+        assert_eq!(
+            create_dir_exclusive_durable(&leaf).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn save_atomic_syncs_tmp_renames_and_syncs_dir_in_order() {
@@ -601,7 +692,7 @@ mod tests {
                 MetaIoOp::WriteTmp,
                 MetaIoOp::SyncTmp,
                 MetaIoOp::Rename,
-                MetaIoOp::SyncDir,
+                MetaIoOp::SyncDir(dir.clone()),
             ],
             "save_atomic must write tmp, sync tmp, rename, then sync_dir"
         );
@@ -609,7 +700,7 @@ mod tests {
 
         // Injecting failure on post-rename SyncDir must propagate an error instead of returning Ok.
         guard.clear();
-        guard.set_fail_on(Some(MetaIoOp::SyncDir));
+        guard.set_fail_on(Some(MetaIoOp::SyncDir(dir.clone())));
         let mut next = meta;
         next.coordinator_epoch = 4;
         let err = next
@@ -622,7 +713,7 @@ mod tests {
                 MetaIoOp::WriteTmp,
                 MetaIoOp::SyncTmp,
                 MetaIoOp::Rename,
-                MetaIoOp::SyncDir,
+                MetaIoOp::SyncDir(dir.clone()),
             ]
         );
         drop(guard);
