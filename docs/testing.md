@@ -34,6 +34,11 @@ On pushes and pull requests to `main`, CI runs at the MSRV (Rust 1.96):
   - Continuously commit batches with WAL rollovers and online snapshots, kill child processes with `SIGKILL` at random intervals, and verify `recovered_lsn >= acked_lsn` (or aligned cluster `common_lsn`) and exact deterministic state on every restart.
   - `tc_crash_test` spawns 4 shard child processes and a separate `ramdb-tx` TC child process, stalls `ApplyBlock` delivery to force acked-but-unshipped epochs (including `max_inflight_epochs` backpressure and simultaneous TC + shard `SIGKILL`s), proves `min_shard_lsn < max_acked_lsn` via pre-recovery `Probe`, and verifies exact recovered balances, auxiliary puts/tombstones, acked/aborted/indeterminate tx sets, fencing continuity, and post-genesis `.tlog` GC across cycles (`crates/ramdb-tools/tests/tc_crash.rs` runs a 4-cycle smoke test and `--negative-control`).
 
+## Writing Regression & Trace Tests
+
+- **Negative trace tests must observe existing files:** Any test that asserts an I/O operation (such as `Truncate`, `SyncFile`, or `SyncDir`) did *not* run must ensure the trace harness tracks pre-existing files in the target directory, not only files created after `TraceGuard::start`.
+- **Verify guards against mutants:** When adding a durability, sync, corruption, or negative-trace guard, confirm that removing the production guard makes the regression test fail so the test cannot pass vacuously.
+
 ## Commands
 
 ```bash

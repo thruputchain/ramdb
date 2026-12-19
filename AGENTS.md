@@ -127,6 +127,14 @@ regression test that reproduces the failure.
 - Keep `ramdb` core, `ramdb-shard`, and `ramdb-tx` strictly `libc`-only with `crates/ramdb/src/map.rs` and `crates/ramdb-tx/src/` 100% safe Rust.
 - **Binary placement:** Published crates (`ramdb`, `ramdb-shard`, `ramdb-tx`) ship their library plus only binaries users run in production (currently `shardd` in `ramdb-shard`). Crash oracles, benchmarks, and probes live in `ramdb-tools` (`publish = false`).
 
+### Invariant rules for core changes
+
+- **Identity before tolerance:** Check `magic`, `version`, and `commit.lsn == expected_file_lsn` before entering torn-tail tolerance branches. Never treat a valid salted `Commit` for a later LSN as a torn tail of the current epoch.
+- **Barrier before destructive disk ops:** Never assume prior directory state or an earlier interrupted unlink was synced. Sync the directory before multi-step unlinks on a freshly opened database, keep directory creation durable across crash-and-reopen, and advance `oldest_recoverable_lsn` conservatively if stat or `read_dir` fails after unlinks may have run.
+- **Validate at the single internal owner before mutating:** Enforce config caps, `end_lsn < u64::MAX`, LSN exhaustion, and callback re-entry guards before taking locks, draining write heads, or mutating shard state. Every failure after a WAL append (including panic unwind) must poison the epoch.
+- **Keep sibling paths symmetric:** Reuse one `EINTR`-safe read helper across recovery paths, keep same-epoch dirty-shard marking consistent across `put` and `remove`, and check exact reachable integer ranges for partial multi-byte prefixes.
+- **Prove guards fail on mutants:** When adding a durability, sync, corruption, or negative-trace guard, verify that removing the production guard fails the regression test. For negative trace tests, ensure `TraceGuard` observes pre-existing directory inodes, not only newly created files.
+
 Read [religion.md](docs/religion.md) for core systems beliefs and engineering
 invariants, [architecture.md](docs/architecture.md) for the lock order,
 visibility rules and failure semantics, and
