@@ -821,12 +821,6 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
             for c in pending_chunks.drain(..) {
                 shared.return_buf(c.data);
             }
-            if file_bytes > last_synced_file_bytes {
-                // Best-effort truncate unsynced write-ahead chunks so a clean shutdown does not
-                // surface as a torn WAL tail on the next open. No extra fsync: power loss before
-                // metadata persistence still falls back safely to torn-tail recovery.
-                let _ = set_len(&file, last_synced_file_bytes);
-            }
             exit_guard.clean_shutdown = true;
             return;
         }

@@ -235,22 +235,38 @@ fn write_ahead_stats_rollover_and_uncommitted_tail() {
         }
     }
 
-    // Clean shutdown truncates unsynced write-ahead chunks back to the last synced commit,
-    // so both strict verify and reopen see a clean tail with zero torn bytes.
+    // Recovery owns uncommitted WAL tail cleanup: clean shutdown leaves already-flushed
+    // write-ahead chunks for recovery, which reports them distinctly as UncommittedDataChunk
+    // (not damage) and truncates them on writable open.
     assert_eq!(Database::verify(dir.path()).unwrap(), 3);
     let rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
     assert_eq!(rep.loaded_lsn, 3);
-    assert_eq!(rep.torn_tail_bytes, 0);
-    assert_eq!(rep.torn_tail_reason, None);
+    assert!(
+        rep.torn_tail_bytes >= 2048,
+        "expected flushed uncommitted chunks in WAL tail, got {}",
+        rep.torn_tail_bytes
+    );
+    assert_eq!(
+        rep.torn_tail_reason,
+        Some(TornTailReason::UncommittedDataChunk)
+    );
     let db = Database::open(dir.path(), test_cfg()).unwrap();
     assert_eq!(db.stats().current_lsn, 3);
-    assert_eq!(db.stats().torn_tail_bytes_truncated, 0);
-    assert_eq!(db.stats().torn_tail_reason, None);
+    assert_eq!(db.stats().torn_tail_bytes_truncated, rep.torn_tail_bytes);
+    assert_eq!(
+        db.stats().torn_tail_reason,
+        Some(TornTailReason::UncommittedDataChunk)
+    );
     assert_eq!(db.stats().items, oracle.len());
     for (k, v) in &oracle {
         assert_eq!(db.get(&key_bytes(*k)).as_ref(), Some(v));
     }
     assert_eq!(db.get(&key_bytes(90_000)), None);
+    drop(db);
+    let clean_rep = Database::verify_recoverable(dir.path(), &test_cfg()).unwrap();
+    assert_eq!(clean_rep.loaded_lsn, 3);
+    assert_eq!(clean_rep.torn_tail_bytes, 0);
+    assert_eq!(clean_rep.torn_tail_reason, None);
 }
 
 #[test]

@@ -207,6 +207,9 @@ pub enum TornTailReason {
     /// Truncated `DataChunk` payload at EOF on the final WAL file.
     TruncatedDataChunkPayload,
     /// One or more complete `DataChunk` frames without a following `Commit` frame.
+    ///
+    /// Expected after a crash or a clean close when unsynced write-ahead chunks were already
+    /// flushed to disk without a following `sync()`; does not indicate data corruption.
     UncommittedDataChunk,
     /// Corrupt uncommitted `DataChunk` payload (during spilled-batch verification) with no later valid commit.
     CorruptUncommittedDataChunk,
