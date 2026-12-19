@@ -13,5 +13,5 @@ keywords = ["database", "kv", "sharding", "wal", "ramdb"]
 categories = ["database-implementations", "network-programming"]
 
 [dependencies]
-ramdb = { version = "0.3.0", path = "../ramdb" }
+ramdb = { version = "0.3.1", path = "../ramdb" }
 libc = "0.2"
