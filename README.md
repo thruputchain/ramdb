@@ -77,7 +77,7 @@ See [inventory](crates/ramdb/examples/inventory.rs) for a report that spans a co
 | --- | --- |
 | **`HashMap` / `DashMap`** | Adds crash durability (batched WAL + `fdatasync`), atomic multi-key `ReadView`s, and online snapshots that drop shard locks before disk I/O. If you only need a volatile in-memory map without durability or consistent snapshots, use a plain map directly. |
 | **Redis** | Embedded in-process (no server/network hop), multi-threaded writes and reads, strict per-epoch durability, and consistent multi-key snapshots while writing — single-node, with no built-in replication. |
-| **RocksDB (LSM)** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no compaction stalls or LSM write amplification, and zero C++ toolchain (`libc`-only). |
+| **RocksDB (LSM)** | Trades larger-than-RAM datasets and ordered range scans for RAM-resident latency, no LSM compaction or multi-level LSM write amplification (using bounded incremental in-memory segment cleaning and ~2× disk writes from WAL + full snapshots), and zero C++ toolchain (`libc`-only). |
 | **`redb` / LMDB / SQLite (B-tree)** | Trades disk-backed datasets and range/SQL queries for parallel multi-threaded writes inside an epoch and append-only WAL commits instead of copy-on-write B-tree page amplification. |
 
 **Tradeoffs & non-goals:**

@@ -363,6 +363,13 @@ impl Inner {
         st.last_error = None;
     }
 
+    fn request_gc(&self) {
+        let (mu, cv) = &*self.bg_wakeup;
+        let mut st = mu.lock().unwrap();
+        st.gc_requested = true;
+        cv.notify_one();
+    }
+
     fn request_cleanup(&self) {
         let (mu, cv) = &*self.bg_wakeup;
         let mut st = mu.lock().unwrap();
@@ -1776,13 +1783,19 @@ impl Database {
     }
 
     /// Synchronously run one serialized MVCC version-GC sweep and return reclaimed version count.
+    ///
+    /// If background segment cleaning hits its per-hold victim cap or OOM on any shard, this
+    /// schedules `ramdb-bg` to continue sweeping remaining segments asynchronously.
     pub fn collect_garbage(&self) -> usize {
-        let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
-        let (gc_committed, active_views) = self.inner.tracker.gc_watermark();
-        self.inner
-            .map
-            .gc_dirty_shards(gc_committed, &active_views)
-            .0
+        let sweep = {
+            let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
+            let (gc_committed, active_views) = self.inner.tracker.gc_watermark();
+            self.inner.map.gc_dirty_shards(gc_committed, &active_views)
+        };
+        if sweep.more_clean_work || sweep.hit_oom {
+            self.inner.request_gc();
+        }
+        sweep.reclaimed
     }
 
     /// Set or clear the minimum LSN that background and post-snapshot cleanup must keep
@@ -1992,14 +2005,14 @@ fn background_loop(inner: Arc<Inner>) {
         }
 
         if should_gc {
-            let hit_oom = {
+            let sweep = {
                 let _sweep = inner.gc_sweep_mu.lock().unwrap();
                 let (gc_committed, active_views) = inner.tracker.gc_watermark();
                 #[cfg(test)]
                 sync_point::hit(sync_point::SyncPoint::GcAfterWatermarkBeforeSweep);
-                inner.map.gc_dirty_shards(gc_committed, &active_views).1
+                inner.map.gc_dirty_shards(gc_committed, &active_views)
             };
-            if hit_oom {
+            if sweep.hit_oom {
                 let delay = match gc_retry_delay {
                     None => GC_OOM_RETRY_INITIAL,
                     Some(prev) => prev.saturating_mul(2).min(GC_OOM_RETRY_MAX),
@@ -2009,6 +2022,22 @@ fn background_loop(inner: Arc<Inner>) {
             } else {
                 gc_retry_delay = None;
                 gc_retry_at = None;
+            }
+            if sweep.more_clean_work {
+                // Re-arm `gc_requested` before clearing `st.busy` so idle databases keep
+                // sweeping remaining fragmented segments across bounded lock holds (and
+                // `wait_bg_idle` does not observe a premature idle gap), while still honoring
+                // `stop` and `gc_paused` at the top of the loop.
+                let stop = {
+                    let mut st = mu.lock().unwrap();
+                    if !st.stop {
+                        st.gc_requested = true;
+                    }
+                    st.stop
+                };
+                if !stop {
+                    thread::yield_now();
+                }
             }
         }
 
@@ -2322,6 +2351,152 @@ mod tests {
         assert_eq!(stats.end_lsn, 1);
         assert_eq!(stats.items, 1);
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_gc_bounded_cleaner_reclaims_backlog_without_writes() {
+        let dir = temp_dir("bg_bounded_clean");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 1024,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+
+        // ~4 KiB values -> ~15 items per 64 KiB segment; 600 keys span ~40 segments (>4x the
+        // per-hold victim cap of 8).
+        let val = vec![0x4Au8; 4064];
+        for i in 0..600u32 {
+            db.put(format!("k-{i:04}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+        let segs_full = db.checked_out_segments();
+        assert!(segs_full >= 35, "expected >= 35 segments, got {segs_full}");
+
+        // Pin a view while deleting 80% of keys so all segments become fragmented once unpinned.
+        let pin = db.snapshot();
+        for i in 0..600u32 {
+            if i % 5 != 0 {
+                db.remove(format!("k-{i:04}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+
+        // Dropping the last view with NO subsequent writes or manual `collect_garbage()` calls
+        // must drive `ramdb-bg` through all bounded cleaning slices until fully compacted.
+        drop(pin);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.checked_out_segments() > 12 {
+            assert!(
+                Instant::now() < deadline,
+                "ramdb-bg did not drain bounded cleaning backlog (segs={})",
+                db.checked_out_segments()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let reader = db.reader();
+        for i in 0..600u32 {
+            let k = format!("k-{i:04}");
+            if i % 5 == 0 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_garbage_schedules_bg_continuation_on_budget_exhaustion() {
+        let dir = temp_dir("collect_gc_continue");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 1024,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        db.set_bg_gc_paused(true);
+
+        // 480 keys x 4 KiB = 30 segments. Delete 7 of every 16 keys (~56% live per segment,
+        // above the 50% foreground cap and below the 65% background cap) so all ~30 segments
+        // remain closed victims waiting for background cleaning.
+        let val = vec![0x6Bu8; 4064];
+        for i in 0..480u32 {
+            db.put(format!("c-{i:04}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+        let pin = db.snapshot();
+        for i in 0..480u32 {
+            if i % 16 < 7 {
+                db.remove(format!("c-{i:04}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+        drop(pin);
+
+        // One synchronous call prunes history and cleans only the per-hold victim cap (8),
+        // leaving >20 fragmented segments and re-arming `ramdb-bg`.
+        let _ = db.collect_garbage();
+        let segs_after_one = db.checked_out_segments();
+        assert!(
+            segs_after_one >= 24,
+            "single collect_garbage should clean only a bounded slice (after_one={segs_after_one})"
+        );
+
+        // Unpausing `ramdb-bg` with no new writes must finish the remaining backlog.
+        db.set_bg_gc_paused(false);
+        db.wait_for_background_idle();
+        let segs_final = db.checked_out_segments();
+        assert!(
+            segs_final < segs_after_one && segs_final <= 20,
+            "ramdb-bg did not finish backlog scheduled by collect_garbage (after_one={segs_after_one}, final={segs_final})"
+        );
+
+        let reader = db.reader();
+        for i in 0..480u32 {
+            let k = format!("c-{i:04}");
+            if i % 16 >= 7 {
+                assert_eq!(reader.get(k.as_bytes()).as_deref(), Some(val.as_slice()));
+            } else {
+                assert_eq!(reader.get(k.as_bytes()), None);
+            }
+        }
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_gc_shutdown_during_backlog_exits_cleanly() {
+        let dir = temp_dir("bg_backlog_shutdown");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 2048,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        let val = vec![0x9Cu8; 4064];
+        for i in 0..1024u32 {
+            db.put(format!("s-{i:04}").as_bytes(), &val).unwrap();
+        }
+        db.sync().unwrap();
+        let pin = db.snapshot();
+        for i in 0..1024u32 {
+            if i % 5 != 0 {
+                db.remove(format!("s-{i:04}").as_bytes()).unwrap();
+            }
+        }
+        db.sync().unwrap();
+        drop(pin);
+        // Immediately drop `db` while `ramdb-bg` has a large multi-sweep backlog.
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
