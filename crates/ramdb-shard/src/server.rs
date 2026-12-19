@@ -1147,3 +1147,154 @@ fn handle_connection(stream: Arc<TcpStream>, session_id: u64, inner: Arc<ServerI
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use ramdb::Config;
+
+    use super::*;
+    use crate::meta::meta_io_hook::{MetaIoGuard, MetaIoOp};
+    use crate::meta::{PartitionConfig, ShardMeta};
+
+    fn fresh_shard_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ramdb-shard-srv-meta-guard-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn test_cfg() -> Config {
+        Config {
+            initial_buckets: 128,
+            lock_shards: 16,
+            write_heads: 2,
+            full_fsync: false,
+            ..Config::default()
+        }
+    }
+
+    fn test_meta() -> ShardMeta {
+        ShardMeta {
+            cluster_id: 9,
+            shard_id: 0,
+            num_shards: 1,
+            topology_gen: 1,
+            partition: PartitionConfig {
+                seed_k0: 1,
+                seed_k1: 2,
+                prefix_len: 0,
+            },
+            coordinator_epoch: 0,
+            last_writer_id: None,
+        }
+    }
+
+    #[test]
+    fn hello_and_first_writer_fail_stop_when_shard_meta_sync_dir_fails() {
+        let guard = MetaIoGuard::start();
+
+        // 1. Hello must fail-stop with Unavailable if SHARD_META post-rename sync_dir fails.
+        let dir1 = fresh_shard_dir("hello");
+        let meta = test_meta();
+        init_shard(&dir1, meta, test_cfg()).unwrap();
+        let inner1 = ServerInner::open(
+            &dir1,
+            test_cfg(),
+            8,
+            DEFAULT_MAX_CONNECTIONS,
+            DEFAULT_IDLE_READ_TIMEOUT,
+            DEFAULT_WRITE_TIMEOUT,
+        )
+        .unwrap();
+
+        guard.clear();
+        guard.set_fail_on(Some(MetaIoOp::SyncDir));
+        let mut resp_buf = Vec::new();
+        let reply = inner1.handle_request(
+            1,
+            BorrowedRequest::Hello {
+                cluster_id: meta.cluster_id,
+                shard_id: meta.shard_id,
+                num_shards: meta.num_shards,
+                topology_gen: meta.topology_gen,
+                partition: meta.partition,
+                coordinator_epoch: 1,
+                coordinator_id: 100,
+            },
+            &mut resp_buf,
+        );
+        guard.set_fail_on(None);
+        assert!(matches!(
+            reply,
+            ServerReply::Response(Response::Err {
+                code: ErrorCode::Unavailable,
+                ..
+            })
+        ));
+        assert!(inner1.unavailable.load(Ordering::SeqCst));
+        drop(inner1);
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. First ApplyBlock (persisting last_writer_id) must also fail-stop on SyncDir failure.
+        let dir2 = fresh_shard_dir("first-writer");
+        init_shard(&dir2, meta, test_cfg()).unwrap();
+        let inner2 = ServerInner::open(
+            &dir2,
+            test_cfg(),
+            8,
+            DEFAULT_MAX_CONNECTIONS,
+            DEFAULT_IDLE_READ_TIMEOUT,
+            DEFAULT_WRITE_TIMEOUT,
+        )
+        .unwrap();
+        let reply_hello = inner2.handle_request(
+            1,
+            BorrowedRequest::Hello {
+                cluster_id: meta.cluster_id,
+                shard_id: meta.shard_id,
+                num_shards: meta.num_shards,
+                topology_gen: meta.topology_gen,
+                partition: meta.partition,
+                coordinator_epoch: 1,
+                coordinator_id: 200,
+            },
+            &mut resp_buf,
+        );
+        assert!(matches!(
+            reply_hello,
+            ServerReply::Response(Response::HelloOk(_))
+        ));
+
+        guard.clear();
+        guard.set_fail_on(Some(MetaIoOp::SyncDir));
+        let reply_apply = inner2.handle_request(
+            1,
+            BorrowedRequest::ApplyBlock {
+                expected_lsn: 0,
+                force_snapshot: false,
+                ops: vec![BorrowedWriteOp::Put {
+                    key: b"k",
+                    value: b"v",
+                }],
+            },
+            &mut resp_buf,
+        );
+        guard.set_fail_on(None);
+        assert!(matches!(
+            reply_apply,
+            ServerReply::Response(Response::Err {
+                code: ErrorCode::Unavailable,
+                ..
+            })
+        ));
+        assert!(inner2.unavailable.load(Ordering::SeqCst));
+        drop(inner2);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+}
