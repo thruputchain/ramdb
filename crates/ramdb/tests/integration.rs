@@ -1028,6 +1028,9 @@ fn sync_history_tracks_published_epochs_and_resets_on_reopen() {
     assert!(last.bytes_synced > 0);
     drop(db);
     assert!(reader.recent_syncs().is_none());
+    let reopened = Database::open(dir.path(), test_cfg()).unwrap();
+    assert!(reopened.reader().recent_syncs().unwrap().is_empty());
+    drop(reopened);
     let db = Database::open(
         dir.path(),
         Config {

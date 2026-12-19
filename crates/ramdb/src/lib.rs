@@ -90,7 +90,7 @@ use std::time::{Duration, Instant};
 pub use error::{Error, Result};
 pub use format::DEFAULT_MAX_ITEM_BYTES;
 pub use map::MemoryStats;
-pub use recovery::{SnapshotFile, TornTailReason, VerifyReport, WalFile};
+pub use recovery::{TornTailReason, VerifyReport};
 pub use snapshot::{SnapshotStats, SnapshotWriter};
 pub use wal::SyncStats;
 
@@ -144,7 +144,7 @@ pub struct Config {
     /// that run beside a full snapshot had a slightly slower tail with it on. See
     /// `docs/benchmarks.md#block-commits-beside-snapshots`. 1 MiB is the value measured there.
     pub wal_writeback_bytes: usize,
-    /// Collect detailed per-phase timing breakdown in `SyncStats`.
+    /// Collect per-phase [`SyncStats`] and keep the last 128 samples in memory.
     pub collect_sync_stats: bool,
     /// On macOS: `true` (default) uses `fcntl(F_FULLFSYNC)` for power-loss durability;
     /// `false` uses `fsync(2)` (useful for benchmarks without power-loss durability).
@@ -242,9 +242,9 @@ pub struct StorageStats {
     /// Live item counts in shard order, including pending writes.
     pub shard_items: Vec<usize>,
     /// Completed snapshot files in ascending end LSN order.
-    pub snapshots: Vec<SnapshotFile>,
+    pub snapshots: Vec<recovery::SnapshotFile>,
     /// WAL files in ascending start LSN order.
-    pub wals: Vec<WalFile>,
+    pub wals: Vec<recovery::WalFile>,
 }
 
 /// Snapshot of runtime statistics exposed by [`Database::stats`].
@@ -423,7 +423,7 @@ impl Inner {
         cv.notify_one();
     }
 
-    fn stats(&self) -> DbStats {
+    fn stats(&self, current_lsn: u64) -> DbStats {
         let snapshot_in_progress = self.snapshot_running.load(Ordering::Acquire);
         let (active_read_views, oldest_active_view_lsn) = self.tracker.stats();
         let (max_snapshot_end_lsn, min_retained_lsn) = {
@@ -439,7 +439,7 @@ impl Inner {
         };
         DbStats {
             items: self.map.len(),
-            current_lsn: self.tracker.committed_lsn(),
+            current_lsn,
             max_snapshot_end_lsn,
             oldest_recoverable_lsn: self.oldest_recoverable_lsn.load(Ordering::Relaxed),
             min_retained_lsn,
@@ -895,7 +895,7 @@ impl Reader {
     /// Sample runtime counters while the database is open. Fields can change independently.
     /// As with [`Database::stats`], the item count includes pending writes.
     pub fn stats(&self) -> Option<DbStats> {
-        Some(self.open_database()?.stats())
+        Some(self.open_database()?.stats(self.tracker.committed_lsn()))
     }
 
     /// Pin a consistent multi-key [`ReadView`] at the current committed LSN.
@@ -1972,7 +1972,7 @@ impl Database {
 
     /// Return a point-in-time snapshot of runtime metrics.
     pub fn stats(&self) -> DbStats {
-        self.inner.stats()
+        self.inner.stats(self.inner.wal.current_lsn())
     }
 
     /// Return a point-in-time memory and arena breakdown across all shards and the shared

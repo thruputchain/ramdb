@@ -325,6 +325,11 @@ impl WalWriter {
                 io_error: None,
                 synced_lsn: start_lsn,
                 writer_stats: SyncStats::default(),
+                recent_syncs: VecDeque::with_capacity(if collect_sync_stats {
+                    SYNC_HISTORY
+                } else {
+                    0
+                }),
                 #[cfg(test)]
                 worker_busy: false,
                 #[cfg(test)]
@@ -333,11 +338,6 @@ impl WalWriter {
                 commit_waiters: 0,
                 #[cfg(test)]
                 space_waiters: 0,
-                recent_syncs: if collect_sync_stats {
-                    VecDeque::with_capacity(SYNC_HISTORY)
-                } else {
-                    VecDeque::new()
-                },
             }),
             worker_cv: Condvar::new(),
             commit_cv: Condvar::new(),

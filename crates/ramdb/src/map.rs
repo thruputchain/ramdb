@@ -3046,9 +3046,10 @@ impl ShardedMap {
             .sum()
     }
 
-    /// Aggregate counters from independently sampled shards:
+    /// Arena observability for tests:
     /// `(checked_out_segments, mapped_chunks, total_live_bytes, total_used_bytes, relocated_bytes)`.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn arena_stats(&self) -> (usize, usize, usize, usize, u64) {
         let m = self.memory_stats();
         (
