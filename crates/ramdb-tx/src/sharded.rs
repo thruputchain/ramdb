@@ -76,6 +76,9 @@ pub struct ShardedTxConfig {
     ///    until the background shipper observes `ErrorCode::Fenced`.
     /// 2. Configure shard servers with `ring_capacity > max_inflight_epochs` so readers pinned at
     ///    `dc_base` do not observe spurious [`TxError::SnapshotExpired`] while the pipeline drains.
+    /// 3. Memory scales roughly with `max_inflight_epochs × avg_epoch_bytes × 2` (in-flight
+    ///    overlay entries plus cloned shipping payloads queued for the background shipper, plus
+    ///    any epochs pinned by long-lived open transactions).
     pub max_inflight_epochs: usize,
 }
 
@@ -146,6 +149,8 @@ pub(crate) struct ShardedState {
     pub(crate) tc_log: TcLog,
     pub(crate) conflict_table: ConflictTable,
     pub(crate) current_lsn: u64,
+    pub(crate) tc_gc_failures: u64,
+    pub(crate) last_tc_gc_error: Option<String>,
 }
 
 pub(crate) struct ShardedBackend {
@@ -172,10 +177,15 @@ impl Drop for ShardedBackend {
             let _ = sh.join.join();
             // Run one final opportunistic TC redo-log GC up to the last shard-confirmed LSN.
             let confirmed = self.overlay.dc_confirmed_lsn();
-            if let Ok(mut st) = self.state.lock()
-                && let Err(e) = st.tc_log.confirm_and_gc(confirmed)
-            {
-                log_tc_gc_error(&e);
+            if let Ok(mut st) = self.state.lock() {
+                match st.tc_log.confirm_and_gc(confirmed) {
+                    Ok(_) => st.last_tc_gc_error = None,
+                    Err(e) => {
+                        st.tc_gc_failures += 1;
+                        st.last_tc_gc_error = Some(e.to_string());
+                        log_tc_gc_error(&e);
+                    }
+                }
             }
         }
     }
@@ -346,7 +356,11 @@ impl ShardedBackend {
         assert_eq!(current_lsn, tc_wal_lsn);
 
         // Opportunistic GC of any closed segments already confirmed by all shards.
+        let mut init_tc_gc_failures = 0u64;
+        let mut init_last_tc_gc_error = None;
         if let Err(e) = tc_log.confirm_and_gc(current_lsn) {
+            init_tc_gc_failures = 1;
+            init_last_tc_gc_error = Some(e.to_string());
             log_tc_gc_error(&e);
         }
 
@@ -369,6 +383,8 @@ impl ShardedBackend {
                 tc_log,
                 conflict_table,
                 current_lsn,
+                tc_gc_failures: init_tc_gc_failures,
+                last_tc_gc_error: init_last_tc_gc_error,
             }),
             shipper: OnceLock::new(),
             torn_tail_bytes_truncated,
@@ -490,6 +506,11 @@ impl ShardedBackend {
     #[inline]
     pub(crate) fn lsns(&self) -> (u64, u64) {
         self.overlay.lsns()
+    }
+
+    pub(crate) fn tc_gc_status(&self) -> (u64, Option<String>) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.tc_gc_failures, st.last_tc_gc_error.clone())
     }
 
     pub(crate) fn mark_poisoned(&self, reason: &str) {
@@ -690,8 +711,13 @@ impl ShardedBackend {
             }
 
             let confirmed = self.overlay.dc_confirmed_lsn();
-            if let Err(e) = st.tc_log.confirm_and_gc(confirmed) {
-                log_tc_gc_error(&e);
+            match st.tc_log.confirm_and_gc(confirmed) {
+                Ok(_) => st.last_tc_gc_error = None,
+                Err(e) => {
+                    st.tc_gc_failures += 1;
+                    st.last_tc_gc_error = Some(e.to_string());
+                    log_tc_gc_error(&e);
+                }
             }
 
             tx_committed.fetch_add(validated_count, Ordering::Relaxed);
@@ -716,8 +742,13 @@ impl ShardedBackend {
                 st.current_lsn = committed_lsn;
                 self.overlay.advance_sync_lsn(committed_lsn);
 
-                if let Err(e) = st.tc_log.confirm_and_gc(committed_lsn) {
-                    log_tc_gc_error(&e);
+                match st.tc_log.confirm_and_gc(committed_lsn) {
+                    Ok(_) => st.last_tc_gc_error = None,
+                    Err(e) => {
+                        st.tc_gc_failures += 1;
+                        st.last_tc_gc_error = Some(e.to_string());
+                        log_tc_gc_error(&e);
+                    }
                 }
 
                 tx_committed.fetch_add(validated_count, Ordering::Relaxed);

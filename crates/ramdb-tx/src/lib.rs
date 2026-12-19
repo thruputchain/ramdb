@@ -126,6 +126,11 @@ pub struct TxStats {
     pub poisoned: bool,
     /// Last non-fatal background snapshot error observed, if any.
     pub last_snapshot_error: Option<String>,
+    /// Cumulative number of non-fatal TC redo-log GC failures since open (`0` in local mode).
+    pub tc_gc_failures: u64,
+    /// Diagnostic message from the most recent TC redo-log GC failure (cleared on the next
+    /// successful GC; always `None` in local mode).
+    pub last_tc_gc_error: Option<String>,
     /// Trailing WAL bytes truncated as a torn tail when this engine opened (`0` on clean open).
     pub torn_tail_bytes_truncated: u64,
     /// Reason a torn WAL tail was truncated on open, if [`TxStats::torn_tail_bytes_truncated`] > 0.
@@ -633,16 +638,18 @@ impl TxEngine {
 
     /// Return a point-in-time snapshot of transaction engine statistics.
     pub fn stats(&self) -> TxStats {
-        let (current_lsn, dc_confirmed_lsn, last_snapshot_error) = match self.inner.backend {
-            Backend::Local(ref local) => {
-                let lsn = local.latest_lsn();
-                (lsn, lsn, local.last_snapshot_error())
-            }
-            Backend::Sharded(ref sharded) => {
-                let (cur, dc) = sharded.lsns();
-                (cur, dc, None)
-            }
-        };
+        let (current_lsn, dc_confirmed_lsn, last_snapshot_error, tc_gc_failures, last_tc_gc_error) =
+            match self.inner.backend {
+                Backend::Local(ref local) => {
+                    let lsn = local.latest_lsn();
+                    (lsn, lsn, local.last_snapshot_error(), 0, None)
+                }
+                Backend::Sharded(ref sharded) => {
+                    let (cur, dc) = sharded.lsns();
+                    let (gc_failures, gc_err) = sharded.tc_gc_status();
+                    (cur, dc, None, gc_failures, gc_err)
+                }
+            };
         let poisoned = self.inner.poisoned.load(Ordering::Acquire);
         TxStats {
             current_lsn,
@@ -653,6 +660,8 @@ impl TxEngine {
             batches_committed: self.inner.batches_committed.load(Ordering::Relaxed),
             poisoned,
             last_snapshot_error,
+            tc_gc_failures,
+            last_tc_gc_error,
             torn_tail_bytes_truncated: self.inner.torn_tail_bytes_truncated,
             torn_tail_reason: self.inner.torn_tail_reason,
         }

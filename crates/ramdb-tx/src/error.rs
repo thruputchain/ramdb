@@ -19,7 +19,10 @@ pub enum TxError {
     Overloaded(String),
     /// Caller attempted to use or commit a transaction after a prior operation returned an error.
     TxPoisoned,
-    /// Transient read I/O failure; this transaction is aborted while the engine stays healthy.
+    /// Read-side I/O or shard read error (for example a transport failure or unexpected
+    /// `FutureLsn`); this transaction is aborted while the engine stays healthy. Not retried
+    /// automatically by [`crate::TxEngine::transact`] (unlike [`TxError::SnapshotExpired`]);
+    /// callers may open a fresh transaction if the underlying shard issue is transient.
     ReadIo(std::io::Error),
     /// Commit durability is uncertain (for example, WAL `sync()` or shard apply returned an I/O
     /// error). Do NOT blindly retry; reopen the engine and inspect committed state.
