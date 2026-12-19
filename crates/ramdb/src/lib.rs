@@ -113,14 +113,14 @@ pub struct Config {
     /// Initial total item capacity hint distributed across `lock_shards` (rounded up per shard
     /// to a power-of-two slot table sized for 7/8 max load; max `2^32`).
     pub initial_buckets: usize,
-    /// Number of lock shards (must be a power of 2; default `(cores * 16).next_power_of_two().clamp(256, 1024)`).
+    /// Number of lock shards (must be a power of 2 up to 65,536; default `(cores * 16).next_power_of_two().clamp(256, 1024)`).
     ///
     /// Each populated shard leases at least one 64 KiB `fresh_head` segment (and up to a second
     /// 64 KiB `survivor_head` after cleaning), creating a post-churn allocation floor of roughly
     /// `lock_shards * 64..=128 KiB` regardless of live dataset size. Small embedded databases can
     /// set a lower value (e.g. `64`); large high-core workloads can set `2048` or `4096`.
     pub lock_shards: usize,
-    /// Number of WAL write heads (must be a power of 2; default 8..=64).
+    /// Number of WAL write heads (must be a power of 2 up to 65,536; default 8..=64).
     pub write_heads: usize,
     /// Roll over to a new `.log` file after reaching this many bytes.
     pub wal_file_threshold: u64,
@@ -195,11 +195,16 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.lock_shards == 0 || !self.lock_shards.is_power_of_two() {
-            return Err(Error::invalid("lock_shards must be a non-zero power of 2"));
-        }
-        if self.write_heads == 0 || !self.write_heads.is_power_of_two() {
-            return Err(Error::invalid("write_heads must be a non-zero power of 2"));
+        const MAX_PARTITIONS: usize = 65_536;
+        for (name, count) in [
+            ("lock_shards", self.lock_shards),
+            ("write_heads", self.write_heads),
+        ] {
+            if !count.is_power_of_two() || count > MAX_PARTITIONS {
+                return Err(Error::invalid(format!(
+                    "{name} must be a power of 2 in 1..={MAX_PARTITIONS}"
+                )));
+            }
         }
         if self.wal_file_threshold == 0 {
             return Err(Error::invalid("wal_file_threshold must be > 0"));
@@ -486,6 +491,7 @@ impl Inner {
     fn put_internal(&self, tag: u8, key: &[u8], val: &[u8]) -> Result<()> {
         self.check_not_poisoned()?;
         self.validate_key_val(key, val)?;
+        let write_lsn = self.wal.writable_lsn()?;
         let hash = self.map.hash_key(key);
 
         // Lock coupling (`WriteHead -> ShardWriteLock`): concurrent writers to the same key share
@@ -494,7 +500,6 @@ impl Inner {
         let mut head = self.wal.lock_head(hash);
         head.append_put(tag, key, val)?;
         self.mark_epoch_mutated();
-        let write_lsn = self.wal.current_lsn();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
         #[cfg(test)]
         sync_point::hit(sync_point::SyncPoint::WriteAfterWalAppendBeforeShardLock);
@@ -516,13 +521,13 @@ impl Inner {
     fn remove_internal(&self, key: &[u8]) -> Result<()> {
         self.check_not_poisoned()?;
         self.validate_key(key)?;
+        let write_lsn = self.wal.writable_lsn()?;
         let hash = self.map.hash_key(key);
 
         // Same `WriteHead -> ShardWriteLock` lock coupling as `put_internal`.
         let mut head = self.wal.lock_head(hash);
         head.append_remove(key)?;
         self.mark_epoch_mutated();
-        let write_lsn = self.wal.current_lsn();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
         #[cfg(test)]
         sync_point::hit(sync_point::SyncPoint::WriteAfterWalAppendBeforeShardLock);
@@ -903,6 +908,7 @@ impl<'db> Epoch<'db> {
     }
 
     /// Durably commit all pending writes in this epoch and return the new exclusive LSN.
+    /// See [`Database::sync`] for the behavior at `u64::MAX`.
     pub fn sync(mut self) -> Result<u64> {
         self.committed = true;
         self.db.inner.epoch_open.store(false, Ordering::Release);
@@ -1632,6 +1638,9 @@ impl Database {
 
     /// Durably flush all pending writes to the WAL, atomically publish them to committed
     /// readers, and return the new exclusive LSN.
+    ///
+    /// Once this returns `u64::MAX`, the database remains readable. Further writes
+    /// and syncs return [`Error::InvalidArgument`] without poisoning the database.
     pub fn sync(&mut self) -> Result<u64> {
         self.reap_forgotten_epoch();
         self.inner.check_not_poisoned()?;
@@ -1647,6 +1656,8 @@ impl Database {
     /// epoch uncommitted or breaks block-to-LSN alignment. If another snapshot is already
     /// running (or spawning the snapshot thread fails), returns `Ok((end_lsn, handle))` where
     /// `handle.wait()` yields `Err(Error::Busy)` (or `Err(Error::Io)`).
+    /// The final commit can reach `u64::MAX`, which is outside the snapshot range.
+    /// If the snapshot worker starts at that LSN, the handle returns [`Error::InvalidArgument`].
     pub fn sync_and_snapshot(&mut self) -> Result<(u64, SnapshotHandle)> {
         let end_lsn = self.sync()?;
 
@@ -2179,6 +2190,74 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn config_caps_shards_and_write_heads_before_allocation() {
+        let mut cfg = Config {
+            lock_shards: 65_536,
+            write_heads: 65_536,
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+        for count in [1usize << (usize::BITS - 1), 131_072] {
+            cfg.lock_shards = count;
+            assert!(matches!(cfg.validate(), Err(Error::InvalidArgument(_))));
+            cfg.lock_shards = 1;
+            cfg.write_heads = count;
+            assert!(matches!(cfg.validate(), Err(Error::InvalidArgument(_))));
+            cfg.write_heads = 1;
+        }
+    }
+
+    #[test]
+    fn terminal_lsn_keeps_final_commit_readable_without_a_snapshot() {
+        let _io = os::fault::io_test_lock();
+        let dir = temp_dir("terminal_lsn");
+        let cfg = Config {
+            wal_file_threshold: 1, // Roll over to an empty WAL at MAX.
+            full_fsync: false,
+            ..Config::default()
+        };
+        let last = u64::MAX;
+        for invalid in [0, last] {
+            assert!(matches!(
+                SnapshotWriter::create(&dir, invalid, &cfg),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(!dir.try_exists().unwrap());
+        }
+        let mut writer = SnapshotWriter::create(&dir, last - 1, &cfg).unwrap();
+        writer.put(b"k", b"old").unwrap();
+        writer.finish().unwrap();
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        let view = db.snapshot();
+        db.put(b"k", b"final").unwrap();
+        let (lsn, handle) = db.sync_and_snapshot().unwrap();
+        assert_eq!(lsn, last);
+        assert!(matches!(handle.wait(), Err(Error::InvalidArgument(_))));
+        assert!(!dir.join(format!("{last}.snap")).exists());
+        assert!(!dir.join(format!("__{last}.snap.tmp")).exists());
+        assert_eq!(view.get(b"k").unwrap(), b"old");
+        assert_eq!(db.stats().max_snapshot_end_lsn, last - 1);
+        drop(view);
+        for _ in 0..2 {
+            assert!(matches!(
+                db.put(b"k", b"lost"),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(db.remove(b"k"), Err(Error::InvalidArgument(_))));
+            assert!(matches!(db.sync(), Err(Error::InvalidArgument(_))));
+            assert!(!db.is_poisoned());
+            assert_eq!(db.get(b"k").unwrap(), b"final");
+            assert_eq!(db.reader().get(b"k").unwrap(), b"final");
+            drop(db);
+            assert!(dir.join(format!("{last}.log")).is_file());
+            assert_eq!(Database::verify(&dir).unwrap(), last);
+            db = Database::open(&dir, cfg.clone()).unwrap();
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

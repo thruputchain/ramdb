@@ -82,11 +82,17 @@ impl SnapshotWriter {
     /// existing ancestors requires read access to the parent of the deepest one.
     pub fn create(dir: impl AsRef<Path>, end_lsn: u64, cfg: &Config) -> Result<Self> {
         cfg.validate()?;
-        if end_lsn == 0 || end_lsn == u64::MAX {
-            return Err(Error::invalid("snapshot end_lsn must be in 1..u64::MAX"));
-        }
-        let raw_dir = dir.as_ref();
-        let dir = match create_dir_exclusive_durable(raw_dir, cfg.full_fsync) {
+        Self::open_tmp(
+            dir.as_ref(),
+            end_lsn,
+            cfg.max_item_bytes,
+            cfg.full_fsync,
+            true,
+        )
+    }
+
+    fn create_destination(raw_dir: &Path, full_fsync: bool) -> Result<(PathBuf, DirLock)> {
+        let dir = match create_dir_exclusive_durable(raw_dir, full_fsync) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(Error::invalid(format!(
@@ -109,14 +115,7 @@ impl SnapshotWriter {
                 )));
             }
         }
-        Self::open_tmp(
-            dir,
-            end_lsn,
-            cfg.max_item_bytes,
-            cfg.full_fsync,
-            true,
-            Some(lock),
-        )
+        Ok((dir, lock))
     }
 
     /// Internal constructor used by online `write_snapshot_from_view` inside an already-open
@@ -127,24 +126,25 @@ impl SnapshotWriter {
         max_item_bytes: usize,
         full_fsync: bool,
     ) -> Result<Self> {
-        Self::open_tmp(
-            dir.to_path_buf(),
-            end_lsn,
-            max_item_bytes,
-            full_fsync,
-            false,
-            None,
-        )
+        Self::open_tmp(dir, end_lsn, max_item_bytes, full_fsync, false)
     }
 
     fn open_tmp(
-        dir: PathBuf,
+        dir: &Path,
         end_lsn: u64,
         max_item_bytes: usize,
         full_fsync: bool,
         exclusive_tmp: bool,
-        lock: Option<DirLock>,
     ) -> Result<Self> {
+        if end_lsn == 0 || end_lsn == u64::MAX {
+            return Err(Error::invalid("snapshot end_lsn must be in 1..u64::MAX"));
+        }
+        let (dir, lock) = if exclusive_tmp {
+            let (dir, lock) = Self::create_destination(dir, full_fsync)?;
+            (dir, Some(lock))
+        } else {
+            (dir.to_path_buf(), None)
+        };
         let file_salt = crate::os::random_u64()?;
         let tmp_path = dir.join(DbFileName::snapshot_tmp_name(end_lsn));
         let final_path = dir.join(DbFileName::snapshot_name(end_lsn));

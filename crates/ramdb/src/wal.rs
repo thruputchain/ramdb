@@ -396,6 +396,18 @@ impl WalWriter {
         self.cur_lsn.load(Ordering::Acquire)
     }
 
+    /// The exclusive LSN can reach MAX, but no epoch can start there.
+    #[inline]
+    pub fn writable_lsn(&self) -> Result<u64> {
+        let lsn = self.current_lsn();
+        if lsn == u64::MAX {
+            // Preserve a storage error from the last rollover, if any.
+            self.check_poisoned()?;
+            return Err(Error::invalid("WAL LSN space exhausted (u64::MAX)"));
+        }
+        Ok(lsn)
+    }
+
     #[inline]
     pub fn bytes_out(&self) -> u64 {
         self.shared.bytes_out.load(Ordering::Relaxed)
@@ -507,6 +519,8 @@ impl WalWriter {
     /// Caller must ensure no concurrent `lock_head` writers are active (enforced by `Epoch`/`&mut Database`).
     pub fn sync(&self) -> Result<u64> {
         self.check_poisoned()?;
+        let commit_lsn = self.writable_lsn()?;
+        let target_lsn = commit_lsn + 1;
 
         let collect = self.shared.collect_sync_stats;
         let t_start = if collect { Some(Instant::now()) } else { None };
@@ -539,11 +553,6 @@ impl WalWriter {
             }
             drained_chunks.push(SealedChunk { data, payload_crc });
         }
-
-        let commit_lsn = self.cur_lsn.load(Ordering::Relaxed);
-        let target_lsn = commit_lsn.checked_add(1).ok_or_else(|| {
-            Error::Io(std::io::Error::other("WAL LSN space exhausted (u64::MAX)"))
-        })?;
 
         let mut st = self.shared.queue_mu.lock().unwrap();
         if let Some(ref err) = st.io_error {
@@ -1289,6 +1298,24 @@ mod tests {
             std::env::temp_dir().join(format!("ramdb-wal-fault-{name}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn terminal_lsn_sync_leaves_heads_and_timing_untouched() {
+        let _io = crate::os::fault::io_test_lock();
+        let dir = fresh_dir("terminal-lsn");
+        fs::create_dir(&dir).unwrap();
+        let wal =
+            super::WalWriter::start(&dir, u64::MAX, 1, 1024, 0, 0, true, false, None).unwrap();
+        // Seed a head directly to isolate sync's precondition from public write validation.
+        wal.lock_head(0).append_remove(b"key").unwrap();
+        let before = wal.heads[0].0.lock().unwrap().buf.clone();
+        assert!(!before.is_empty());
+        assert!(matches!(wal.sync(), Err(Error::InvalidArgument(_))));
+        assert_eq!(wal.heads[0].0.lock().unwrap().buf, before);
+        assert_eq!(wal.shared.sync_begin_ns.load(Ordering::Relaxed), 0);
+        drop(wal);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Write-ahead seals one 4 KiB chunk per put (see `put_chunks`).
