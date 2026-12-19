@@ -131,14 +131,18 @@ pub struct Config {
     /// pending (`sync_file_range(SYNC_FILE_RANGE_WRITE)`), so the device transfer overlaps the
     /// put phase. Applies to every chunk the WAL thread writes before the commit frame, including
     /// the 256 KiB chunks sealed when `wal_write_ahead_bytes` is 0. Durability still comes from
-    /// the commit's `fdatasync`. The call can block the WAL thread while the device queue is
-    /// full, which slows producers once write-ahead backpressure applies. Any error from the call
-    /// poisons the WAL like a write error, including `ENOSYS`/`EPERM` from a sandbox that denies
-    /// it: leave it at 0 there. No effect on other platforms. 0 (the default) disables.
+    /// the commit's `fdatasync`. The calls run on their own thread (`ramdb-wal-wb`), so the WAL
+    /// thread never waits for a call that blocks while the device queue is full.
+    /// Opening the database makes one call first and fails if it does, for example with
+    /// `ENOSYS`/`EPERM` from a sandbox that denies it: leave it at 0 there. After that, a
+    /// failed call is counted in [`DbStats::wal_writeback_errors`] and skipped. It only loses
+    /// the head start: the commit's `fdatasync` writes the same bytes and reports any
+    /// writeback error the filesystem recorded.
+    /// No effect on other platforms. 0 (the default) disables and starts no thread.
     ///
-    /// Off by default: on a bandwidth-bound device, blocks that commit while a full snapshot is
-    /// writing had a slower tail with it on. See `docs/benchmarks.md#early-writeback`. 1 MiB is
-    /// the value measured there.
+    /// Off by default: on a bandwidth-bound device it lowers the median commit, but commits
+    /// that run beside a full snapshot had a slightly slower tail with it on. See
+    /// `docs/benchmarks.md#block-commits-beside-snapshots`. 1 MiB is the value measured there.
     pub wal_writeback_bytes: usize,
     /// Collect detailed per-phase timing breakdown in `SyncStats`.
     pub collect_sync_stats: bool,
@@ -243,6 +247,9 @@ pub struct DbStats {
     pub wal_bytes_written: u64,
     /// Payload bytes currently queued for the background WAL writer thread.
     pub wal_bytes_queued: usize,
+    /// Early-writeback calls ([`Config::wal_writeback_bytes`]) that failed since open. They do
+    /// not fail a commit: its `fdatasync` reports any writeback error the filesystem recorded.
+    pub wal_writeback_errors: u64,
     /// Total bytes written across completed snapshots since open.
     pub snapshot_bytes_written: u64,
     /// Whether an asynchronous full snapshot is currently running.
@@ -1118,6 +1125,9 @@ impl Database {
         cfg.validate()?;
         let dir = create_dir_all_durable(dir, cfg.full_fsync)?;
         let lock = DirLock::acquire(&dir)?;
+        if cfg.wal_writeback_bytes != 0 {
+            lock.check_writeback()?;
+        }
 
         let mut map = ShardedMap::new(cfg.lock_shards, cfg.initial_buckets)?;
         let info = recovery::recover(
@@ -1839,6 +1849,7 @@ impl Database {
             min_retained_lsn,
             wal_bytes_written: self.inner.wal.bytes_out(),
             wal_bytes_queued: self.inner.wal.bytes_queued(),
+            wal_writeback_errors: self.inner.wal.writeback_errors(),
             snapshot_bytes_written: self.inner.snap_bytes_out.load(Ordering::Relaxed),
             snapshot_in_progress,
             snapshot_failures,

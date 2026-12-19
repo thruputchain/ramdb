@@ -3,7 +3,7 @@
 //! Exercises variable value sizes (16..1400B), removes, continuous committed readers,
 //! and online full snapshots while writes continue.
 //!
-//! Usage: churn NEW_DIRECTORY 0|16384 ROUNDS
+//! Usage: `churn NEW_DIRECTORY 0|16384 ROUNDS [--writeback-bytes N]`
 
 use std::env;
 use std::fs;
@@ -122,10 +122,24 @@ fn verify_all(db: &Database, versions: &[u32], when: &str) {
     eprintln!("verified_{when}={KEYS} live={live}");
 }
 
+/// Removes `--writeback-bytes N` from `args` and returns N (default: the `Config` default).
+fn take_writeback_flag(args: &mut Vec<String>) -> usize {
+    let Some(i) = args.iter().position(|a| a == "--writeback-bytes") else {
+        return Config::default().wal_writeback_bytes;
+    };
+    let Some(n) = args.get(i + 1).and_then(|v| v.parse().ok()) else {
+        eprintln!("--writeback-bytes needs a byte count");
+        process::exit(1);
+    };
+    args.drain(i..i + 2);
+    n
+}
+
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
+    let writeback_bytes = take_writeback_flag(&mut args);
     if args.len() != 4 || (args[2] != "0" && args[2] != "16384") {
-        eprintln!("usage: churn NEW_DIRECTORY 0|16384 ROUNDS");
+        eprintln!("usage: churn NEW_DIRECTORY 0|16384 ROUNDS [--writeback-bytes N]");
         process::exit(1);
     }
     let dir = Path::new(&args[1]);
@@ -138,6 +152,7 @@ fn main() {
     let cfg = Config {
         initial_buckets: 1 << 18,
         wal_write_ahead_bytes: threshold,
+        wal_writeback_bytes: writeback_bytes,
         collect_sync_stats: true,
         full_fsync: false,
         ..Config::default()
@@ -147,6 +162,7 @@ fn main() {
     let keys_per_writer = KEYS / WRITERS;
     let mut writer_versions: Vec<Vec<u32>> = vec![vec![0u32; keys_per_writer]; WRITERS];
 
+    eprintln!("write_ahead={threshold} writeback={writeback_bytes}");
     let total_start = Instant::now();
     {
         let mut db = Database::open(dir, cfg.clone()).expect("open failed");

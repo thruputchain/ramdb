@@ -499,6 +499,7 @@ fn fault_sweep_early_writeback_one_shot_and_persistent() {
     let mut total_steps = 0usize;
     for profile in PROFILES {
         let mut profile_fired_mask = 0u16;
+        let mut runtime_writeback_fired = false;
         let mut skip = 0usize;
         loop {
             let dir = TempDirGuard(fresh_sim_dir("fault-sweep-writeback"));
@@ -542,13 +543,11 @@ fn fault_sweep_early_writeback_one_shot_and_persistent() {
                             valid_states = vec![(lsn, after)];
                         }
                         Err(Error::Io(_)) => {
-                            // A writeback fault stops the WAL thread before the commit frame, and a
-                            // one-shot `fdatasync` fault truncates it back: neither commit may
-                            // survive recovery. Other faults may leave it replayable.
+                            // A one-shot `fdatasync` fault truncates the commit back, so it must
+                            // not survive recovery. Other faults may leave it replayable. A
+                            // runtime writeback fault alone never fails the commit.
                             let first = guard.first_fired_op();
-                            if first == Some(FaultOpKind::Writeback)
-                                || (!profile.persistent && first == Some(FaultOpKind::SyncFile))
-                            {
+                            if !profile.persistent && first == Some(FaultOpKind::SyncFile) {
                                 valid_states = vec![(lsn - 1, before)];
                             }
                             failed_op_seen = true;
@@ -562,18 +561,30 @@ fn fault_sweep_early_writeback_one_shot_and_persistent() {
             let fired = guard.fired_count();
             let first_op = guard.first_fired_op();
             let foreground_fault_fired = guard.foreground_fault_fired();
+            let best_effort_mask = guard.best_effort_op_mask();
             if let Some(op) = first_op {
                 profile_fired_mask |= op.bit();
             }
+            runtime_writeback_fired |= best_effort_mask != 0;
             guard.set(None);
             let ctx = format!(
                 "profile={} skip={skip} fired={fired} first_op={first_op:?} failed_op_seen={failed_op_seen}",
                 profile.name
             );
+            assert_eq!(
+                best_effort_mask & !FaultOpKind::Writeback.bit(),
+                0,
+                "{ctx}: only the writeback thread may absorb a fault"
+            );
             if foreground_fault_fired {
                 assert!(
                     failed_op_seen,
                     "{ctx}: fault fired without surfacing Error::Io"
+                );
+            } else if fired > 0 {
+                assert!(
+                    !failed_op_seen,
+                    "{ctx}: a writeback-thread fault alone failed the workload"
                 );
             }
             verify_recovered_db(&dir.0, &cfg, &valid_states, &ctx)
@@ -605,6 +616,11 @@ fn fault_sweep_early_writeback_one_shot_and_persistent() {
                 profile.name
             );
         }
+        assert!(
+            runtime_writeback_fired,
+            "profile={}: never injected a fault on the writeback thread",
+            profile.name
+        );
     }
     assert!(
         total_steps > 20,

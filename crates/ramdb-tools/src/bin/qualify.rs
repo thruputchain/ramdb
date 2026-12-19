@@ -1,7 +1,7 @@
 //! Fixed qualification benchmark (1M keys x 128B grow, replace, hot-key overwrite,
 //! online snapshot, reopen, and verify).
 //!
-//! Usage: qualify NEW_DIRECTORY [0|16384]
+//! Usage: `qualify NEW_DIRECTORY 0|16384 [WORKERS] [--writeback-bytes N]`
 
 use std::env;
 use std::fs;
@@ -70,19 +70,36 @@ fn write_batch(epoch: &ramdb::Epoch<'_>, offset: usize, pass: usize, workers: us
     });
 }
 
+/// Removes `--writeback-bytes N` from `args` and returns N (default: the `Config` default).
+fn take_writeback_flag(args: &mut Vec<String>) -> usize {
+    let Some(i) = args.iter().position(|a| a == "--writeback-bytes") else {
+        return Config::default().wal_writeback_bytes;
+    };
+    let Some(n) = args.get(i + 1).and_then(|v| v.parse().ok()) else {
+        eprintln!("--writeback-bytes needs a byte count");
+        process::exit(1);
+    };
+    args.drain(i..i + 2);
+    n
+}
+
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
+    let writeback_bytes = take_writeback_flag(&mut args);
     if (args.len() != 3 && args.len() != 4) || (args[2] != "0" && args[2] != "16384") {
-        eprintln!("usage: qualify NEW_DIRECTORY 0|16384 [WORKERS]");
+        eprintln!("usage: qualify NEW_DIRECTORY 0|16384 [WORKERS] [--writeback-bytes N]");
         process::exit(1);
     }
     let dir = Path::new(&args[1]);
     let threshold: usize = args[2].parse().unwrap();
-    let workers: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(8);
-    if workers == 0 {
-        eprintln!("WORKERS must be > 0");
-        process::exit(1);
-    }
+    let workers: usize = match args.get(3).map(|s| s.parse()) {
+        None => 8,
+        Some(Ok(n)) if n > 0 => n,
+        Some(_) => {
+            eprintln!("WORKERS must be a number > 0, got {}", args[3]);
+            process::exit(1);
+        }
+    };
 
     if fs::create_dir(dir).is_err() {
         eprintln!("failed to create directory {}", dir.display());
@@ -92,6 +109,7 @@ fn main() {
     let cfg = Config {
         initial_buckets: 1 << 20,
         wal_write_ahead_bytes: threshold,
+        wal_writeback_bytes: writeback_bytes,
         collect_sync_stats: true,
         full_fsync: false,
         ..Config::default()
@@ -100,7 +118,9 @@ fn main() {
     let avail = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    eprintln!("workers={workers} available={avail} write_ahead={threshold}");
+    eprintln!(
+        "workers={workers} available={avail} write_ahead={threshold} writeback={writeback_bytes}"
+    );
 
     let run_start = Instant::now();
     {
