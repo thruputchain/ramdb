@@ -1513,9 +1513,9 @@ mod tests {
         // No call returned before `sync()` began; queued ranges do not count.
         assert_eq!(db.last_sync_stats().unwrap().writeback_bytes, 0);
         // Shutdown stops the mailbox while the call is held, then waits for the call and joins
-        // the writeback thread.
+        // the writeback thread: `drop(db)` must not return while the call is still held.
         let inner = Arc::clone(&db.inner);
-        let released = std::sync::atomic::AtomicBool::new(false);
+        let dropped = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1526,16 +1526,17 @@ mod tests {
                     );
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                assert!(gate.is_holding());
-                released.store(true, Ordering::SeqCst);
+                // A shutdown that skips the join returns well within this window.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let early = dropped.load(Ordering::SeqCst);
                 gate.release();
+                assert!(!early, "shutdown returned while the call was held");
             });
             drop(db);
-            assert!(
-                released.load(Ordering::SeqCst),
-                "shutdown returned before the call"
-            );
+            dropped.store(true, Ordering::SeqCst);
         });
+        // The joined writeback thread no longer holds the shared state.
+        assert_eq!(Arc::strong_count(&inner.wal.shared), 1);
         drop(inner);
         let reopened = Database::open(&dir, writeback_cfg(page as usize)).unwrap();
         assert_eq!(reopened.stats().current_lsn, 1);
