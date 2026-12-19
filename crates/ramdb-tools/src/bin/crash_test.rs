@@ -65,7 +65,10 @@ fn crash_cfg() -> Config {
         lock_shards: 64,
         write_heads: 8,
         wal_file_threshold: 256 * 1024, // frequent WAL rollovers
-        wal_write_ahead_bytes: 8 * 1024,
+        // An epoch is ~43 KB over 8 heads: 2 KiB write-ahead seals chunks before `sync()`, so
+        // they reach early writeback (Linux) instead of draining with the commit.
+        wal_write_ahead_bytes: 2 * 1024,
+        wal_writeback_bytes: 4 * 1024,
         collect_sync_stats: false,
         full_fsync: false,
         ..Config::default()

@@ -61,6 +61,51 @@ fn sync_file_raw(file: &File, full_fsync: bool) -> io::Result<()> {
     }
 }
 
+/// Starts asynchronous writeback of `[offset, offset + len)` with
+/// `sync_file_range(SYNC_FILE_RANGE_WRITE)`. It does not wait for completion (submission can
+/// block while the device queue is full) and does not make data durable.
+///
+/// Never add `SYNC_FILE_RANGE_WAIT_BEFORE` or `WAIT_AFTER`: a wait reports and consumes the
+/// file's writeback error (errseq), so the commit's later `fdatasync` would succeed over lost
+/// data. `WRITE` alone leaves the error for `fdatasync` to report.
+#[cfg(target_os = "linux")]
+pub fn start_writeback(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    // Linux reads `nbytes == 0` as "to end of file".
+    debug_assert!(len > 0);
+    #[cfg(test)]
+    fault::check_writeback()?;
+    // SAFETY: fd is a valid open file descriptor borrowed from `file`.
+    let rc = unsafe {
+        libc::sync_file_range(
+            file.as_raw_fd(),
+            offset as _,
+            len as _,
+            libc::SYNC_FILE_RANGE_WRITE,
+        )
+    };
+    if rc == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// No-op: early writeback is Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn start_writeback(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
+    Ok(())
+}
+
+/// The system page size in bytes.
+pub fn page_size() -> u64 {
+    // SAFETY: `sysconf` has no preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    assert!(
+        size > 0 && (size as u64).is_power_of_two(),
+        "invalid page size {size}"
+    );
+    size as u64
+}
+
 /// Truncate or extend `file` to `new_len` bytes.
 pub fn set_len(file: &File, new_len: u64) -> io::Result<()> {
     #[cfg(test)]
@@ -489,6 +534,7 @@ pub(crate) mod fault {
         Open = 6,
         ReadDir = 7,
         Read = 8,
+        Writeback = 9,
     }
 
     impl FaultOpKind {
@@ -564,6 +610,11 @@ pub(crate) mod fault {
             raw_os_error: i32,
         },
         FailRemoveFile {
+            skip: usize,
+            raw_os_error: i32,
+        },
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        FailWriteback {
             skip: usize,
             raw_os_error: i32,
         },
@@ -748,6 +799,16 @@ pub(crate) mod fault {
                     Some((*raw_os_error, false))
                 }
             }
+            Some(FaultSpec::FailWriteback { skip, raw_os_error })
+                if kind == FaultOpKind::Writeback =>
+            {
+                if *skip > 0 {
+                    *skip -= 1;
+                    None
+                } else {
+                    Some((*raw_os_error, false))
+                }
+            }
             Some(FaultSpec::FailNth {
                 skip,
                 persistent,
@@ -804,6 +865,11 @@ pub(crate) mod fault {
 
     pub(crate) fn check_read() -> io::Result<()> {
         check_op(FaultOpKind::Read)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_writeback() -> io::Result<()> {
+        check_op(FaultOpKind::Writeback)
     }
 }
 

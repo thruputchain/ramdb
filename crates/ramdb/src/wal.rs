@@ -15,7 +15,10 @@ use crate::format::{
     CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FileKind,
     FrameHeader, FrameKind, MAX_CHUNK_BYTES, encode_put, encode_remove,
 };
-use crate::os::{set_len, sync_dir, sync_file, trace_file_created, write_all_vectored};
+use crate::os::{
+    page_size, set_len, start_writeback, sync_dir, sync_file, trace_file_created,
+    write_all_vectored,
+};
 
 const DEFAULT_HEAD_CHUNK_CAP: usize = 256 * 1024;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
@@ -45,6 +48,12 @@ pub struct SyncStats {
     pub write: Duration,
     /// Time spent in `fdatasync` / `fsync` / `F_FULLFSYNC`.
     pub fdatasync: Duration,
+    /// Time the WAL thread spent starting early writeback
+    /// ([`crate::Config::wal_writeback_bytes`]) since the previous commit.
+    pub writeback: Duration,
+    /// WAL file bytes of this epoch (frame headers included) submitted for early writeback
+    /// before `sync()` began.
+    pub writeback_bytes: usize,
     /// End-to-end wall-clock duration of `sync()`.
     pub total: Duration,
 }
@@ -111,6 +120,9 @@ struct Shared {
     full_fsync: bool,
     collect_sync_stats: bool,
     chunk_seal_bytes: usize,
+    /// Pending bytes that trigger early writeback; 0 disables it (always 0 off Linux).
+    writeback_bytes: u64,
+    page_size: u64,
 
     queue_mu: Mutex<QueueState>,
     worker_cv: Condvar,
@@ -253,6 +265,7 @@ impl WalWriter {
         write_heads: usize,
         file_size_threshold: u64,
         write_ahead_bytes: usize,
+        writeback_bytes: usize,
         collect_sync_stats: bool,
         full_fsync: bool,
         wal_grew_cb: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -273,6 +286,12 @@ impl WalWriter {
             full_fsync,
             collect_sync_stats,
             chunk_seal_bytes,
+            writeback_bytes: if cfg!(target_os = "linux") {
+                writeback_bytes as u64
+            } else {
+                0
+            },
+            page_size: page_size(),
             queue_mu: Mutex::new(QueueState {
                 queue: VecDeque::with_capacity(write_heads * 2 + 4),
                 queued_bytes: 0,
@@ -560,6 +579,7 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
     let mut pending_chunks: Vec<SealedChunk> = Vec::with_capacity(64);
     let mut pending_headers: Vec<[u8; FRAME_HEADER_SIZE]> = Vec::with_capacity(64);
     let mut st_stats = SyncStats::default();
+    let mut writeback = WritebackState::new();
 
     loop {
         {
@@ -598,6 +618,18 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
                             &mut batch_chunk_crcs,
                             None,
                             &mut file_bytes,
+                            &mut st_stats,
+                        )
+                    {
+                        shared.signal_io_error(&err);
+                        return;
+                    }
+                    if should_flush
+                        && let Err(err) = start_writeback_if_due(
+                            &shared,
+                            &file,
+                            file_bytes,
+                            &mut writeback,
                             &mut st_stats,
                         )
                     {
@@ -661,6 +693,7 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
                         return;
                     }
                     last_synced_file_bytes = file_bytes;
+                    writeback.after_commit(file_bytes, shared.page_size);
                     if let Some(s0) = s0 {
                         st_stats.fdatasync = s0.elapsed();
                     }
@@ -691,6 +724,7 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
                                 file_salt = next_salt;
                                 file_bytes = FILE_HEADER_SIZE as u64;
                                 last_synced_file_bytes = FILE_HEADER_SIZE as u64;
+                                writeback = WritebackState::new();
                                 shared
                                     .disk_bytes_out
                                     .fetch_add(FILE_HEADER_SIZE as u64, Ordering::Release);
@@ -724,6 +758,64 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
             return;
         }
     }
+}
+
+/// Early-writeback position in the active WAL file.
+struct WritebackState {
+    /// Offset up to which writeback has been started (page-aligned).
+    off: u64,
+    /// Offset where the current epoch's bytes begin.
+    epoch_start: u64,
+}
+
+impl WritebackState {
+    /// State for a new WAL file, whose header was synced at creation.
+    fn new() -> Self {
+        Self {
+            off: 0,
+            epoch_start: FILE_HEADER_SIZE as u64,
+        }
+    }
+
+    fn after_commit(&mut self, file_bytes: u64, page_size: u64) {
+        self.off = file_bytes & !(page_size - 1);
+        self.epoch_start = file_bytes;
+    }
+}
+
+/// Starts writeback of the whole pages in `[wb.off, file_bytes)` once at least
+/// `shared.writeback_bytes` are pending. The page still being appended stays out of the range,
+/// so the next `writev` does not wait on a page under writeback.
+fn start_writeback_if_due(
+    shared: &Shared,
+    file: &File,
+    file_bytes: u64,
+    wb: &mut WritebackState,
+    st_stats: &mut SyncStats,
+) -> std::io::Result<()> {
+    if shared.writeback_bytes == 0 {
+        return Ok(());
+    }
+    let end = file_bytes & !(shared.page_size - 1);
+    let len = end - wb.off;
+    if len < shared.writeback_bytes {
+        return Ok(());
+    }
+    let t0 = shared
+        .collect_sync_stats
+        .then(|| (Instant::now(), shared.now_ns()));
+    start_writeback(file, wb.off, len)?;
+    if let Some((t0, t0_ns)) = t0 {
+        st_stats.writeback += t0.elapsed();
+        // Count only this epoch's bytes, submitted before `sync()` began: the transfer that can
+        // overlap the put phase.
+        let begin_ns = shared.sync_begin_ns.load(Ordering::Relaxed);
+        if begin_ns == 0 || t0_ns < begin_ns {
+            st_stats.writeback_bytes += end.saturating_sub(wb.off.max(wb.epoch_start)) as usize;
+        }
+    }
+    wb.off = end;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -836,6 +928,175 @@ mod tests {
             std::env::temp_dir().join(format!("ramdb-wal-fault-{name}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Write-ahead seals one 4 KiB chunk per put (see `put_chunks`).
+    #[cfg(target_os = "linux")]
+    fn writeback_cfg(writeback_bytes: usize) -> Config {
+        Config {
+            lock_shards: 16,
+            write_heads: 4,
+            wal_file_threshold: 1 << 30,
+            wal_write_ahead_bytes: 4096,
+            wal_writeback_bytes: writeback_bytes,
+            collect_sync_stats: true,
+            full_fsync: false,
+            ..Config::default()
+        }
+    }
+
+    /// WAL bytes of one `put_chunks` record: frame header + record header + key + value.
+    #[cfg(target_os = "linux")]
+    const CHUNK_WIRE_BYTES: u64 = crate::format::FRAME_HEADER_SIZE as u64 + 4096;
+
+    /// Puts `n` records whose WAL chunks are 4 KiB each, waiting after each put so the WAL thread
+    /// writes every chunk on the write-ahead path (chunks queued together with `Commit` never
+    /// start writeback). Returns the first put error.
+    #[cfg(target_os = "linux")]
+    fn put_chunks(epoch: &crate::Epoch<'_>, first_key: u64, n: u64) -> crate::Result<()> {
+        let mut w = epoch.writer();
+        for k in first_key..first_key + n {
+            w.put(&k.to_le_bytes(), &[0xA5; 4096 - 16])?;
+            epoch.wait_for_wal_idle();
+        }
+        Ok(())
+    }
+
+    /// Number of `put_chunks` records that write at least `pages` whole pages.
+    #[cfg(target_os = "linux")]
+    fn chunks_for_pages(pages: u64) -> u64 {
+        (pages * crate::os::page_size()).div_ceil(CHUNK_WIRE_BYTES) + 1
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn early_writeback_starts_only_once_threshold_is_reached() {
+        let page = crate::os::page_size();
+        let dir = fresh_dir("writeback-threshold");
+        let guard = FaultGuard::disarmed();
+        let mut db = Database::open(&dir, writeback_cfg(3 * page as usize)).unwrap();
+        // Epoch 1 stays below three pages: no writeback.
+        let below = 2 * page / CHUNK_WIRE_BYTES;
+        let epoch = db.begin_epoch();
+        put_chunks(&epoch, 0, below).unwrap();
+        assert_eq!(epoch.sync().unwrap(), 1);
+        let stats = db.last_sync_stats().unwrap();
+        // Pins `CHUNK_WIRE_BYTES`: one 4096 B payload (+ 16 B frame header) per put.
+        assert_eq!(
+            stats.bytes_early + stats.bytes_synced,
+            below as usize * 4096
+        );
+        assert_eq!(stats.writeback_bytes, 0);
+        // Epoch 2 crosses it. Writeback counts only this epoch's bytes, from where epoch 1's
+        // commit ended up to the last whole page submitted, which is less than one threshold
+        // short of the last whole page written.
+        let epoch_start = fs::metadata(dir.join("0.log")).unwrap().len();
+        let above = chunks_for_pages(5);
+        let epoch = db.begin_epoch();
+        put_chunks(&epoch, 1000, above).unwrap();
+        assert_eq!(epoch.sync().unwrap(), 2);
+        let wb = db.last_sync_stats().unwrap().writeback_bytes as u64;
+        let max = ((epoch_start + above * CHUNK_WIRE_BYTES) & !(page - 1)) - epoch_start;
+        assert!(wb <= max, "writeback_bytes={wb} max={max}");
+        assert!(wb > max - 3 * page, "writeback_bytes={wb} max={max}");
+        drop(db);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn early_writeback_off_or_unreachable_makes_no_call() {
+        for writeback_bytes in [0, usize::MAX] {
+            let dir = fresh_dir("writeback-off");
+            // Any writeback call would fail the epoch.
+            let guard = FaultGuard::install(FaultSpec::FailWriteback {
+                skip: 0,
+                raw_os_error: libc::EIO,
+            });
+            let mut db = Database::open(&dir, writeback_cfg(writeback_bytes)).unwrap();
+            // Two epochs: the second starts from a non-zero writeback offset.
+            for lsn in 1..=2u64 {
+                let epoch = db.begin_epoch();
+                put_chunks(&epoch, lsn * 1000, chunks_for_pages(3)).unwrap();
+                assert_eq!(epoch.sync().unwrap(), lsn);
+                assert_eq!(db.last_sync_stats().unwrap().writeback_bytes, 0);
+            }
+            assert_eq!(guard.fired_count(), 0);
+            drop(db);
+            drop(guard);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eio_on_early_writeback_poisons_and_reopens_to_prior_lsn() {
+        let page = crate::os::page_size() as usize;
+        let dir = fresh_dir("writeback-eio");
+        let guard = FaultGuard::disarmed();
+        let mut db = Database::open(&dir, writeback_cfg(page)).unwrap();
+        {
+            let epoch = db.begin_epoch();
+            epoch.writer().put(b"k0", b"v0").unwrap();
+            assert_eq!(epoch.sync().unwrap(), 1);
+        }
+        guard.set(Some(FaultSpec::FailWriteback {
+            skip: 0,
+            raw_os_error: libc::EIO,
+        }));
+        {
+            let epoch = db.begin_epoch();
+            assert!(matches!(
+                put_chunks(&epoch, 100, chunks_for_pages(3)),
+                Err(Error::Io(_))
+            ));
+            assert!(epoch.is_wal_poisoned());
+            assert!(matches!(epoch.sync(), Err(Error::Io(_))));
+        }
+        assert_eq!(guard.fired_count(), 1);
+        guard.set(None);
+        drop(db);
+
+        let reopened = Database::open(&dir, writeback_cfg(page)).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        assert_eq!(reopened.get(b"k0").as_deref(), Some(&b"v0"[..]));
+        assert_eq!(reopened.get(&100u64.to_le_bytes()), None);
+        drop(reopened);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn early_writeback_restarts_from_offset_zero_after_rollover() {
+        let page = crate::os::page_size();
+        let dir = fresh_dir("writeback-rollover");
+        let guard = FaultGuard::disarmed();
+        let cfg = Config {
+            // Each epoch alone crosses the threshold, so every commit rolls over to a new file.
+            wal_file_threshold: 2 * page,
+            ..writeback_cfg(page as usize)
+        };
+        let n = chunks_for_pages(3);
+        let mut db = Database::open(&dir, cfg).unwrap();
+        for lsn in 1..=3u64 {
+            let epoch = db.begin_epoch();
+            put_chunks(&epoch, lsn * 1000, n).unwrap();
+            assert_eq!(epoch.sync().unwrap(), lsn);
+            db.wait_for_background_idle();
+            // A stale offset from the previous file would underflow (debug) or submit a huge
+            // range (release) and break the upper bound.
+            let wb = db.last_sync_stats().unwrap().writeback_bytes as u64;
+            assert!(
+                wb >= page && wb <= n * CHUNK_WIRE_BYTES,
+                "writeback_bytes={wb}"
+            );
+        }
+        assert!(dir.join("2.log").exists());
+        drop(db);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,14 +1,17 @@
 //! Storage probe: measures the flush cost and write bandwidth of the device
 //! that holds NEW_DIR, runs a RamDB epoch sweep there, and compares each
-//! measured sync with the model `flush cost + WAL bytes ÷ bandwidth`.
+//! measured sync with the estimate from `model::predict_sync_s`: the flush cost
+//! plus the WAL transfer that early writeback did not overlap with the puts.
 //!
-//! Usage: storage_probe NEW_DIR [--full-fsync] [--quick]
+//! Usage: storage_probe NEW_DIR [--full-fsync] [--quick] [--writeback-bytes N]
 //!
 //! The probe creates NEW_DIR, writes only inside it and removes it at the end.
 //! It refuses a path that exists. On macOS the probe syncs with `fsync(2)`, as
 //! the benchmarks do; RamDB's default `Config` uses `F_FULLFSYNC`, and
 //! `--full-fsync` measures that. The flag has no effect elsewhere. `--quick`
-//! uses fewer samples and smaller sizes.
+//! uses fewer samples and smaller sizes. `--writeback-bytes N` sets
+//! `Config::wal_writeback_bytes` for the epoch sweep (default: the `Config` default, 0).
+//! It has an effect only on Linux.
 //!
 //! Stdout has one `key=value` line per metric. Scripts parse these names, so
 //! keep them stable. Units follow the suffix: `_us` microseconds, `_ms`
@@ -53,6 +56,7 @@ struct Args {
     dir: PathBuf,
     full_fsync: bool,
     quick: bool,
+    writeback_bytes: usize,
 }
 
 struct Params {
@@ -96,10 +100,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut dir = None;
     let mut full_fsync = false;
     let mut quick = false;
-    for arg in args.iter().skip(1) {
+    let mut writeback_bytes = ramdb::Config::default().wal_writeback_bytes;
+    let mut it = args.iter().skip(1);
+    while let Some(arg) = it.next() {
         match arg.as_str() {
             "--full-fsync" => full_fsync = true,
             "--quick" => quick = true,
+            "--writeback-bytes" => {
+                writeback_bytes = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--writeback-bytes needs a byte count")?;
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
             path if dir.is_none() => dir = Some(PathBuf::from(path)),
             extra => return Err(format!("unexpected argument {extra}")),
@@ -110,6 +122,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         dir,
         full_fsync,
         quick,
+        writeback_bytes,
     })
 }
 
@@ -148,6 +161,8 @@ struct Measured {
     bandwidth: Option<f64>,
     conc_p50: f64,
     conc_p99: f64,
+    /// `wal_writeback_bytes` the sweep ran with, 0 where early writeback does not apply.
+    writeback_bytes: usize,
     rows: Vec<SweepRow>,
 }
 
@@ -177,6 +192,8 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
     put("concurrent_flush_p50_us", us(m.conc_p50));
     put("concurrent_flush_p99_us", us(m.conc_p99));
 
+    put("wal_writeback_bytes", m.writeback_bytes.to_string());
+
     let bw = model_bandwidth(m, model_applies);
     let break_even = bw.map(|b| break_even_bytes(m.flush_p50, b));
     put("break_even_bytes", break_even.map_or_else(na, bytes));
@@ -192,7 +209,7 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
     }
 
     for ((name, _), row) in SIZES.iter().zip(&m.rows) {
-        let pred = bw.map(|b| predict_sync_s(m.flush_p50, row.wal_bytes, b));
+        let pred = bw.map(|b| predict_row(m.flush_p50, row, b));
         put(&format!("sweep_{name}_put_ms"), ms(row.put_s));
         put(&format!("sweep_{name}_sync_ms"), ms(row.sync_s));
         put(
@@ -201,8 +218,31 @@ fn report(m: &Measured, model_applies: bool) -> Vec<(String, String)> {
         );
         put(&format!("sweep_{name}_wal_bytes"), bytes(row.wal_bytes));
         put(&format!("sweep_{name}_early_bytes"), bytes(row.early_bytes));
+        put(
+            &format!("sweep_{name}_writeback_bytes"),
+            bytes(row.writeback_bytes),
+        );
     }
     out
+}
+
+/// Median of the per-epoch predictions. Each epoch's put time and writeback bytes go together,
+/// so medians taken per input would mix different epochs.
+fn predict_row(flush_s: f64, row: &SweepRow, bandwidth_bps: f64) -> f64 {
+    let mut preds: Vec<f64> = row
+        .epochs
+        .iter()
+        .map(|e| {
+            predict_sync_s(
+                flush_s,
+                e.wal_bytes,
+                e.writeback_bytes,
+                e.put_s,
+                bandwidth_bps,
+            )
+        })
+        .collect();
+    percentile(&mut preds, 50.0)
 }
 
 /// Runs all phases and returns the stdout `key=value` pairs in print order.
@@ -293,7 +333,13 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
     let sizes: Vec<u64> = SIZES.iter().map(|&(_, s)| s).collect();
     let rows = phase(
         "epoch sweep",
-        sweep::epoch_sweep(&dir.join("sweep"), &sizes, p.sweep_epochs, ff),
+        sweep::epoch_sweep(
+            &dir.join("sweep"),
+            &sizes,
+            p.sweep_epochs,
+            ff,
+            args.writeback_bytes,
+        ),
     )?;
 
     let m = Measured {
@@ -304,6 +350,11 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
         bandwidth,
         conc_p50,
         conc_p99,
+        writeback_bytes: if cfg!(target_os = "linux") {
+            args.writeback_bytes
+        } else {
+            0
+        },
         rows,
     };
 
@@ -329,17 +380,18 @@ fn run(args: &Args) -> Result<Vec<(String, String)>, String> {
         (None, _) => eprintln!("bandwidth not measured; no model prediction"),
     }
     for ((name, _), row) in SIZES.iter().zip(&m.rows) {
-        let pred = bw.map(|b| predict_sync_s(flush_p50, row.wal_bytes, b));
+        let pred = bw.map(|b| predict_row(flush_p50, row, b));
         eprintln!(
             "sweep {name:>3} ({} B target, {} ops): put {} ms, \
-             sync measured {} ms vs predicted {} ({} of {} WAL bytes early)",
+             sync measured {} ms vs predicted {} ({} of {} WAL bytes early, {} submitted for writeback)",
             row.target_bytes,
             row.ops,
             ms(row.put_s),
             ms(row.sync_s),
             pred.map_or("NA".into(), |s| format!("{} ms", ms(s))),
             bytes(row.early_bytes),
-            bytes(row.wal_bytes)
+            bytes(row.wal_bytes),
+            bytes(row.writeback_bytes)
         );
     }
 
@@ -388,6 +440,14 @@ mod tests {
         assert!(a.quick && !a.full_fsync);
         assert!(parse_args(&["p".into()]).is_err());
         assert!(parse_args(&["p".into(), "/x".into(), "--bogus".into()]).is_err());
+        let a = parse_args(&[
+            "p".into(),
+            "/x".into(),
+            "--writeback-bytes".into(),
+            "4096".into(),
+        ]);
+        assert_eq!(a.unwrap().writeback_bytes, 4096);
+        assert!(parse_args(&["p".into(), "/x".into(), "--writeback-bytes".into()]).is_err());
     }
 
     fn measured(bandwidth: Option<f64>) -> Measured {
@@ -399,6 +459,7 @@ mod tests {
             bandwidth,
             conc_p50: 150e-6,
             conc_p99: 300e-6,
+            writeback_bytes: 0,
             rows: SIZES
                 .iter()
                 .map(|&(_, size)| SweepRow {
@@ -408,6 +469,12 @@ mod tests {
                     sync_s: 2e-3,
                     wal_bytes: size as f64,
                     early_bytes: 0.0,
+                    writeback_bytes: 0.0,
+                    epochs: vec![sweep::EpochSample {
+                        put_s: 1e-3,
+                        wal_bytes: size as f64,
+                        writeback_bytes: 0.0,
+                    }],
                 })
                 .collect(),
         }
@@ -421,16 +488,36 @@ mod tests {
     fn report_prints_every_key_once() {
         let out = report(&measured(Some(1e9)), true);
         let keys: std::collections::HashSet<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(out.len(), 34);
-        assert_eq!(keys.len(), 34);
+        assert_eq!(out.len(), 39);
+        assert_eq!(keys.len(), 39);
         assert!(out.iter().all(|(_, v)| v != "NA"));
+    }
+
+    #[test]
+    fn report_prediction_uses_measured_writeback() {
+        let pred = |m: &Measured| -> Vec<String> {
+            report(m, true)
+                .into_iter()
+                .filter(|(k, _)| k.ends_with("_pred_sync_ms"))
+                .map(|(_, v)| v)
+                .collect()
+        };
+        let mut m = measured(Some(1e9));
+        let without = pred(&m);
+        for e in m.rows.iter_mut().flat_map(|r| &mut r.epochs) {
+            e.put_s = 1.0;
+            e.writeback_bytes = e.wal_bytes;
+        }
+        // Everything written back during a long put phase: only the flush remains.
+        assert!(pred(&m).iter().all(|v| v == &ms(m.flush_p50)));
+        assert_ne!(pred(&m), without);
     }
 
     #[test]
     fn report_prints_na_without_model_bandwidth() {
         // No bandwidth: the bandwidth itself and every model value are NA.
         let out = report(&measured(None), true);
-        assert_eq!(out.len(), 34);
+        assert_eq!(out.len(), 39);
         for (k, v) in &out {
             let want_na = is_model_key(k) || k == "bandwidth_mb_s";
             assert_eq!(v == "NA", want_na, "{k}={v}");
@@ -438,7 +525,7 @@ mod tests {
 
         // tmpfs or ramfs: the bandwidth stays measured, the model values are NA.
         let out = report(&measured(Some(1e9)), false);
-        assert_eq!(out.len(), 34);
+        assert_eq!(out.len(), 39);
         for (k, v) in &out {
             assert_eq!(v == "NA", is_model_key(k), "{k}={v}");
         }

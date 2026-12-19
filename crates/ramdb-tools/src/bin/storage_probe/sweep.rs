@@ -17,7 +17,14 @@ use crate::model::percentile;
 pub const RECORD_BYTES: usize = 144;
 const VALUE_BYTES: usize = 128;
 
-/// Medians over the epochs of one commit size.
+/// One epoch's inputs to the sync model.
+pub struct EpochSample {
+    pub put_s: f64,
+    pub wal_bytes: f64,
+    pub writeback_bytes: f64,
+}
+
+/// Medians over the epochs of one commit size, plus each epoch's model inputs.
 pub struct SweepRow {
     pub target_bytes: u64,
     pub ops: usize,
@@ -25,6 +32,8 @@ pub struct SweepRow {
     pub sync_s: f64,
     pub wal_bytes: f64,
     pub early_bytes: f64,
+    pub writeback_bytes: f64,
+    pub epochs: Vec<EpochSample>,
 }
 
 /// Runs `epochs` epochs for each size in `sizes` with one writer thread.
@@ -37,10 +46,12 @@ pub fn epoch_sweep(
     sizes: &[u64],
     epochs: usize,
     full_fsync: bool,
+    writeback_bytes: usize,
 ) -> ramdb::Result<Vec<SweepRow>> {
     let cfg = Config {
         collect_sync_stats: true,
         full_fsync,
+        wal_writeback_bytes: writeback_bytes,
         ..Config::default()
     };
     let rows = Database::open(dir, cfg).and_then(|mut db| {
@@ -62,6 +73,8 @@ fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Res
     let mut sync_s = Vec::with_capacity(epochs);
     let mut wal_bytes = Vec::with_capacity(epochs);
     let mut early_bytes = Vec::with_capacity(epochs);
+    let mut writeback_bytes = Vec::with_capacity(epochs);
+    let mut samples = Vec::with_capacity(epochs);
     for _ in 0..epochs {
         let epoch = db.begin_epoch();
         let t0 = Instant::now();
@@ -74,7 +87,13 @@ fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Res
         sync_s.push(t1.elapsed().as_secs_f64());
         let stats = db.last_sync_stats().expect("collect_sync_stats is enabled");
         early_bytes.push(stats.bytes_early as f64);
+        writeback_bytes.push(stats.writeback_bytes as f64);
         wal_bytes.push((stats.bytes_early + stats.bytes_synced) as f64);
+        samples.push(EpochSample {
+            put_s: put_s[put_s.len() - 1],
+            wal_bytes: wal_bytes[wal_bytes.len() - 1],
+            writeback_bytes: stats.writeback_bytes as f64,
+        });
     }
     Ok(SweepRow {
         target_bytes,
@@ -83,6 +102,8 @@ fn sweep_size(db: &mut Database, target_bytes: u64, epochs: usize) -> ramdb::Res
         sync_s: percentile(&mut sync_s, 50.0),
         wal_bytes: percentile(&mut wal_bytes, 50.0),
         early_bytes: percentile(&mut early_bytes, 50.0),
+        writeback_bytes: percentile(&mut writeback_bytes, 50.0),
+        epochs: samples,
     })
 }
 
@@ -118,7 +139,7 @@ mod tests {
     #[test]
     fn sweep_reports_one_row_per_size_with_wal_bytes() {
         let dir = std::env::temp_dir().join(format!("storage-probe-sweep-{}", std::process::id()));
-        let rows = epoch_sweep(&dir, &[64 * 1024, 256 * 1024], 2, false).unwrap();
+        let rows = epoch_sweep(&dir, &[64 * 1024, 256 * 1024], 2, false, 0).unwrap();
         assert_eq!(rows.len(), 2);
         for r in &rows {
             assert_eq!(r.ops, r.target_bytes as usize / RECORD_BYTES);
