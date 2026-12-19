@@ -361,6 +361,23 @@ pub(crate) struct Inner {
     pub(crate) snapshot_gate: Mutex<Option<SnapshotGate>>,
 }
 
+/// A successful WAL append must reach the shard before this epoch can commit.
+/// Poison on error or unwind. The shard can unlock first because sync needs
+/// exclusive access to the database after all writers have finished.
+#[must_use]
+struct PostWalMutateGuard<'a> {
+    poisoned: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for PostWalMutateGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
+
 impl Inner {
     fn record_snapshot_failure(&self, err_msg: String) {
         let total_wal = self.wal_bytes_at_open + self.wal.disk_bytes_out();
@@ -475,10 +492,14 @@ impl Inner {
     }
 
     #[inline]
-    fn mark_epoch_mutated(&self) {
+    fn mark_epoch_mutated(&self) -> PostWalMutateGuard<'_> {
         // Avoid dirtying the cache line after the first write; Release pairs with Acquire in drop/reap.
         if !self.epoch_mutated.load(Ordering::Relaxed) {
             self.epoch_mutated.store(true, Ordering::Release);
+        }
+        PostWalMutateGuard {
+            poisoned: &self.epoch_poisoned,
+            armed: true,
         }
     }
 
@@ -489,6 +510,7 @@ impl Inner {
     }
 
     fn put_internal(&self, tag: u8, key: &[u8], val: &[u8]) -> Result<()> {
+        self.map.assert_not_in_callback();
         self.check_not_poisoned()?;
         self.validate_key_val(key, val)?;
         let write_lsn = self.wal.writable_lsn()?;
@@ -499,7 +521,7 @@ impl Inner {
         // before mutating the shard.
         let mut head = self.wal.lock_head(hash);
         head.append_put(tag, key, val)?;
-        self.mark_epoch_mutated();
+        let mut mutation = self.mark_epoch_mutated();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
         #[cfg(test)]
         sync_point::hit(sync_point::SyncPoint::WriteAfterWalAppendBeforeShardLock);
@@ -508,17 +530,13 @@ impl Inner {
         #[cfg(test)]
         sync_point::hit(sync_point::SyncPoint::WriteAfterHeadDropBeforeShardMutate);
 
-        // Segment headroom is reserved inside `shard.put` after the WAL append. This is safe
-        // only because `Error::NoMemory` leaves the shard table untouched and we immediately
-        // poison the epoch (`epoch_poisoned = true`) so the uncommitted WAL epoch can never commit.
-        if let Err(e) = shard.put(tag, key, val, write_lsn, fast_gc_safe) {
-            self.epoch_poisoned.store(true, Ordering::Release);
-            return Err(e);
-        }
+        shard.put(tag, key, val, write_lsn, fast_gc_safe)?;
+        mutation.armed = false;
         Ok(())
     }
 
     fn remove_internal(&self, key: &[u8]) -> Result<()> {
+        self.map.assert_not_in_callback();
         self.check_not_poisoned()?;
         self.validate_key(key)?;
         let write_lsn = self.wal.writable_lsn()?;
@@ -527,7 +545,7 @@ impl Inner {
         // Same `WriteHead -> ShardWriteLock` lock coupling as `put_internal`.
         let mut head = self.wal.lock_head(hash);
         head.append_remove(key)?;
-        self.mark_epoch_mutated();
+        let mut mutation = self.mark_epoch_mutated();
         let fast_gc_safe = self.tracker.fast_gc_safe_lsn();
         #[cfg(test)]
         sync_point::hit(sync_point::SyncPoint::WriteAfterWalAppendBeforeShardLock);
@@ -536,12 +554,8 @@ impl Inner {
         #[cfg(test)]
         sync_point::hit(sync_point::SyncPoint::WriteAfterHeadDropBeforeShardMutate);
 
-        // Same post-WAL reservation invariant as `put_internal`: OOM leaves the shard intact
-        // and poisons the epoch so the uncommitted WAL record can never commit.
-        if let Err(e) = shard.remove(key, write_lsn, fast_gc_safe) {
-            self.epoch_poisoned.store(true, Ordering::Release);
-            return Err(e);
-        }
+        shard.remove(key, write_lsn, fast_gc_safe)?;
+        mutation.armed = false;
         Ok(())
     }
 }
@@ -1280,8 +1294,9 @@ impl Database {
     /// before accepting further writes.
     ///
     /// Covers sticky epoch poisoning (dropped or forgotten dirty [`Epoch`], failed/unwound
-    /// mutating [`Database::apply_parallel`] / [`Database::apply_partitions`], `NoMemory` on
-    /// write, or unexpected background thread exit) as well as WAL I/O or WAL worker failure.
+    /// mutating [`Database::apply_parallel`] / [`Database::apply_partitions`], an error or
+    /// unwind during shard mutation after WAL append, or unexpected background thread exit)
+    /// as well as WAL I/O or WAL worker failure.
     /// Snapshot failures (`SnapshotHandle::wait()`) do not poison the database.
     ///
     /// Point-in-time observation: an asynchronous WAL rollover failure can poison the WAL
@@ -2190,6 +2205,103 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn caught_unwind_after_wal_append_blocks_commit() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _io = os::fault::io_test_lock();
+        for point in [
+            sync_point::SyncPoint::WriteAfterHeadDropBeforeShardMutate,
+            sync_point::SyncPoint::WriteAfterWalAppendBeforeShardLock,
+        ] {
+            for remove in [false, true] {
+                let dir = temp_dir("post_wal_unwind");
+                let cfg = Config {
+                    wal_write_ahead_bytes: 1,
+                    full_fsync: false,
+                    ..Config::default()
+                };
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                db.put(b"k", b"old").unwrap();
+                db.sync().unwrap();
+
+                sync_point::panic_once(point);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    if remove {
+                        db.remove(b"k")
+                    } else {
+                        db.put_tagged(b"k", 7, b"new")
+                    }
+                }));
+                assert!(result.is_err());
+                assert!(db.is_poisoned());
+                assert!(matches!(db.sync(), Err(Error::Poisoned)));
+                drop(db);
+
+                let db = Database::open(&dir, cfg).unwrap();
+                assert_eq!(db.stats().current_lsn, 1);
+                assert_eq!(db.get(b"k").unwrap(), b"old");
+                drop(db);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn callback_write_reentry_panics_before_touching_the_write_head() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _io = os::fault::io_test_lock();
+        let dir = temp_dir("callback_write");
+        let cfg = Config {
+            write_heads: 1,
+            lock_shards: 2,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        // Use a distinct shard so even a missing assertion cannot hang the test.
+        let shard = |k: &[u8]| db.inner.map.shard_index(db.inner.map.hash_key(k));
+        let key = (0u32..)
+            .map(u32::to_le_bytes)
+            .find(|k| shard(k) != shard(b"read"))
+            .unwrap();
+        db.put(b"read", b"v").unwrap();
+        db.put(&key, b"original").unwrap();
+        db.sync().unwrap();
+        let reader = db.reader();
+        for remove in [false, true] {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                reader.get_with(b"read", |_| {
+                    if remove {
+                        db.remove(&key)
+                    } else {
+                        db.put(&key, b"bad")
+                    }
+                })
+            }));
+            let panic = result.unwrap_err();
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap();
+            assert!(message.contains("re-entered the same database"));
+            assert!(!db.inner.epoch_mutated.load(Ordering::Acquire));
+            assert!(!db.is_poisoned());
+        }
+        // The single write head must still be usable and replay only accepted writes.
+        db.put(b"next", b"ok").unwrap();
+        db.sync().unwrap();
+        drop(db);
+        let db = Database::open(&dir, cfg).unwrap();
+        assert_eq!(db.get(&key).unwrap(), b"original");
+        assert_eq!(db.get(b"next").unwrap(), b"ok");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

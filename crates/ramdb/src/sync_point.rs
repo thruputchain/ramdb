@@ -1,7 +1,7 @@
 //! Test-only deterministic synchronization gates for controlled thread scheduling.
 //!
-//! Each [`SyncPoint`] is a single `Acquire` bitmask check when unarmed (zero overhead for
-//! unrelated tests). Tests serialized under `crate::os::fault::io_test_lock()` arm a point,
+//! Each [`SyncPoint`] checks a thread-local panic hook and an `Acquire` bitmask when unarmed.
+//! Tests serialized under `crate::os::fault::io_test_lock()` arm a point,
 //! wait for the target thread to arrive, execute interleaved operations deterministically,
 //! and release the gate. Dropping a [`GateHandle`] always disarms and wakes any parked thread
 //! so a test failure can never deadlock, and moving a [`GateAbortGuard`] into a worker thread
@@ -60,6 +60,7 @@ static GATE_STATE: Mutex<[Option<GateSlot>; SyncPoint::COUNT]> =
 static GATE_CV: Condvar = Condvar::new();
 
 thread_local! {
+    static PANIC_AT: Cell<Option<SyncPoint>> = const { Cell::new(None) };
     static WORKER_SLOT: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
@@ -206,8 +207,17 @@ impl Drop for GateHandle {
     }
 }
 
+/// Inject an unwind on the calling thread without poisoning the gate mutex.
+pub(crate) fn panic_once(point: SyncPoint) {
+    PANIC_AT.set(Some(point));
+}
+
 #[inline]
 pub(crate) fn hit(point: SyncPoint) {
+    if PANIC_AT.get() == Some(point) {
+        PANIC_AT.set(None);
+        panic!("injected panic at {point:?}");
+    }
     if (ACTIVE_MASK.load(Ordering::Acquire) & point.bit()) == 0 {
         return;
     }

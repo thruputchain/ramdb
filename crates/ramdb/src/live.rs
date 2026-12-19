@@ -47,7 +47,8 @@ pub enum PartitionOp<'a> {
 ///   [`crate::Database::apply_parallel`] / [`crate::Database::apply_partitions`] call poisons
 ///   the parent [`crate::Database`], `LatestReader` still reads whatever in-memory mutations
 ///   occurred prior to failure. Embedders that publish uncommitted state through `LatestReader`
-///   must fail-stop or stop serving reads if the writer poisons.
+///   must fail-stop or stop serving reads if the writer poisons. A panic under a shard
+///   write lock can also make reads of that shard panic. See [`crate::Error::Poisoned`].
 /// - **Per-shard synchronization:** Each write acquires and releases the target key's shard
 ///   write lock, and each read acquires and releases that shard's read lock. Once a write
 ///   returns, any later read of that key (including cross-key visibility ordered by external
