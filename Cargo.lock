@@ -10,14 +10,14 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "ramdb"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "ramdb-shard"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "ramdb",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "ramdb-tools"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "ramdb",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "ramdb-tx"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ramdb",
  "ramdb-shard",
