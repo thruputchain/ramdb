@@ -368,7 +368,7 @@ pub(crate) fn compute_oldest_recoverable_lsn(
     {
         // No snapshot covers `first_wal.begin_lsn` (corrupt post-snapshot WAL gap):
         // preserve the earliest snapshot so `open_at_lsn`/`open_truncate` report
-        // `Error::Corruption` instead of hiding the gap as `Error::NotFound`.
+        // `Error::Corruption` instead of hiding the gap as `Error::LsnNotRecoverable`.
         s.end_lsn
     } else {
         wals.first().map_or(0, |w| w.begin_lsn)

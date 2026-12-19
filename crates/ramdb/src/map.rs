@@ -2732,6 +2732,7 @@ impl ShardedMap {
     /// Sweep all dirty shards and prune dead `OldVersion` nodes and dead committed tombstones
     /// under `(gc_committed, active_views)`. Caller must serialize concurrent sweeps.
     pub fn gc_dirty_shards(&self, gc_committed: u64, active_views: &[u64]) -> GcSweepResult {
+        self.assert_not_in_callback();
         let mut total_reclaimed = 0usize;
         let mut any_more_work = false;
         let mut any_oom = false;

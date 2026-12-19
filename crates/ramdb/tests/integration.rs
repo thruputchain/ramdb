@@ -223,8 +223,10 @@ fn write_ahead_stats_rollover_and_uncommitted_tail() {
         for i in 0..200u64 {
             db.put(&key_bytes(90_000 + i), &val_bytes(i, 200)).unwrap();
         }
+        // Wait for at least one full write-ahead chunk (> 2048 B, well above a 32 B async
+        // rollover header) to reach disk before clean shutdown.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while total_log_bytes() <= synced_log_bytes {
+        while total_log_bytes() < synced_log_bytes + 2048 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for write-ahead chunk to flush to disk"
@@ -1793,7 +1795,7 @@ fn torn_uncommitted_chunk_and_commit_and_open_truncate_past_torn_tail() {
 
     // 8. A stale older snapshot left behind by an interrupted cleanup (S1.end_lsn < first_wal.begin_lsn
     //    <= S2.end_lsn) is NOT corruption: verify/verify_recoverable/open succeed, open_at_lsn and
-    //    open_truncate to S1.end_lsn return NotFound, and subsequent cleanup removes S1.
+    //    open_truncate to S1.end_lsn return LsnNotRecoverable, and subsequent cleanup removes S1.
     {
         let dir = TempDir::new("verify-allows-stale-older-snapshot");
         let mut cfg = test_cfg();

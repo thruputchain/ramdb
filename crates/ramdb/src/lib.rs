@@ -1244,7 +1244,7 @@ impl Database {
         self.inner.epoch_poisoned.load(Ordering::Acquire)
             || (self.inner.epoch_open.load(Ordering::Acquire)
                 && self.inner.epoch_mutated.load(Ordering::Acquire))
-            || self.inner.wal.check_poisoned().is_err()
+            || self.inner.wal.is_poisoned()
     }
 
     /// Create a cloneable [`Reader`] that observes strictly committed state.

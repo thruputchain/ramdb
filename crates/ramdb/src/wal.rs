@@ -408,6 +408,12 @@ impl WalWriter {
         );
     }
 
+    /// Lock-free check for whether the background WAL writer is poisoned.
+    #[inline]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.shared.poisoned.load(Ordering::Acquire)
+    }
+
     /// Returns `Err(Error::Io)` with the original OS error if the background WAL writer is poisoned.
     #[inline]
     pub(crate) fn check_poisoned(&self) -> Result<()> {
