@@ -89,7 +89,8 @@ Offset  Size  Field        Description
 
 - An empty epoch (`0` writes) produces a valid `Commit` frame with `chunk_count = 0` and `chunks_crc = crc32c(&[]) = 0`.
 - In a WAL file, `lsn` is the 0-based batch index; committing batch `lsn` advances the database's exclusive `current_lsn` to `lsn + 1`.
-- In a snapshot file, there must be exactly one `Commit` frame at EOF with `lsn == filename end_lsn >= 1`.
+- In a snapshot file, there must be exactly one `Commit` frame at EOF with `lsn == filename end_lsn >= 1`. New snapshots require `end_lsn < u64::MAX`. Recovery still accepts existing snapshots at the limit.
+- The last writable epoch is `u64::MAX - 1`. Its commit advances `current_lsn` to `u64::MAX`. Reads remain available. Further writes and syncs return `Error::InvalidArgument`. If a snapshot worker starts for the final commit, the snapshot handle reports that error separately.
 
 ## Durability Order
 
