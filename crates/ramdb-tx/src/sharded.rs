@@ -770,6 +770,45 @@ fn check_single_tx_shard_limits(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) struct TestBatchFrameLimitGuard(());
+
+#[cfg(test)]
+static TEST_BATCH_FRAME_LIMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+static TEST_MAX_BATCH_FRAME_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_test_batch_frame_limit(
+    limit: usize,
+) -> (std::sync::MutexGuard<'static, ()>, TestBatchFrameLimitGuard) {
+    let lock = TEST_BATCH_FRAME_LIMIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    TEST_MAX_BATCH_FRAME_BYTES.store(limit, Ordering::Release);
+    (lock, TestBatchFrameLimitGuard(()))
+}
+
+#[cfg(test)]
+impl Drop for TestBatchFrameLimitGuard {
+    fn drop(&mut self) {
+        TEST_MAX_BATCH_FRAME_BYTES.store(0, Ordering::Release);
+    }
+}
+
+#[inline]
+fn effective_batch_frame_limit() -> usize {
+    #[cfg(test)]
+    {
+        let override_limit = TEST_MAX_BATCH_FRAME_BYTES.load(Ordering::Acquire);
+        if override_limit > 0 {
+            return override_limit;
+        }
+    }
+    MAX_FRAME_BYTES
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fits_in_batch_shard_limits(
     writes: &[(Vec<u8>, Option<Vec<u8>>)],
@@ -795,7 +834,8 @@ fn fits_in_batch_shard_limits(
             next_ops[sid] += 1;
             next_bytes[sid] = next_bytes[sid].saturating_add(new_sz);
         }
-        if next_ops[sid] > MAX_APPLY_OPS || next_bytes[sid] > MAX_FRAME_BYTES {
+        let max_frame = effective_batch_frame_limit();
+        if next_ops[sid] > MAX_APPLY_OPS || next_bytes[sid] > max_frame {
             return false;
         }
     }
