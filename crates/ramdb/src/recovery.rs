@@ -263,6 +263,7 @@ pub struct VerifyReport {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RecoveryInfo {
     pub loaded_lsn: u64,
+    pub loaded_snapshot_lsn: Option<u64>,
     pub max_snapshot_end_lsn: u64,
     pub max_snapshot_bytes: u64,
     pub oldest_recoverable_lsn: u64,
@@ -824,6 +825,7 @@ pub(crate) fn recover(
 
     Ok(RecoveryInfo {
         loaded_lsn: cur_lsn,
+        loaded_snapshot_lsn: chosen_snap.map(|s| s.end_lsn),
         max_snapshot_end_lsn,
         max_snapshot_bytes,
         oldest_recoverable_lsn,
@@ -1964,13 +1966,15 @@ pub(crate) fn cleanup_stale_temp_files(dir: &Path, full_fsync: bool) -> Result<u
 
 /// Durably discard every commit at or after `target_lsn` from `dir` (for `open_truncate`).
 ///
-/// Validates all truncation offsets and retained WAL continuity FIRST before mutating or
-/// deleting any files, flushes any prior unsynced directory ops with `sync_dir`, then deletes
-/// snapshots past `target_lsn` (and any stale snapshots not covered by surviving WALs) and WAL
-/// files with `begin_lsn >= target_lsn` newest-first (keeping `0.log` when `target_lsn == 0` so
-/// it is truncated in-place rather than unlinked, syncing the directory after each unlink), and
-/// truncates (if needed) and syncs every kept WAL file.
-pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Result<u64> {
+/// Call after `recover` has loaded the newest snapshot at or below the target.
+/// Validate the remaining retained history before deleting or truncating files.
+pub(crate) fn discard_from(
+    dir: &Path,
+    target_lsn: u64,
+    loaded_snapshot_lsn: Option<u64>,
+    cfg: &crate::Config,
+) -> Result<u64> {
+    let full_fsync = cfg.full_fsync;
     let (snaps, wals) = list_db_files(dir)?;
 
     // Phase 1 (read-only): compute and validate truncation points and full WAL continuity
@@ -2019,6 +2023,22 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
         )));
     }
 
+    // Without a WAL below the target, only an exact snapshot can survive.
+    let first_kept = wals
+        .first()
+        .map_or(target_lsn, |w| w.begin_lsn.min(target_lsn));
+    let (surviving_snaps, obsolete_snaps): (Vec<_>, Vec<_>) = snaps
+        .into_iter()
+        .partition(|s| (first_kept..=target_lsn).contains(&s.end_lsn));
+
+    // Recovery already checked the selected snapshot. Verify the others
+    // without applying their records to the target map.
+    for snap in &surviving_snaps {
+        if loaded_snapshot_lsn != Some(snap.end_lsn) {
+            load_snapshot_file(dir, snap, MAX_CHUNK_BYTES, cfg.recovery_threads, &mut None)?;
+        }
+    }
+
     // Flush any prior unsynced directory mutations (for example from an earlier interrupted
     // rollback or cleanup) before issuing new unlinks, so power loss cannot reorder a new
     // unlink ahead of an older unsynced unlink and create a middle WAL gap.
@@ -2027,24 +2047,10 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
     // Phase 2: delete snapshots ending past target_lsn (newest first), plus any stale older
     // snapshots not covered by a surviving WAL below `target_lsn` so unlinking WALs in Phase 3
     // cannot leave `{stale_snap, kept_snap}` with zero WALs across a crash window.
-    let kept_wal_first_begin = wals
-        .iter()
-        .find(|w| w.begin_lsn < target_lsn)
-        .map(|w| w.begin_lsn);
-    let mut surviving_snaps = Vec::with_capacity(snaps.len());
-    for snap in snaps.iter().rev() {
-        let remove = match kept_wal_first_begin {
-            None => snap.end_lsn != target_lsn,
-            Some(first_begin) => snap.end_lsn > target_lsn || snap.end_lsn < first_begin,
-        };
-        if remove {
-            remove_file(&dir.join(&snap.name))?;
-            sync_dir(dir, full_fsync)?;
-        } else {
-            surviving_snaps.push(snap.clone());
-        }
+    for snap in obsolete_snaps.iter().rev() {
+        remove_file(&dir.join(&snap.name))?;
+        sync_dir(dir, full_fsync)?;
     }
-    surviving_snaps.reverse();
 
     // Phase 3: delete WAL files starting at or after target_lsn (newest first), keeping `0.log`
     // when truncating to LSN 0 so it is truncated in-place in Phase 4 instead of unlinked.
@@ -3471,6 +3477,64 @@ mod tests {
     }
 
     #[test]
+    fn rollback_rejects_corrupt_retained_snapshot_before_mutating_history() {
+        use crate::Error;
+        use crate::os::trace::{TraceEvent, TraceGuard};
+
+        let dir = fresh_dir("corrupt-retained-snapshot");
+        let cfg = Config {
+            lock_shards: 4,
+            write_heads: 1,
+            wal_file_threshold: u64::MAX,
+            min_retained_lsn: Some(0),
+            full_fsync: false,
+            ..Config::default()
+        };
+        let old = dir.join("1.snap");
+        let original = {
+            let _lock = io_test_lock();
+            let mut db = Database::open(&dir, cfg.clone()).unwrap();
+            for i in 1..=3u8 {
+                db.put(b"k", &[i]).unwrap();
+                let (_, handle) = db.sync_and_snapshot().unwrap();
+                handle.wait().unwrap();
+            }
+            drop(db);
+            let original = fs::read(&old).unwrap();
+            let mut damaged = original.clone();
+            damaged[super::FILE_HEADER_SIZE + super::FRAME_HEADER_SIZE] ^= 1;
+            fs::write(&old, damaged).unwrap();
+            // A historical read needs only the selected snapshot.
+            let view = Database::open_at_lsn(&dir, 2, cfg.clone()).unwrap();
+            assert_eq!(view.get(b"k"), Some(vec![2]));
+            original
+        };
+
+        let trace = TraceGuard::start(&dir);
+        let result = Database::open_truncate(&dir, 2, cfg.clone());
+        let events = trace.finish();
+        assert!(matches!(result, Err(Error::Corruption { .. })));
+        assert!(
+            events.iter().all(|e| matches!(e, TraceEvent::SyncDir)),
+            "{events:?}"
+        );
+
+        let _lock = io_test_lock();
+        // Only retained snapshots must be valid. A damaged future snapshot
+        // must not prevent an intentional rollback.
+        fs::write(&old, original).unwrap();
+        assert_eq!(Database::verify(&dir).unwrap(), 3);
+        fs::write(dir.join("3.snap"), b"damaged").unwrap();
+        let db = Database::open_truncate(&dir, 2, cfg.clone()).unwrap();
+        assert_eq!(db.get(b"k"), Some(vec![2]));
+        drop(db);
+        assert_eq!(Database::verify(&dir).unwrap(), 2);
+        let view = Database::open_at_lsn(&dir, 1, cfg).unwrap();
+        assert_eq!(view.get(b"k"), Some(vec![1]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn discard_from_removes_stale_snapshot_before_unlinking_post_gap_wal() {
         use crate::os::trace::{TraceEvent, TraceGuard};
 
@@ -3507,6 +3571,8 @@ mod tests {
             }
             let err = Database::verify_recoverable(&dir, &cfg).unwrap_err();
             assert_eq!(err.recoverable_lsn(), Some(4));
+            // Even a corrupt stale snapshot must not block rollback to the hint.
+            fs::write(dir.join("2.snap"), b"damaged").unwrap();
         }
 
         // Exercise the full `Database::open_truncate` path on the original `{2.snap, 4.snap, 5.log}`

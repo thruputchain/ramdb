@@ -891,11 +891,17 @@ fn fault_sweep_recovery_and_open_truncate_one_shot_and_persistent() {
         }
     }
 
-    // 2. open_truncate(3) recovery sweep (one-shot and persistent EIO) on torn_tail fixture:
-    //    must exercise snapshot deletion (`4.snap`), WAL unlink (`4.log`), and in-place `SetLen`
-    //    truncation of `1.log`.
+    // 2. At LSN 3, rollback unlinks 4.snap and 4.log and truncates 1.log.
+    // At LSN 4, it loads 4.snap and must also read the retained 2.snap.
     let mut truncate_fired_mask = 0u16;
-    for persistent in [false, true] {
+    let states = [(3, &s3), (4, &s4), (5, &s5)];
+    for (candidates, persistent) in [
+        (&states[..], false),
+        (&states[..], true),
+        (&states[1..], false),
+        (&states[1..], true),
+    ] {
+        let (target, expected) = candidates[0];
         let mut skip = 0usize;
         loop {
             let work = TempDirGuard(fresh_sim_dir("fault-sweep-trunc"));
@@ -907,7 +913,7 @@ fn fault_sweep_recovery_and_open_truncate_one_shot_and_persistent() {
                 raw_os_error: libc::EIO,
             }));
 
-            let res = Database::open_truncate(&work.0, 3, cfg.clone());
+            let res = Database::open_truncate(&work.0, target, cfg.clone());
             let fired = guard.fired_count();
             let first_op = guard.first_fired_op();
             if let Some(op) = first_op {
@@ -921,26 +927,32 @@ fn fault_sweep_recovery_and_open_truncate_one_shot_and_persistent() {
                         fired, 0,
                         "open_truncate swallowed injected fault (persistent={persistent} skip={skip} op={first_op:?})"
                     );
-                    assert_eq!(db.stats().current_lsn, 3);
-                    assert_eq!(db_state(&db), s3);
+                    assert_eq!(db.stats().current_lsn, target);
+                    assert_eq!(&db_state(&db), expected);
                     db.debug_assert_invariants();
                     drop(db);
-                    &[(3, &s3)]
+                    &candidates[..1]
                 }
                 Err(Error::Io(_)) => {
                     assert!(
                         fired > 0,
                         "open_truncate returned Io without injected fault (persistent={persistent} skip={skip})"
                     );
-                    // Newest-first deletion can stop cleanly at any prefix in `[target_lsn, old_lsn]`.
-                    &[(3, &s3), (4, &s4), (5, &s5)]
+                    if matches!(first_op, Some(FaultOpKind::Read)) {
+                        // All history reads must finish before the first deletion.
+                        &states[2..]
+                    } else {
+                        candidates
+                    }
                 }
                 Err(e) => panic!(
                     "open_truncate returned unexpected non-Io error (persistent={persistent} skip={skip} op={first_op:?}): {e:?}"
                 ),
             };
 
-            let ctx = format!("open_truncate persistent={persistent} skip={skip} op={first_op:?}");
+            let ctx = format!(
+                "open_truncate({target}) persistent={persistent} skip={skip} op={first_op:?}"
+            );
             verify_recovered_db(&work.0, &cfg, valid, &ctx).unwrap_or_else(|e| panic!("{e}"));
 
             if fired == 0 {

@@ -1233,9 +1233,9 @@ fn repeated_interrupted_rollback_power_loss_never_leaves_wal_gap() {
     }
     // Directory now holds 0.log..=4.log (commits 0..4 plus rolled empty 4.log).
     guard.record_bounds(0, 4, None, None, "before_rollback_1");
-    crate::recovery::discard_from(&work_dir, 3, false).unwrap();
+    crate::recovery::discard_from(&work_dir, 3, None, &cfg).unwrap();
     guard.record_bounds(0, 3, None, None, "between_rollbacks");
-    crate::recovery::discard_from(&work_dir, 1, false).unwrap();
+    crate::recovery::discard_from(&work_dir, 1, None, &cfg).unwrap();
     let events = guard.finish();
     let _ = fs::remove_dir_all(&work_dir);
 

@@ -1069,7 +1069,10 @@ impl Database {
     }
 
     /// Recover the database up to `lsn` and durably delete every later commit from disk
-    /// before accepting new writes.
+    /// before accepting new writes. Before deleting or truncating files, validate
+    /// the WAL history and all snapshots that will remain, including older
+    /// snapshots kept for historical reads. Any corruption in a retained
+    /// snapshot returns [`Error::Corruption`] and leaves the history intact.
     pub fn open_truncate(dir: impl AsRef<Path>, lsn: u64, cfg: Config) -> Result<Self> {
         Self::open_internal(dir.as_ref(), Some(lsn), true, cfg)
     }
@@ -1169,7 +1172,8 @@ impl Database {
 
         if truncate {
             let lsn = target_lsn.expect("truncate requires target_lsn");
-            info.oldest_recoverable_lsn = recovery::discard_from(&dir, lsn, cfg.full_fsync)?;
+            info.oldest_recoverable_lsn =
+                recovery::discard_from(&dir, lsn, info.loaded_snapshot_lsn, &cfg)?;
         }
         let _ = recovery::cleanup_stale_temp_files(&dir, cfg.full_fsync)?;
 
