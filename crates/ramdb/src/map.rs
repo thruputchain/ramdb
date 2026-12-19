@@ -2450,9 +2450,9 @@ impl ShardedMap {
 
     // --- Write path & recovery ---
 
+    /// Callers must check callback re-entry before acquiring the preceding write head.
     #[inline]
     pub fn lock_shard_write(&self, hash: u64) -> ShardWriteGuard<'_> {
-        self.assert_not_in_callback();
         #[cfg(test)]
         crate::sync_point::hit(crate::sync_point::SyncPoint::ShardWriteLockBeforeAcquire);
         let idx = self.shard_index(hash);

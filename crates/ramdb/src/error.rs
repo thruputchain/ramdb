@@ -53,16 +53,14 @@ pub enum Error {
         /// scanning trailing WAL files (because `requested < oldest`).
         latest: Option<u64>,
     },
-    /// Database handle was poisoned because a dirty [`crate::Epoch`] was dropped (or forgotten)
-    /// without calling [`crate::Epoch::sync`] or [`crate::Epoch::sync_and_snapshot`], or because
-    /// a [`crate::Database::apply_parallel`] or [`crate::Database::apply_partitions`] call failed
-    /// or panicked after applying mutations.
-    /// Committed [`crate::Reader`] and [`crate::ReadView`] handles never observe the poisoned
-    /// epoch's writes, while read-your-own-writes `Database::get*`/`for_each` and any
-    /// [`crate::live::LatestReader`] created from the poisoned [`crate::Database`] keep reading
-    /// that instance's in-memory map until those handles themselves are dropped.
-    /// Drop the poisoned [`crate::Database`] and all reader handles derived from it, reopen the
-    /// database to recover to the last durably committed LSN, and create fresh reader handles.
+    /// The current epoch can no longer commit. This happens when a dirty [`crate::Epoch`]
+    /// is dropped or forgotten, a batch fails after applying mutations, or a shard mutation
+    /// fails or unwinds after a successful WAL append.
+    ///
+    /// [`crate::Reader`] and [`crate::ReadView`] never see the failed epoch. Live reads
+    /// through [`crate::Database`] and [`crate::live::LatestReader`] can see partial writes.
+    /// A panic under a shard write lock can also make reads through any handle panic.
+    /// Drop the database and all its readers, then reopen and get fresh handles.
     Poisoned,
 }
 
