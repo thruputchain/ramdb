@@ -1433,11 +1433,16 @@ impl ShardTable {
         Ok(())
     }
 
+    // Without dirty history, GC needs an explicit signal to release an empty
+    // shard's head or compact segments fragmented within the active epoch.
+    fn same_epoch_needs_bg_clean(&self) -> bool {
+        self.dirty_hashes.is_empty() && self.arena.seg_count > usize::from(self.live_len > 0)
+    }
+
     /// Insert or update a key at `write_lsn`.
     ///
-    /// Returns `Ok(true)` if `dirty_hashes` transitioned from empty to non-empty (caller must
-    /// set this shard's bit in `dirty_shards`). On `Err(Error::NoMemory)`, leaves the shard
-    /// table's logical state unmodified.
+    /// Returns `Ok(true)` when the caller must mark this shard dirty for GC.
+    /// On `Err(Error::NoMemory)`, leaves the shard table's logical state unmodified.
     #[allow(clippy::too_many_arguments)]
     fn put(
         &mut self,
@@ -1511,9 +1516,8 @@ impl ShardTable {
                     self.arena.get_val_len(old_seg_id, old_off, old_key_len)
                 };
                 let new_rec_stride = align4(REC_HEADER_BYTES + key.len() + val.len());
-                let new_stride = if (was_removed || old_val_len != val.len())
-                    && new_rec_stride <= MAX_SEGMENT_RECORD_BYTES
-                {
+                let replaces_record = was_removed || old_val_len != val.len();
+                let new_stride = if replaces_record && new_rec_stride <= MAX_SEGMENT_RECORD_BYTES {
                     new_rec_stride
                 } else {
                     0
@@ -1534,7 +1538,9 @@ impl ShardTable {
                         let _ = self.clean_fragmented_segments(1, false);
                     }
                     self.debug_assert_counts();
-                    return Ok(false);
+                    return Ok(!recovery_mode
+                        && replaces_record
+                        && self.same_epoch_needs_bg_clean());
                 }
 
                 // Cross-epoch overwrite (`e.lsn < write_lsn`): preserve previous committed head in `prev`.
@@ -1645,8 +1651,8 @@ impl ShardTable {
 
     /// Remove a key at `write_lsn`.
     ///
-    /// Returns `Ok(true)` if `dirty_hashes` transitioned from empty to non-empty. On
-    /// `Err(Error::NoMemory)`, leaves the shard table's logical state unmodified.
+    /// Returns `Ok(true)` when the caller must mark this shard dirty for GC.
+    /// On `Err(Error::NoMemory)`, leaves the shard table's logical state unmodified.
     fn remove(
         &mut self,
         hash: u64,
@@ -1695,10 +1701,7 @@ impl ShardTable {
             self.occupied -= 1;
             self.live_len -= 1;
             self.debug_assert_counts();
-            // Mark shard dirty for GC when it became empty (so `fresh_head` is released) or
-            // holds multiple segments that same-epoch deletes may have fragmented.
-            return Ok(self.dirty_hashes.is_empty()
-                && self.arena.seg_count > usize::from(self.live_len > 0));
+            return Ok(self.same_epoch_needs_bg_clean());
         }
 
         let same_epoch = old_lsn == write_lsn;

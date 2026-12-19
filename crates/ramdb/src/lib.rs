@@ -2540,6 +2540,47 @@ mod tests {
     }
 
     #[test]
+    fn same_epoch_overwrites_schedule_segment_cleaning_without_history() {
+        let _io_lock = os::fault::io_test_lock();
+        let dir = temp_dir("same_epoch_overwrites");
+        let cfg = Config {
+            lock_shards: 1,
+            initial_buckets: 256,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        // A 12-byte header, four-byte key and 4,080-byte value fill 1/16 of a segment.
+        let original = [1; 4080];
+        let replacement = [2; 4076];
+        for i in 0u32..160 {
+            db.put(&i.to_le_bytes(), &original).unwrap();
+        }
+        assert_eq!(db.checked_out_segments(), 10);
+        // Leave each original segment 56.25% live, between the two cleaner thresholds.
+        for i in 0u32..160 {
+            if i % 16 < 7 {
+                db.put(&i.to_le_bytes(), &replacement).unwrap();
+            }
+        }
+        let fragmented = db.checked_out_segments();
+        assert_eq!(db.sync().unwrap(), 1);
+        db.collect_garbage();
+        assert!(
+            db.checked_out_segments() < fragmented,
+            "still holding {fragmented} segments"
+        );
+        assert_eq!(db.stats().retained_old_versions, 0);
+        let reader = db.reader();
+        for i in 0u32..160 {
+            let expected: &[u8] = if i % 16 < 7 { &replacement } else { &original };
+            assert_eq!(reader.get(&i.to_le_bytes()).as_deref(), Some(expected));
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn background_gc_bounded_cleaner_reclaims_backlog_without_writes() {
         let _io_lock = crate::os::fault::io_test_lock();
         let dir = temp_dir("bg_bounded_clean");
