@@ -271,11 +271,26 @@ pub(crate) struct RecoveryInfo {
     pub torn_tail_reason: Option<TornTailReason>,
 }
 
+enum DeferredFinalWalAction {
+    Truncate {
+        file: File,
+        new_len: u64,
+        truncated: u64,
+        wal_name: String,
+        recovered_lsn: u64,
+        reason: TornTailReason,
+    },
+    SyncCleanEof {
+        file: File,
+    },
+}
+
 struct WalLoadResult {
     end_lsn: u64,
     uncovered_bytes: u64,
     torn_tail_bytes: u64,
     torn_tail_reason: Option<TornTailReason>,
+    deferred_action: Option<DeferredFinalWalAction>,
 }
 
 /// List all canonical snapshot and WAL files in `dir`, sorted ascending by LSN.
@@ -637,6 +652,7 @@ pub(crate) fn recover(
     let mut uncovered_wal_bytes = 0u64;
     let mut torn_tail_bytes = 0u64;
     let mut torn_tail_reason: Option<TornTailReason> = None;
+    let mut pending_final_action: Option<DeferredFinalWalAction> = None;
     for (i, wal) in wal_slice.iter().enumerate() {
         if target_lsn.is_some_and(|t| cur_lsn >= t) {
             break;
@@ -691,7 +707,6 @@ pub(crate) fn recover(
             tolerate_final_tail,
             max_item_bytes,
             max_threads,
-            full_fsync,
             &mut map,
         )?;
         prev_wal_end_lsn = Some(wal_res.end_lsn);
@@ -699,6 +714,9 @@ pub(crate) fn recover(
         if wal_res.torn_tail_bytes > 0 {
             torn_tail_bytes = wal_res.torn_tail_bytes;
             torn_tail_reason = wal_res.torn_tail_reason;
+        }
+        if wal_res.deferred_action.is_some() {
+            pending_final_action = wal_res.deferred_action;
         }
     }
 
@@ -719,6 +737,35 @@ pub(crate) fn recover(
         && cur_lsn != target
     {
         return Err(Error::NotFound);
+    }
+
+    // Only mutate or sync the final WAL file once all chain and target-LSN checks pass.
+    if let Some(action) = pending_final_action {
+        match action {
+            DeferredFinalWalAction::Truncate {
+                file,
+                new_len,
+                truncated,
+                wal_name,
+                recovered_lsn,
+                reason,
+            } => {
+                let (actual_bytes, actual_reason) = truncate_and_sync_tail(
+                    &file,
+                    new_len,
+                    truncated,
+                    &wal_name,
+                    recovered_lsn,
+                    reason,
+                    full_fsync,
+                )?;
+                torn_tail_bytes = actual_bytes;
+                torn_tail_reason = actual_reason;
+            }
+            DeferredFinalWalAction::SyncCleanEof { file } => {
+                sync_file(&file, full_fsync)?;
+            }
+        }
     }
 
     if let Some(m) = map {
@@ -971,7 +1018,6 @@ fn load_wal_file(
     tolerate_final_tail: bool,
     max_item_bytes: usize,
     max_threads: usize,
-    full_fsync: bool,
     map: &mut Option<&mut ShardedMap>,
 ) -> Result<WalLoadResult> {
     let tolerate_corrupt_tail = is_last_file && tolerate_final_tail;
@@ -999,19 +1045,25 @@ fn load_wal_file(
             && (got == 0 || is_valid_partial_wal_file_header(&fhdr_raw[..got], wal.begin_lsn))
         {
             let reason = TornTailReason::TruncatedWalFileHeader;
-            let (torn_tail_bytes, torn_tail_reason) = if got == 0 {
-                (0, None)
-            } else if truncate_tail {
-                let f = reader.into_inner();
-                truncate_and_sync_tail(&f, 0, wal.bytes, &wal.name, *cur_lsn, reason, full_fsync)?
+            let (torn_tail_bytes, torn_tail_reason, deferred_action) = if got == 0 {
+                (0, None, None)
             } else {
-                (wal.bytes, (wal.bytes > 0).then_some(reason))
+                let deferred = truncate_tail.then(|| DeferredFinalWalAction::Truncate {
+                    file: reader.into_inner(),
+                    new_len: 0,
+                    truncated: wal.bytes,
+                    wal_name: wal.name.clone(),
+                    recovered_lsn: *cur_lsn,
+                    reason,
+                });
+                (wal.bytes, (wal.bytes > 0).then_some(reason), deferred)
             };
             return Ok(WalLoadResult {
                 end_lsn: wal.begin_lsn,
                 uncovered_bytes: 0,
                 torn_tail_bytes,
                 torn_tail_reason,
+                deferred_action,
             });
         }
         return Err(attach_recoverable_lsn(
@@ -1027,17 +1079,20 @@ fn load_wal_file(
         && rest_is_zero(&mut reader)?
     {
         let reason = TornTailReason::ZeroFilledWalFileHeader;
-        let (torn_tail_bytes, torn_tail_reason) = if truncate_tail {
-            let f = reader.into_inner();
-            truncate_and_sync_tail(&f, 0, wal.bytes, &wal.name, *cur_lsn, reason, full_fsync)?
-        } else {
-            (wal.bytes, (wal.bytes > 0).then_some(reason))
-        };
+        let deferred_action = truncate_tail.then(|| DeferredFinalWalAction::Truncate {
+            file: reader.into_inner(),
+            new_len: 0,
+            truncated: wal.bytes,
+            wal_name: wal.name.clone(),
+            recovered_lsn: *cur_lsn,
+            reason,
+        });
         return Ok(WalLoadResult {
             end_lsn: wal.begin_lsn,
             uncovered_bytes: 0,
-            torn_tail_bytes,
-            torn_tail_reason,
+            torn_tail_bytes: wal.bytes,
+            torn_tail_reason: (wal.bytes > 0).then_some(reason),
+            deferred_action,
         });
     }
     let fhdr = FileHeader::decode(&fhdr_raw)
@@ -1748,33 +1803,32 @@ fn load_wal_file(
         return Err(fail_wal(err, &arena, &wave, expected_file_lsn));
     }
 
-    let (torn_tail_bytes, torn_tail_reason) = if uncommitted {
+    let (torn_tail_bytes, torn_tail_reason, deferred_action) = if uncommitted {
         let truncated = wal.bytes.saturating_sub(last_commit_off);
         let reason = tail_reason.unwrap_or(TornTailReason::UncommittedDataChunk);
-        if truncate_tail {
-            let f = reader.into_inner();
-            truncate_and_sync_tail(
-                &f,
-                last_commit_off,
-                truncated,
-                &wal.name,
-                *cur_lsn,
-                reason,
-                full_fsync,
-            )?
-        } else {
-            (truncated, (truncated > 0).then_some(reason))
-        }
+        let deferred = (is_last_file && truncate_tail).then(|| DeferredFinalWalAction::Truncate {
+            file: reader.into_inner(),
+            new_len: last_commit_off,
+            truncated,
+            wal_name: wal.name.clone(),
+            recovered_lsn: *cur_lsn,
+            reason,
+        });
+        (truncated, (truncated > 0).then_some(reason), deferred)
     } else {
-        if is_last_file && truncate_tail && (applied_commits || covered_prefix_off > 0) {
+        let deferred = if is_last_file && truncate_tail && (applied_commits || covered_prefix_off > 0)
+        {
             // Ensure any complete commit accepted at clean EOF (e.g. crash after write
             // before fdatasync) or any prior unsynced best-effort truncation (even when
             // all surviving commits in this file are snapshot-covered) is durable before
             // a new WAL file is started.
-            let f = reader.into_inner();
-            sync_file(&f, full_fsync)?;
-        }
-        (0, None)
+            Some(DeferredFinalWalAction::SyncCleanEof {
+                file: reader.into_inner(),
+            })
+        } else {
+            None
+        };
+        (0, None, deferred)
     };
 
     // Subtract already-covered prefix (commits < snap_end_lsn in a straddling WAL) from this
@@ -1792,6 +1846,7 @@ fn load_wal_file(
         uncovered_bytes: file_uncovered_bytes,
         torn_tail_bytes,
         torn_tail_reason,
+        deferred_action,
     })
 }
 
@@ -2533,5 +2588,87 @@ mod tests {
         assert_eq!(Database::verify(&dir).unwrap(), latest_lsn);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_open_gap_below_snapshot_does_not_truncate_or_sync_final_wal() {
+        use std::io::Write;
+
+        use crate::Error;
+        use crate::os::trace::{TraceEvent, TraceGuard};
+
+        for with_torn_tail in [false, true] {
+            let dir = fresh_dir(if with_torn_tail {
+                "gap-below-snap-torn"
+            } else {
+                "gap-below-snap-clean"
+            });
+            let cfg = Config {
+                lock_shards: 16,
+                write_heads: 2,
+                wal_file_threshold: 256,
+                wal_write_ahead_bytes: 0,
+                full_fsync: false,
+                min_retained_lsn: Some(0),
+                ..Config::default()
+            };
+            {
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                for i in 0..3u64 {
+                    db.put(format!("k{i}").as_bytes(), &[i as u8; 512]).unwrap();
+                    if i == 2 {
+                        let (_, h) = db.sync_and_snapshot().unwrap();
+                        h.wait().unwrap();
+                    } else {
+                        db.sync().unwrap();
+                    }
+                }
+            }
+            // Directory has 3.snap and WALs 0.log, 1.log, 2.log, 3.log. Remove WALs >= 2 so
+            // the remaining final WAL (`1.log`, ending at LSN 2) leaves a gap below `3.snap`.
+            let (_, wals) = super::list_db_files(&dir).unwrap();
+            for w in &wals {
+                if w.begin_lsn >= 2 {
+                    fs::remove_file(dir.join(&w.name)).unwrap();
+                }
+            }
+            let final_wal_path = dir.join("1.log");
+            if with_torn_tail {
+                // A short (< FRAME_HEADER_SIZE) trailing fragment sets `uncommitted = true`
+                // inside `load_wal_file` before the post-loop gap check runs.
+                let mut f = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&final_wal_path)
+                    .unwrap();
+                f.write_all(&[0xAAu8; 5]).unwrap();
+            }
+            let wal_bytes_before = fs::read(&final_wal_path).unwrap();
+
+            let trace = TraceGuard::start(&dir);
+            let err = match Database::open(&dir, cfg) {
+                Ok(_) => panic!("expected gap below snapshot error"),
+                Err(e) => e,
+            };
+            let events = trace.finish();
+
+            assert!(
+                matches!(err, Error::Corruption { ref message, .. } if message.contains("gap below snapshot")),
+                "expected gap-below-snapshot Corruption, got {err:?}"
+            );
+            assert_eq!(
+                fs::read(&final_wal_path).unwrap(),
+                wal_bytes_before,
+                "failed open must not mutate final WAL (with_torn_tail={with_torn_tail})"
+            );
+            assert!(
+                !events.iter().any(|e| matches!(
+                    e,
+                    TraceEvent::Truncate { .. } | TraceEvent::SyncFile { .. }
+                )),
+                "failed open must not truncate or sync final WAL; saw events: {events:?}"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
