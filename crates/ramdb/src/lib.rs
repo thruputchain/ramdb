@@ -1923,7 +1923,7 @@ impl Drop for Database {
         // 2. Stop background maintenance thread.
         {
             let (mu, cv) = &*self.inner.bg_wakeup;
-            let mut st = mu.lock().unwrap();
+            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
             st.stop = true;
             cv.notify_all();
         }
@@ -1953,19 +1953,30 @@ fn background_loop(inner: Arc<Inner>) {
     let (mu, cv) = &*inner.bg_wakeup;
     let mut gc_retry_delay: Option<Duration> = None;
     let mut gc_retry_at: Option<Instant> = None;
-    #[cfg(test)]
-    struct BgExitGuard<'a>(&'a Mutex<BgState>, &'a Condvar);
-    #[cfg(test)]
+    struct BgExitGuard<'a> {
+        inner: &'a Inner,
+        clean_stop: bool,
+    }
     impl Drop for BgExitGuard<'_> {
         fn drop(&mut self) {
-            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            st.busy = false;
-            st.exited = true;
-            self.1.notify_all();
+            if !self.clean_stop {
+                self.inner.epoch_poisoned.store(true, Ordering::Release);
+            }
+            let (mu, cv) = &*self.inner.bg_wakeup;
+            #[cfg_attr(not(test), allow(unused_mut, unused_variables))]
+            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                st.busy = false;
+                st.exited = true;
+            }
+            cv.notify_all();
         }
     }
-    #[cfg(test)]
-    let _exit_guard = BgExitGuard(mu, cv);
+    let mut exit_guard = BgExitGuard {
+        inner: &inner,
+        clean_stop: false,
+    };
 
     loop {
         let (should_cleanup, force_cleanup, should_gc);
@@ -1978,6 +1989,7 @@ fn background_loop(inner: Arc<Inner>) {
             }
             loop {
                 if st.stop {
+                    exit_guard.clean_stop = true;
                     return;
                 }
                 let paused = gc_paused(&st);
