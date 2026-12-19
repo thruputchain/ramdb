@@ -1546,10 +1546,14 @@ fn run_program_inner(
                 check_read_only_db(&h.dir, target, &h.cfg, exp_state, &h.known_keys)
                     .map_err(&fail)?;
 
-                // Boundary checks: `oldest - 1` (if > 0) and `current + 1` must return NotFound.
+                // Boundary checks: `oldest - 1` (if > 0) and `current + 1` must return LsnNotRecoverable.
                 if oldest > 0 {
                     match Database::open_at_lsn(&h.dir, oldest - 1, h.cfg.clone()) {
-                        Err(Error::NotFound) => {}
+                        Err(Error::LsnNotRecoverable {
+                            requested,
+                            oldest: got_oldest,
+                            latest: None,
+                        }) if requested == oldest - 1 && got_oldest == oldest => {}
                         Ok(ro) => {
                             return Err(fail(CheckErr::new(
                                 "open_at_lsn.not_found_below",
@@ -1564,7 +1568,7 @@ fn run_program_inner(
                             return Err(fail(CheckErr::new(
                                 "open_at_lsn.err_below",
                                 format!(
-                                    "open_at_lsn(oldest-1={}) returned {e:?} instead of NotFound",
+                                    "open_at_lsn(oldest-1={}) returned {e:?} instead of LsnNotRecoverable",
                                     oldest - 1
                                 ),
                             )));
@@ -1572,7 +1576,13 @@ fn run_program_inner(
                     }
                 }
                 match Database::open_at_lsn(&h.dir, current + 1, h.cfg.clone()) {
-                    Err(Error::NotFound) => {}
+                    Err(Error::LsnNotRecoverable {
+                        requested,
+                        oldest: got_oldest,
+                        latest: Some(got_latest),
+                    }) if requested == current + 1
+                        && got_oldest == oldest
+                        && got_latest == current => {}
                     Ok(ro) => {
                         return Err(fail(CheckErr::new(
                             "open_at_lsn.not_found_above",
@@ -1587,7 +1597,7 @@ fn run_program_inner(
                         return Err(fail(CheckErr::new(
                             "open_at_lsn.err_above",
                             format!(
-                                "open_at_lsn(current+1={}) returned {e:?} instead of NotFound",
+                                "open_at_lsn(current+1={}) returned {e:?} instead of LsnNotRecoverable",
                                 current + 1
                             ),
                         )));

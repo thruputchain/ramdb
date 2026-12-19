@@ -753,14 +753,18 @@ fn check_crash_image(
             "strict verify LSN mismatch ({ctx})"
         );
 
-        // 4. Historical boundary check: oldest_recoverable_lsn is readable, oldest - 1 is NotFound.
+        // 4. Historical boundary check: oldest_recoverable_lsn is readable, oldest - 1 is LsnNotRecoverable.
         if oldest_lsn > 0 {
             assert!(
                 matches!(
                     Database::open_at_lsn(crash_dir, oldest_lsn - 1, cfg.clone()),
-                    Err(Error::NotFound)
+                    Err(Error::LsnNotRecoverable {
+                        requested,
+                        oldest,
+                        latest: None,
+                    }) if requested == oldest_lsn - 1 && oldest == oldest_lsn
                 ),
-                "expected NotFound for oldest_recoverable_lsn - 1 ({}) ({ctx})",
+                "expected LsnNotRecoverable for oldest_recoverable_lsn - 1 ({}) ({ctx})",
                 oldest_lsn - 1
             );
         }

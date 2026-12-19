@@ -100,11 +100,17 @@ impl ShardedStore {
                     let shard_dir = shard_dir_path(root, idx);
                     let res = (|| {
                         if !shard_dir.is_dir() {
-                            return Err(Error::NotFound);
+                            return Err(Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("missing shard directory {}", shard_dir.display()),
+                            )));
                         }
                         let (snaps, wals) = list_db_files(&shard_dir)?;
                         if snaps.is_empty() && wals.is_empty() {
-                            return Err(Error::NotFound);
+                            return Err(Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("uninitialized shard directory {}", shard_dir.display()),
+                            )));
                         }
                         Database::open(&shard_dir, shard_cfg(Some(0)))
                     })();
@@ -227,9 +233,9 @@ impl ShardedStore {
 
         // Validate every write BEFORE calling `begin_epoch` on any shard so an invalid item
         // never partially commits peer shards or poisons an epoch.
-        for writes in writes_by_shard {
+        for (sid, writes) in writes_by_shard.iter().enumerate() {
             for (_, v) in writes {
-                if !Database::item_fits(8, v.len()) {
+                if !self.shards[sid].item_fits(8, v.len()) {
                     return Err(Error::TooBig {
                         key_len: 8,
                         val_len: v.len(),

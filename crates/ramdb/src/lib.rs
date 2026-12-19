@@ -184,6 +184,12 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns `true` if a non-empty key (`<= u16::MAX` bytes) and value fit within
+    /// `self.max_item_bytes`.
+    pub const fn item_fits(&self, key_len: usize, val_len: usize) -> bool {
+        format::item_fits(key_len, val_len, self.max_item_bytes)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.lock_shards == 0 || !self.lock_shards.is_power_of_two() {
             return Err(Error::invalid("lock_shards must be a non-zero power of 2"));
@@ -1014,6 +1020,9 @@ impl Database {
     /// Verify the integrity of all database files on disk without mutating or truncating them.
     /// Returns the highest valid committed LSN.
     ///
+    /// Fails closed with [`Error::Io`] if `dir` does not exist (unlike [`Database::open`],
+    /// verification never treats a missing directory as an empty LSN-0 database).
+    ///
     /// Uses the hard on-disk format record ceiling (`format::MAX_CHUNK_BYTES`) so databases
     /// written with a custom `Config::max_item_bytes` verify cleanly.
     pub fn verify(dir: impl AsRef<Path>) -> Result<u64> {
@@ -1021,6 +1030,8 @@ impl Database {
     }
 
     /// Verify the integrity of all database files using `cfg.recovery_threads`.
+    ///
+    /// Fails closed with [`Error::Io`] if `dir` does not exist.
     ///
     /// Strict mode: rejects any non-zero trailing garbage or bad header/payload/commit CRC on
     /// the final WAL file with [`Error::Corruption`]. Use [`Database::verify_recoverable`] for
@@ -1043,6 +1054,8 @@ impl Database {
     }
 
     /// Read-only recovery check using the same final-WAL torn-tail rules as [`Database::open`].
+    ///
+    /// Fails closed with [`Error::Io`] if `dir` does not exist.
     ///
     /// Validates every snapshot, every non-final WAL file, below-snapshot WAL continuity, and
     /// all committed frames strictly without modifying files on disk. If the final WAL file ends
@@ -1208,10 +1221,30 @@ impl Database {
         })
     }
 
-    /// Returns `true` if a non-empty key (`<= u16::MAX` bytes) and value fit within
-    /// [`DEFAULT_MAX_ITEM_BYTES`].
-    pub const fn item_fits(key_len: usize, val_len: usize) -> bool {
-        format::item_fits(key_len, val_len, DEFAULT_MAX_ITEM_BYTES)
+    /// Returns `true` if a non-empty key (`<= u16::MAX` bytes) and value fit within this
+    /// database's configured [`Config::max_item_bytes`].
+    ///
+    /// Use [`Config::item_fits`] or [`format::item_fits`] when validating before opening a
+    /// `Database`.
+    pub fn item_fits(&self, key_len: usize, val_len: usize) -> bool {
+        format::item_fits(key_len, val_len, self.inner.cfg.max_item_bytes)
+    }
+
+    /// Returns `true` if this `Database` handle is poisoned and must be dropped and reopened
+    /// before accepting further writes.
+    ///
+    /// Covers sticky epoch poisoning (dropped or forgotten dirty [`Epoch`], failed/unwound
+    /// mutating [`Database::apply_parallel`] / [`Database::apply_partitions`], `NoMemory` on
+    /// write, or unexpected background thread exit) as well as WAL I/O or WAL worker failure.
+    /// Snapshot failures (`SnapshotHandle::wait()`) do not poison the database.
+    ///
+    /// Point-in-time observation: an asynchronous WAL rollover failure can poison the WAL
+    /// after a prior `sync()` returned `Ok`.
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.epoch_poisoned.load(Ordering::Acquire)
+            || (self.inner.epoch_open.load(Ordering::Acquire)
+                && self.inner.epoch_mutated.load(Ordering::Acquire))
+            || self.inner.wal.check_poisoned().is_err()
     }
 
     /// Create a cloneable [`Reader`] that observes strictly committed state.

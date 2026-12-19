@@ -21,7 +21,8 @@ pub enum Error {
         /// Configured logical item limit in bytes.
         max_bytes: usize,
     },
-    /// In-memory allocation or capacity limit exceeded.
+    /// Fallible arena/segment allocation limit exceeded (ordinary Rust heap allocations may still
+    /// abort the process on OS out-of-memory).
     NoMemory,
     /// Underlying filesystem or OS I/O error.
     Io(io::Error),
@@ -42,8 +43,16 @@ pub enum Error {
     Busy,
     /// Database directory is currently locked by another process or handle.
     Locked,
-    /// Requested LSN or target record does not exist.
-    NotFound,
+    /// Requested historical LSN is outside the recoverable range on disk.
+    LsnNotRecoverable {
+        /// Exclusive LSN requested by the caller.
+        requested: u64,
+        /// Earliest exclusive LSN currently recoverable from retained snapshots and WALs.
+        oldest: u64,
+        /// Latest exclusive LSN found on disk, or `None` when recovery failed fast before
+        /// scanning trailing WAL files (because `requested < oldest`).
+        latest: Option<u64>,
+    },
     /// Database handle was poisoned because a dirty [`crate::Epoch`] was dropped (or forgotten)
     /// without calling [`crate::Epoch::sync`] or [`crate::Epoch::sync_and_snapshot`], or because
     /// a [`crate::Database::apply_parallel`] or [`crate::Database::apply_partitions`] call failed
@@ -124,7 +133,22 @@ impl fmt::Display for Error {
             ),
             Self::Busy => f.write_str("operation already in progress"),
             Self::Locked => f.write_str("database directory is locked by another process"),
-            Self::NotFound => f.write_str("target not found"),
+            Self::LsnNotRecoverable {
+                requested,
+                oldest,
+                latest: Some(latest),
+            } => write!(
+                f,
+                "requested LSN {requested} is outside recoverable range [{oldest}, {latest}]"
+            ),
+            Self::LsnNotRecoverable {
+                requested,
+                oldest,
+                latest: None,
+            } => write!(
+                f,
+                "requested LSN {requested} is below oldest recoverable LSN {oldest}"
+            ),
             Self::Poisoned => f.write_str(
                 "database poisoned by aborted uncommitted epoch or batch; reopen to recover",
             ),

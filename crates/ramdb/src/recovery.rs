@@ -529,8 +529,8 @@ fn rest_is_zero<R: Read>(r: &mut R) -> std::io::Result<bool> {
 
 /// Recover or verify the database in `dir`.
 ///
-/// - `target_lsn`: if `Some(t)`, stop cleanly once `cur_lsn == t` (failing with `Error::NotFound`
-///   if the files on disk cannot reach `t`).
+/// - `target_lsn`: if `Some(t)`, stop cleanly once `cur_lsn == t` (failing with
+///   [`Error::LsnNotRecoverable`] if the files on disk cannot reach `t`).
 /// - `truncate_tail`: if `true`, truncates and syncs any uncommitted or tolerated torn/corrupt
 ///   tail on the last WAL file, and syncs the last recovered WAL file so prior commits are durable.
 ///   If `false` (`verify` / `verify_recoverable` / `open_at_lsn`), opens every file read-only.
@@ -567,13 +567,17 @@ pub(crate) fn recover(
 
     // If the caller asked for a historical LSN older than our earliest recoverable snapshot
     // (because older WALs were legitimately compacted away, even if a stale snapshot survived
-    // an interrupted cleanup), report NotFound rather than loading the stale snapshot or
+    // an interrupted cleanup), report LsnNotRecoverable rather than loading the stale snapshot or
     // mistaking expired history for missing WAL corruption.
     if let Some(target) = target_lsn
         && !snaps.is_empty()
         && target < oldest_recoverable_lsn
     {
-        return Err(Error::NotFound);
+        return Err(Error::LsnNotRecoverable {
+            requested: target,
+            oldest: oldest_recoverable_lsn,
+            latest: None,
+        });
     }
 
     // Step 1: Pick the newest full snapshot whose end_lsn <= target_lsn (if any).
@@ -736,7 +740,11 @@ pub(crate) fn recover(
     if let Some(target) = target_lsn
         && cur_lsn != target
     {
-        return Err(Error::NotFound);
+        return Err(Error::LsnNotRecoverable {
+            requested: target,
+            oldest: oldest_recoverable_lsn,
+            latest: Some(cur_lsn),
+        });
     }
 
     // Only mutate or sync the final WAL file once all chain and target-LSN checks pass.

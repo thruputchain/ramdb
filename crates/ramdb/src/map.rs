@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Safe, per-shard independently resizable MVCC hash map backed by shard-owned 64 KiB segments.
 //!
 //! Design:
@@ -19,6 +21,48 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
+
+#[cfg(debug_assertions)]
+mod reentry_guard {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ACTIVE_MAPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) struct Guard {
+        map_addr: usize,
+    }
+
+    impl Guard {
+        #[inline]
+        pub(super) fn enter(map_addr: usize) -> Self {
+            ACTIVE_MAPS.with(|stack| stack.borrow_mut().push(map_addr));
+            Self { map_addr }
+        }
+    }
+
+    impl Drop for Guard {
+        #[inline]
+        fn drop(&mut self) {
+            ACTIVE_MAPS.with(|stack| {
+                let popped = stack.borrow_mut().pop();
+                debug_assert_eq!(popped, Some(self.map_addr));
+            });
+        }
+    }
+
+    #[inline]
+    pub(super) fn assert_not_in_callback(map_addr: usize) {
+        ACTIVE_MAPS.with(|stack| {
+            debug_assert!(
+                !stack.borrow().contains(&map_addr),
+                "ramdb callback re-entered the same database while holding a shard read lock; \
+                 nested reads or writes can deadlock once a writer queues on the shard"
+            );
+        });
+    }
+}
 
 use crate::arena::{CHUNK_BYTES, MAX_SEGMENT_RECORD_BYTES, SEGMENT_BYTES, Segment, SegmentPool};
 use crate::crc32c::crc32c;
@@ -2075,12 +2119,25 @@ impl ShardedMap {
     // --- Latest (uncommitted-inclusive) reads for Database, ReadOnlyDatabase, and LatestReader ---
 
     #[inline]
+    fn assert_not_in_callback(&self) {
+        #[cfg(debug_assertions)]
+        reentry_guard::assert_not_in_callback(std::ptr::from_ref(self) as usize);
+    }
+
+    #[inline]
+    #[cfg(debug_assertions)]
+    fn enter_callback(&self) -> reentry_guard::Guard {
+        reentry_guard::Guard::enter(std::ptr::from_ref(self) as usize)
+    }
+
+    #[inline]
     pub fn get_latest(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.get_latest_tagged(key).map(|(_, v)| v)
     }
 
     #[inline]
     pub fn get_latest_tagged(&self, key: &[u8]) -> Option<(u8, Vec<u8>)> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2096,6 +2153,7 @@ impl ShardedMap {
 
     #[inline]
     pub fn get_latest_tagged_into(&self, key: &[u8], out: &mut Vec<u8>) -> Option<u8> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2122,12 +2180,17 @@ impl ShardedMap {
         key: &[u8],
         f: impl FnOnce(u8, &[u8]) -> R,
     ) -> Option<R> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
-        table
-            .get_entry(hash, key)
-            .and_then(|e| table.latest_tagged(e).map(|(t, v)| f(t, v)))
+        table.get_entry(hash, key).and_then(|e| {
+            table.latest_tagged(e).map(|(t, v)| {
+                #[cfg(debug_assertions)]
+                let _cb = self.enter_callback();
+                f(t, v)
+            })
+        })
     }
 
     #[inline]
@@ -2140,8 +2203,11 @@ impl ShardedMap {
     }
 
     pub fn for_each_latest_tagged(&self, mut f: impl FnMut(&[u8], u8, &[u8])) {
+        self.assert_not_in_callback();
         for slot in &self.shards {
             let table = slot.lock.read().unwrap();
+            #[cfg(debug_assertions)]
+            let _cb = self.enter_callback();
             for (k, tag, v) in table.iter_latest_tagged() {
                 f(k, tag, v);
             }
@@ -2153,7 +2219,10 @@ impl ShardedMap {
         shard_idx: usize,
         mut f: impl FnMut(&[u8], u8, &[u8]),
     ) {
+        self.assert_not_in_callback();
         let table = self.shards[shard_idx].lock.read().unwrap();
+        #[cfg(debug_assertions)]
+        let _cb = self.enter_callback();
         for (k, tag, v) in table.iter_latest_tagged() {
             f(k, tag, v);
         }
@@ -2174,6 +2243,7 @@ impl ShardedMap {
         key: &[u8],
         tracker: &VersionTracker,
     ) -> Option<(u8, Vec<u8>)> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2204,6 +2274,7 @@ impl ShardedMap {
         tracker: &VersionTracker,
         out: &mut Vec<u8>,
     ) -> Option<u8> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2241,6 +2312,7 @@ impl ShardedMap {
         tracker: &VersionTracker,
         f: impl FnOnce(u8, &[u8]) -> R,
     ) -> Option<R> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2249,9 +2321,13 @@ impl ShardedMap {
         let view_lsn = tracker.committed_lsn();
         #[cfg(test)]
         crate::sync_point::hit(crate::sync_point::SyncPoint::ReaderAfterLsnBeforeLookup);
-        table
-            .get_entry(hash, key)
-            .and_then(|e| table.version_at(e, view_lsn).map(|(t, v)| f(t, v)))
+        table.get_entry(hash, key).and_then(|e| {
+            table.version_at(e, view_lsn).map(|(t, v)| {
+                #[cfg(debug_assertions)]
+                let _cb = self.enter_callback();
+                f(t, v)
+            })
+        })
     }
 
     #[inline]
@@ -2268,6 +2344,7 @@ impl ShardedMap {
 
     #[inline]
     pub fn get_at_tagged(&self, key: &[u8], view_lsn: u64) -> Option<(u8, Vec<u8>)> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2283,6 +2360,7 @@ impl ShardedMap {
 
     #[inline]
     pub fn get_at_tagged_into(&self, key: &[u8], view_lsn: u64, out: &mut Vec<u8>) -> Option<u8> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
@@ -2315,12 +2393,17 @@ impl ShardedMap {
         view_lsn: u64,
         f: impl FnOnce(u8, &[u8]) -> R,
     ) -> Option<R> {
+        self.assert_not_in_callback();
         let hash = self.hash_key(key);
         let idx = self.shard_index(hash);
         let table = self.shards[idx].lock.read().unwrap();
-        table
-            .get_entry(hash, key)
-            .and_then(|e| table.version_at(e, view_lsn).map(|(t, v)| f(t, v)))
+        table.get_entry(hash, key).and_then(|e| {
+            table.version_at(e, view_lsn).map(|(t, v)| {
+                #[cfg(debug_assertions)]
+                let _cb = self.enter_callback();
+                f(t, v)
+            })
+        })
     }
 
     #[inline]
@@ -2333,8 +2416,11 @@ impl ShardedMap {
     }
 
     pub fn for_each_at_tagged(&self, view_lsn: u64, mut f: impl FnMut(&[u8], u8, &[u8])) {
+        self.assert_not_in_callback();
         for slot in &self.shards {
             let table = slot.lock.read().unwrap();
+            #[cfg(debug_assertions)]
+            let _cb = self.enter_callback();
             for (k, tag, v) in table.iter_at(view_lsn) {
                 f(k, tag, v);
             }
@@ -2360,6 +2446,7 @@ impl ShardedMap {
 
     #[inline]
     pub fn lock_shard_write(&self, hash: u64) -> ShardWriteGuard<'_> {
+        self.assert_not_in_callback();
         #[cfg(test)]
         crate::sync_point::hit(crate::sync_point::SyncPoint::ShardWriteLockBeforeAcquire);
         let idx = self.shard_index(hash);
@@ -2891,6 +2978,7 @@ impl ShardedMap {
 
     /// Collect point-in-time memory and arena metrics across all shards and the shared segment pool.
     pub fn memory_stats(&self) -> MemoryStats {
+        self.assert_not_in_callback();
         let mut arena_live_bytes = 0u64;
         let mut arena_used_bytes = 0u64;
         let mut large_items_bytes = 0u64;
