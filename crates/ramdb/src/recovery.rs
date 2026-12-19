@@ -431,9 +431,14 @@ fn is_valid_partial_frame_header(prefix: &[u8], file_salt: u64) -> bool {
                 }
             }
             FrameKind::DataChunk => {
-                // MAX_CHUNK_BYTES = 4 MiB = 0x0040_0000: byte 6 must be <= 0x40 and byte 7 == 0.
-                if prefix.len() == 7 && prefix[6] > 0x40 {
-                    return false;
+                // MAX_CHUNK_BYTES = 4 MiB = 0x0040_0000: at 7 bytes, only byte 7 == 0 can stay
+                // <= MAX_CHUNK_BYTES (byte 7 >= 1 gives >= 16 MiB), so the 3 low bytes alone must
+                // already form a length in 1..=MAX_CHUNK_BYTES.
+                if prefix.len() == 7 {
+                    let min_len = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], 0]);
+                    if min_len == 0 || (min_len as usize) > MAX_CHUNK_BYTES {
+                        return false;
+                    }
                 }
                 if prefix.len() >= 8 {
                     let payload_len = u32::from_le_bytes(prefix[4..8].try_into().unwrap());
@@ -1502,6 +1507,23 @@ fn load_wal_file(
 
                 let commit = CommitPayload::decode(&raw_commit);
 
+                // Validate commit LSN contiguity BEFORE any torn-tail tolerance branch (catches
+                // duplicate, regressing, or skipped commits even below `cur_lsn`): a valid salted
+                // Commit frame for a different LSN (for example a later committed epoch following
+                // earlier file damage) is interior corruption, never a torn tail of
+                // `expected_file_lsn`.
+                if commit.lsn != expected_file_lsn {
+                    return Err(fail_wal(
+                        Error::corruption(format!(
+                            "WAL {} non-contiguous commit LSN: expected {}, saw {}",
+                            wal.name, expected_file_lsn, commit.lsn
+                        )),
+                        &arena,
+                        &wave[..pending_start_chunk],
+                        expected_file_lsn,
+                    ));
+                }
+
                 if commit.chunk_count as usize != pending_meta.len() {
                     if can_tolerate_tail
                         && !contains_valid_commit_after(
@@ -1557,19 +1579,6 @@ fn load_wal_file(
                     ));
                 }
 
-                // Every commit in a WAL file must strictly advance expected_file_lsn
-                // (catches duplicate, regressing, or skipped commits even below cur_lsn).
-                if commit.lsn != expected_file_lsn {
-                    return Err(fail_wal(
-                        Error::corruption(format!(
-                            "WAL {} non-contiguous commit LSN: expected {}, saw {}",
-                            wal.name, expected_file_lsn, commit.lsn
-                        )),
-                        &arena,
-                        &wave[..pending_start_chunk],
-                        expected_file_lsn,
-                    ));
-                }
                 expected_file_lsn = expected_file_lsn
                     .checked_add(1)
                     .ok_or_else(|| Error::corruption("LSN overflow"))?;
@@ -1865,8 +1874,8 @@ fn load_wal_file(
 /// Returns `true` if any valid salted `Commit` frame with `lsn >= min_lsn` appears at or after
 /// `scan_off` in `reader`. Used on the final WAL file error path to distinguish a torn
 /// uncommitted tail from interior corruption preceding a later committed epoch.
-fn contains_valid_commit_after(
-    reader: &mut BufReader<File>,
+fn contains_valid_commit_after<R: Read + Seek>(
+    reader: &mut R,
     scan_off: u64,
     min_lsn: u64,
     file_salt: u64,
@@ -1880,7 +1889,13 @@ fn contains_valid_commit_after(
     loop {
         #[cfg(test)]
         crate::os::fault::check_read()?;
-        let n = reader.read(&mut buf[valid..valid + CHUNK])?;
+        let n = loop {
+            match reader.read(&mut buf[valid..valid + CHUNK]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        };
         if n == 0 {
             return Ok(false);
         }
@@ -2762,5 +2777,231 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn damaged_epoch_before_valid_later_commit_returns_corruption() {
+        use crate::Error;
+        use crate::format::{
+            COMMIT_PAYLOAD_SIZE, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FrameHeader,
+            FrameKind,
+        };
+
+        let _lock = io_test_lock();
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 1,
+            wal_file_threshold: u64::MAX,
+            wal_write_ahead_bytes: 0,
+            full_fsync: false,
+            ..Config::default()
+        };
+
+        // Helper: locate byte ranges of every frame in `0.log`.
+        let parse_frames = |bytes: &[u8]| -> Vec<(FrameKind, usize, usize)> {
+            let fhdr = FileHeader::decode(bytes[..FILE_HEADER_SIZE].try_into().unwrap()).unwrap();
+            let mut frames = Vec::new();
+            let mut off = FILE_HEADER_SIZE;
+            while off < bytes.len() {
+                let hdr = FrameHeader::decode(
+                    bytes[off..off + FRAME_HEADER_SIZE].try_into().unwrap(),
+                    fhdr.file_salt,
+                )
+                .unwrap();
+                let end = off + FRAME_HEADER_SIZE + hdr.payload_len as usize;
+                frames.push((hdr.kind, off, end));
+                off = end;
+            }
+            frames
+        };
+
+        for drop_chunk2 in [false, true] {
+            let dir = fresh_dir(if drop_chunk2 {
+                "later-commit-chunks-crc"
+            } else {
+                "later-commit-chunk-count"
+            });
+            {
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                for lsn in 0..3u64 {
+                    db.put(
+                        format!("k{lsn}").as_bytes(),
+                        format!("val-{lsn}").as_bytes(),
+                    )
+                    .unwrap();
+                    assert_eq!(db.sync().unwrap(), lsn + 1);
+                }
+            }
+
+            let wal_path = dir.join("0.log");
+            let raw = fs::read(&wal_path).unwrap();
+            let frames = parse_frames(&raw);
+            // Expected layout: [Chunk0, Commit0, Chunk1, Commit1, Chunk2, Commit2]
+            assert_eq!(frames.len(), 6);
+            assert_eq!(frames[3].0, FrameKind::Commit);
+            assert_eq!(
+                frames[3].2 - frames[3].1,
+                FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE
+            );
+            assert_eq!(frames[5].0, FrameKind::Commit);
+
+            // Excise Commit1 (and optionally Chunk2) so a valid salted Commit(2) arrives while
+            // recovery expects LSN 1, triggering chunk_count mismatch (false) or chunks_crc
+            // mismatch (true) before the LSN contiguity check if ordered wrong.
+            let mut mutated = Vec::with_capacity(raw.len());
+            mutated.extend_from_slice(&raw[..frames[3].1]);
+            if drop_chunk2 {
+                mutated.extend_from_slice(&raw[frames[5].1..]);
+            } else {
+                mutated.extend_from_slice(&raw[frames[4].1..]);
+            }
+            fs::write(&wal_path, &mutated).unwrap();
+
+            let err_vr = Database::verify_recoverable(&dir, &cfg).unwrap_err();
+            assert!(
+                matches!(err_vr, Error::Corruption { .. }),
+                "verify_recoverable must reject valid later Commit(2) after missing Commit(1) \
+                 (drop_chunk2={drop_chunk2}), got {err_vr:?}"
+            );
+
+            let err_open = match Database::open(&dir, cfg.clone()) {
+                Ok(db) => panic!(
+                    "open must not silently discard valid Commit(2) (drop_chunk2={drop_chunk2}, \
+                     recovered_lsn={})",
+                    db.stats().current_lsn
+                ),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err_open, Error::Corruption { .. }),
+                "expected Corruption on open (drop_chunk2={drop_chunk2}), got {err_open:?}"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn strict_verify_rejects_impossible_seven_byte_data_chunk_prefix() {
+        use std::io::Write;
+
+        use crate::Error;
+
+        let _lock = io_test_lock();
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 1,
+            wal_file_threshold: u64::MAX,
+            wal_write_ahead_bytes: 0,
+            full_fsync: false,
+            ..Config::default()
+        };
+
+        // Impossible 7-byte DataChunk prefixes:
+        // - [1, 0, 0, 0, 1, 0, 0x40] => min_len = 0x0040_0001 > MAX_CHUNK_BYTES (0x0040_0000)
+        // - [1, 0, 0, 0, 0, 0, 0x00] => p7=0 gives len=0 (invalid), p7>=1 gives >= 16 MiB (invalid)
+        let bad_prefixes: &[[u8; 7]] = &[
+            [1, 0, 0, 0, 0x01, 0x00, 0x40],
+            [1, 0, 0, 0, 0x00, 0x00, 0x00],
+        ];
+        for (idx, prefix) in bad_prefixes.iter().enumerate() {
+            let dir = fresh_dir(&format!("bad-7b-prefix-{idx}"));
+            {
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                db.put(b"k", b"v").unwrap();
+                db.sync().unwrap();
+            }
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("0.log"))
+                .unwrap();
+            f.write_all(prefix).unwrap();
+            drop(f);
+
+            let err = Database::verify(&dir).unwrap_err();
+            assert!(
+                matches!(err, Error::Corruption { .. }),
+                "verify must reject impossible 7-byte DataChunk prefix {prefix:02x?}, got {err:?}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Valid boundary 7-byte prefixes (4 MiB exact and 1 byte) remain accepted by verify.
+        let good_prefixes: &[[u8; 7]] = &[
+            [1, 0, 0, 0, 0x00, 0x00, 0x40],
+            [1, 0, 0, 0, 0x01, 0x00, 0x00],
+        ];
+        for (idx, prefix) in good_prefixes.iter().enumerate() {
+            let dir = fresh_dir(&format!("good-7b-prefix-{idx}"));
+            {
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                db.put(b"k", b"v").unwrap();
+                db.sync().unwrap();
+            }
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("0.log"))
+                .unwrap();
+            f.write_all(prefix).unwrap();
+            drop(f);
+
+            assert_eq!(Database::verify(&dir).unwrap(), 1);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn contains_valid_commit_after_retries_eintr() {
+        use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+        use crate::format::{CommitPayload, FrameHeader, FrameKind, commit_payload_crc};
+
+        let _lock = io_test_lock();
+
+        struct EintrReader {
+            inner: Cursor<Vec<u8>>,
+            interrupts_left: usize,
+        }
+
+        impl Read for EintrReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.interrupts_left > 0 {
+                    self.interrupts_left -= 1;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        impl Seek for EintrReader {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let file_salt = 0x1234_5678_9abc_def0;
+        let commit_payload = CommitPayload {
+            lsn: 7,
+            chunk_count: 0,
+            chunks_crc: 0,
+        }
+        .encode();
+        let hdr = FrameHeader {
+            kind: FrameKind::Commit,
+            payload_len: commit_payload.len() as u32,
+            payload_crc: commit_payload_crc(&commit_payload, file_salt),
+        }
+        .encode(file_salt);
+
+        let mut bytes = vec![0u8; 64];
+        bytes.extend_from_slice(&hdr);
+        bytes.extend_from_slice(&commit_payload);
+
+        let mut reader = EintrReader {
+            inner: Cursor::new(bytes),
+            interrupts_left: 3,
+        };
+        assert!(super::contains_valid_commit_after(&mut reader, 0, 7, file_salt).unwrap());
+        assert_eq!(reader.interrupts_left, 0);
     }
 }
