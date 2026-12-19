@@ -416,17 +416,18 @@ impl Inner {
             let r = self.retention.lock().unwrap();
             (r.max_snapshot_end_lsn, r.effective_cleanup_bound())
         };
-        if recovery::cleanup(&self.dir, cleanup_bound, self.cfg.full_fsync).is_err() {
+        if recovery::cleanup_with_watermark(
+            &self.dir,
+            snap_end,
+            cleanup_bound,
+            self.cfg.full_fsync,
+            Some(&self.oldest_recoverable_lsn),
+        )
+        .is_err()
+        {
             // A failed cleanup may have unlinked a file before `sync_dir` failed; flush
             // the directory before any subsequent cleanup unlinks additional files.
             self.cleanup_dir_sync_dirty.store(true, Ordering::Release);
-        }
-        // Refresh unconditionally: even if cleanup failed after partial unlinks, advance
-        // `oldest_recoverable_lsn` conservatively to match what remains on disk.
-        if let Ok((snaps, wals)) = recovery::list_db_files(&self.dir) {
-            let oldest = recovery::compute_oldest_recoverable_lsn(&snaps, &wals, Some(snap_end));
-            self.oldest_recoverable_lsn
-                .fetch_max(oldest, Ordering::AcqRel);
         }
     }
 
@@ -2604,6 +2605,201 @@ mod tests {
         db.sync().unwrap();
         drop(pin);
         // Immediately drop `db` while `ramdb-bg` has a large multi-sweep backlog.
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_advances_oldest_recoverable_lsn_when_post_unlink_readdir_fails() {
+        use crate::os::fault::{FaultGuard, FaultSpec};
+
+        let guard = FaultGuard::disarmed();
+        let dir = temp_dir("cleanup_watermark_wal_readdir_fail");
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 2,
+            wal_file_threshold: 256,
+            wal_write_ahead_bytes: 0,
+            min_retained_lsn: Some(0),
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        for i in 0..3u64 {
+            db.put(format!("k{i}").as_bytes(), &[i as u8; 512]).unwrap();
+            if i == 2 {
+                let (_, h) = db.sync_and_snapshot().unwrap();
+                h.wait().unwrap();
+            } else {
+                db.sync().unwrap();
+            }
+        }
+        assert_eq!(db.stats().oldest_recoverable_lsn, 0);
+        assert!(dir.join("0.log").exists());
+
+        // Drain post-commit WAL rollover and `ramdb-bg` before arming the global `FailNth`
+        // counter so background work cannot steal the first two hooked ops.
+        db.inner.wal.wait_for_idle();
+        db.wait_for_background_idle();
+
+        // Clear retention floor directly so `ramdb-bg` does not race our fault injection,
+        // then run `cleanup_and_refresh_oldest` with persistent EIO starting right after
+        // `remove_file("0.log")` (op 0 = cleanup `read_dir`, op 1 = `remove_file("0.log")`,
+        // op 2+ = `sync_dir` fails).
+        db.inner.retention.lock().unwrap().min_retained_lsn = None;
+        guard.set(Some(FaultSpec::FailNth {
+            skip: 2,
+            persistent: true,
+            partial_write_bytes: None,
+            raw_os_error: libc::EIO,
+        }));
+        db.inner.cleanup_and_refresh_oldest();
+        guard.set(None);
+
+        assert!(
+            !dir.join("0.log").exists(),
+            "0.log should have been unlinked before fault injection fired"
+        );
+        assert_eq!(
+            db.stats().oldest_recoverable_lsn,
+            3,
+            "oldest_recoverable_lsn must not advertise expired LSN 0 after 0.log unlink + sync_dir/read_dir failure"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_advances_oldest_recoverable_lsn_when_older_snap_unlink_fails_refresh() {
+        use crate::os::fault::{FaultGuard, FaultSpec};
+
+        let guard = FaultGuard::disarmed();
+        let dir = temp_dir("cleanup_watermark_snap_readdir_fail");
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 2,
+            wal_file_threshold: 256,
+            wal_write_ahead_bytes: 0,
+            min_retained_lsn: None,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        // Create 2.snap and let cleanup remove 0.log so oldest_recoverable_lsn == 2.
+        for i in 0..2u64 {
+            db.put(format!("a{i}").as_bytes(), &[i as u8; 512]).unwrap();
+            if i == 1 {
+                let (_, h) = db.sync_and_snapshot().unwrap();
+                h.wait().unwrap();
+            } else {
+                db.sync().unwrap();
+            }
+        }
+        assert_eq!(db.stats().oldest_recoverable_lsn, 2);
+        assert!(dir.join("2.snap").exists());
+        assert!(!dir.join("0.log").exists());
+
+        // Pin LSN 2, create 4.snap so both 2.snap and 4.snap exist on disk.
+        db.set_min_retained_lsn(Some(2));
+        for i in 2..4u64 {
+            db.put(format!("a{i}").as_bytes(), &[i as u8; 512]).unwrap();
+            if i == 3 {
+                let (_, h) = db.sync_and_snapshot().unwrap();
+                h.wait().unwrap();
+            } else {
+                db.sync().unwrap();
+            }
+        }
+        assert_eq!(db.stats().oldest_recoverable_lsn, 2);
+        assert!(dir.join("2.snap").exists());
+        assert!(dir.join("4.snap").exists());
+
+        db.inner.wal.wait_for_idle();
+        db.wait_for_background_idle();
+
+        // Clear retention floor directly and inject persistent EIO after Phase 1 unlinks 2.snap:
+        // op 0 = cleanup `read_dir`, op 1 = `remove_file("2.snap")`, op 2+ = `sync_dir` fails.
+        db.inner.retention.lock().unwrap().min_retained_lsn = None;
+        guard.set(Some(FaultSpec::FailNth {
+            skip: 2,
+            persistent: true,
+            partial_write_bytes: None,
+            raw_os_error: libc::EIO,
+        }));
+        db.inner.cleanup_and_refresh_oldest();
+        guard.set(None);
+
+        assert!(
+            !dir.join("2.snap").exists(),
+            "2.snap should have been unlinked before fault injection fired"
+        );
+        assert_eq!(
+            db.stats().oldest_recoverable_lsn,
+            4,
+            "oldest_recoverable_lsn must not advertise expired LSN 2 after 2.snap unlink + sync_dir/read_dir failure"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_unlink_non_mutating_errors_preserve_watermark() {
+        use crate::os::fault::{FaultGuard, FaultSpec};
+
+        let guard = FaultGuard::disarmed();
+        let dir = temp_dir("cleanup_watermark_unlink_err_semantics");
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 2,
+            wal_file_threshold: 256,
+            wal_write_ahead_bytes: 0,
+            min_retained_lsn: Some(0),
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg).unwrap();
+        for i in 0..3u64 {
+            db.put(format!("u{i}").as_bytes(), &[i as u8; 512]).unwrap();
+            if i == 2 {
+                let (_, h) = db.sync_and_snapshot().unwrap();
+                h.wait().unwrap();
+            } else {
+                db.sync().unwrap();
+            }
+        }
+        assert_eq!(db.stats().oldest_recoverable_lsn, 0);
+        assert!(dir.join("0.log").exists());
+
+        db.inner.wal.wait_for_idle();
+        db.wait_for_background_idle();
+        db.inner.retention.lock().unwrap().min_retained_lsn = None;
+
+        // Non-mutating unlink errors (EACCES, ENOMEM) leave 0.log intact on disk, so the
+        // watermark must stay at 0 rather than falsely reporting recoverable history as expired.
+        for errno in [libc::EACCES, libc::ENOMEM] {
+            guard.set(Some(FaultSpec::FailRemoveFile {
+                skip: 0,
+                raw_os_error: errno,
+            }));
+            db.inner.cleanup_and_refresh_oldest();
+            guard.set(None);
+            assert!(dir.join("0.log").exists());
+            assert_eq!(db.stats().oldest_recoverable_lsn, 0);
+        }
+
+        // Next pass flushes the dirty sync_dir flag (op 0), unlinks 0.log, and fails its
+        // post-unlink sync_dir (op 1): the watermark advances to 3 immediately after unlink.
+        guard.set(Some(FaultSpec::FailSyncDir {
+            skip: 1,
+            raw_os_error: libc::EIO,
+        }));
+        db.inner.cleanup_and_refresh_oldest();
+        guard.set(None);
+        assert!(!dir.join("0.log").exists());
+        assert_eq!(db.stats().oldest_recoverable_lsn, 3);
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use crate::crc32c::crc32c;
@@ -2127,27 +2128,88 @@ fn bytes_below_lsn(
 /// Never deletes snapshots strictly above `cleanup_upper_bound_lsn` (preserving newer durable
 /// snapshots for fast latest recovery) and keeps the newest snapshot `<= cleanup_upper_bound_lsn`
 /// plus all WALs required to recover every LSN from that snapshot (or LSN 0 if none) onward.
+#[cfg(test)]
 pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool) -> Result<usize> {
+    cleanup_with_watermark(
+        dir,
+        cleanup_upper_bound_lsn,
+        cleanup_upper_bound_lsn,
+        full_fsync,
+        None,
+    )
+}
+
+/// After a failed `remove_file`, return `true` unless the directory entry is confirmed to
+/// still exist on disk (so non-mutating errors such as `EACCES`/`ENOMEM` do not falsely
+/// expire history, while disappeared or unreadable entries fail closed).
+fn entry_gone_or_unreadable(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err()
+}
+
+/// Remove obsolete snapshots and WAL files that are no longer needed for recovery,
+/// strictly bounded by `cleanup_upper_bound_lsn` (`min(durable_snap_end, min_retained_lsn)`).
+///
+/// When `oldest_recoverable_lsn` is supplied, updates it via [`compute_oldest_recoverable_lsn`]
+/// from the remaining sorted suffix immediately after every unlink (and fails closed if a
+/// failed unlink leaves the entry missing or unreadable), without relying on a post-cleanup
+/// `read_dir` that could fail.
+pub(crate) fn cleanup_with_watermark(
+    dir: &Path,
+    durable_snap_end: u64,
+    cleanup_upper_bound_lsn: u64,
+    full_fsync: bool,
+    oldest_recoverable_lsn: Option<&AtomicU64>,
+) -> Result<usize> {
     let (snaps, wals) = list_db_files(dir)?;
+    let mut snap_start = 0usize;
+    let mut wal_start = 0usize;
+    let refresh_wm = |snap_start: usize, wal_start: usize| {
+        if let Some(wm) = oldest_recoverable_lsn {
+            let oldest = compute_oldest_recoverable_lsn(
+                &snaps[snap_start..],
+                &wals[wal_start..],
+                Some(durable_snap_end),
+            );
+            wm.store(oldest, Ordering::Relaxed);
+        }
+    };
+    refresh_wm(snap_start, wal_start);
+
     let mut removed = 0usize;
 
-    // Only consider snapshots at or below the effective cleanup boundary.
-    let durable_snaps: Vec<&SnapshotFile> = snaps
-        .iter()
-        .filter(|s| s.end_lsn <= cleanup_upper_bound_lsn)
-        .collect();
-    let retained_snap_end = durable_snaps.last().map(|s| s.end_lsn).unwrap_or(0);
+    // `snaps` is sorted ascending by `end_lsn`, so snapshots `<= cleanup_upper_bound_lsn`
+    // form a contiguous prefix `snaps[..durable_snap_count]`.
+    let durable_snap_count = snaps.partition_point(|s| s.end_lsn <= cleanup_upper_bound_lsn);
+    let retained_snap_end = if durable_snap_count > 0 {
+        snaps[durable_snap_count - 1].end_lsn
+    } else {
+        0
+    };
 
     // Phase 1: durably delete older snapshots strictly below `retained_snap_end` BEFORE
     // touching any WAL file, so an unlink failure or crash cannot delete WALs while an
     // obsolete snapshot survives.
     let mut snaps_removed = 0usize;
-    if durable_snaps.len() > 1 {
-        for snap in &durable_snaps[..durable_snaps.len() - 1] {
-            match remove_file(&dir.join(&snap.name)) {
-                Ok(()) => snaps_removed += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::Io(e)),
+    if durable_snap_count > 1 {
+        for snap in &snaps[..durable_snap_count - 1] {
+            let path = dir.join(&snap.name);
+            match remove_file(&path) {
+                Ok(()) => {
+                    snap_start += 1;
+                    refresh_wm(snap_start, wal_start);
+                    snaps_removed += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    snap_start += 1;
+                    refresh_wm(snap_start, wal_start);
+                }
+                Err(e) => {
+                    if entry_gone_or_unreadable(&path) {
+                        snap_start += 1;
+                        refresh_wm(snap_start, wal_start);
+                    }
+                    return Err(Error::Io(e));
+                }
             }
         }
         if snaps_removed > 0 {
@@ -2166,13 +2228,25 @@ pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool
             keep_from += 1;
         }
         for wal in &wals[..keep_from] {
-            match remove_file(&dir.join(&wal.name)) {
+            let path = dir.join(&wal.name);
+            match remove_file(&path) {
                 Ok(()) => {
+                    wal_start += 1;
+                    refresh_wm(snap_start, wal_start);
                     wals_removed += 1;
                     sync_dir(dir, full_fsync)?;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::Io(e)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    wal_start += 1;
+                    refresh_wm(snap_start, wal_start);
+                }
+                Err(e) => {
+                    if entry_gone_or_unreadable(&path) {
+                        wal_start += 1;
+                        refresh_wm(snap_start, wal_start);
+                    }
+                    return Err(Error::Io(e));
+                }
             }
         }
     }
