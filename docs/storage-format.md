@@ -95,7 +95,7 @@ Offset  Size  Field        Description
 
 ### WAL Commit (`sync()`)
 1. Producers encode records into cache-padded write heads and compute `payload_crc` when sealing chunks (at `wal_write_ahead_bytes` when `> 0`, at `DEFAULT_HEAD_CHUNK_CAP = 256 KiB` when `wal_write_ahead_bytes == 0`, before exceeding `MAX_CHUNK_BYTES`, or during `sync()`).
-2. The WAL writer thread emits `DataChunk` frames and the `Commit` frame via `writev(2)`. On Linux, after chunks written ahead of the commit, it starts writeback of whole pending pages with `sync_file_range(SYNC_FILE_RANGE_WRITE)` once `wal_writeback_bytes` are pending. This changes no bytes on disk and makes nothing durable.
+2. The WAL writer thread emits `DataChunk` frames and the `Commit` frame via `writev(2)`. On Linux, once `wal_writeback_bytes` of chunks written ahead of the commit are pending, it hands their whole pages to the `ramdb-wal-wb` thread, which starts writeback with `sync_file_range(SYNC_FILE_RANGE_WRITE)`. This changes no bytes on disk and makes nothing durable.
 3. The WAL writer calls `sync_file` (`fdatasync(2)` on Linux, `fcntl(F_FULLFSYNC)` or `fsync(2)` on macOS, `fsync(2)` elsewhere).
 4. Only after sync succeeds does `Database::sync()` advance `committed_lsn` in memory.
 5. On initial open and whenever the active WAL file reaches `wal_file_threshold`, the WAL writer creates `{synced_lsn}.log` with `O_NOFOLLOW`, writes its 32-byte `FileHeader` (with a fresh OS-random `file_salt`), calls `sync_file` on the new file, and calls `sync_dir` on the database directory.

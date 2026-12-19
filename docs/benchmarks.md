@@ -28,7 +28,7 @@ sync       ≈ flush cost + transfer                      early writeback off (d
 
 - **Flush cost** is the time of one `fdatasync` after a small append. The device sets it: a drive with power-loss protection (PLP) can acknowledge a flush from its protected cache, and a drive without PLP must first write its cache to flash.
 - **Write bandwidth** is the sustained rate at which the device takes new data.
-- **Early writeback.** The WAL thread writes chunks during the put phase (`Config::wal_write_ahead_bytes`; with 0, heads still seal 256 KiB chunks). On Linux, with `Config::wal_writeback_bytes` set (default 0, off), once that many of those bytes are pending, it calls `sync_file_range(SYNC_FILE_RANGE_WRITE)`, so the device starts the transfer while the puts run. The sync then pays the flush, the tail and any transfer the put phase was too short to cover. Durability still comes from `fdatasync` alone.
+- **Early writeback.** The WAL thread writes chunks during the put phase (`Config::wal_write_ahead_bytes`; with 0, heads still seal 256 KiB chunks). On Linux, with `Config::wal_writeback_bytes` set (default 0, off), once that many of those bytes are pending, a separate thread calls `sync_file_range(SYNC_FILE_RANGE_WRITE)`, so the device starts the transfer while the puts run without the call holding up the WAL thread. The sync then pays the flush, the tail and any transfer the put phase was too short to cover. Durability still comes from `fdatasync` alone.
 - Without early writeback the bytes wait in the page cache, and the whole transfer happens inside `fdatasync`. The two terms add. Write-ahead alone hides syscall and copy cost, not device transfer.
 - The overlap formula is an estimate. The device may not reach full bandwidth while the CPU puts, and the tail includes the commit frame and the last partial page.
 - **Break-even commit size** = flush cost × bandwidth. At this size the two terms are equal.
@@ -120,6 +120,8 @@ The spread was under 20% of the median for every row except local `rw-disjoint` 
 
 ### Early writeback
 
+The first table measured the earlier version, which called `sync_file_range` on the WAL thread. The [block benchmarks](#block-commits-beside-snapshots) below measured the current version, which calls it from its own thread.
+
 Off (`wal_writeback_bytes = 0`, the default) → on (1 MiB), same build and host, 2026-12-18. Each cell is the median of 5 runs (6 for `qualify` on the PLP NVMe), off and on interleaved. Epoch = put + sync. These runs did not apply the co-tenant CPU filter from [Noise](#noise). The host load average was 2–9 on 128 threads, including the benchmark itself, and an earlier set of runs taken during heavy compile load on the host is not used.
 
 | Benchmark | Mount | Epoch p50 | Epoch p95 | Epoch p99 | Put p50 | Total |
@@ -142,7 +144,28 @@ Off (`wal_writeback_bytes = 0`, the default) → on (1 MiB), same build and host
 - Put p50 moves by 8% or less. Every change is inside the run-to-run range.
 - The `churn` p99 (about 190–210 ms on the PLP NVMe) comes from the epochs that run beside an online snapshot. Writeback does not change their median. The worst single epoch of all 1,000 (5 runs × 200) was 24–60 ms higher with writeback on.
 - `tx_bench` makes no writeback call: a batch of about 1 KB never reaches 1 MiB. Its off/on differences were run-to-run noise in both directions.
-- **Why it is off by default.** Block commits beside a running full snapshot, as hogd makes them, have a slower tail on the PLP NVMe with writeback on. In hogd's `hog_db_bench` on the Rust engine (`roundrobin_payments`, 1M payments per block, 40 blocks, about 5 snapshots per run), the median block (apply + sync) went from 225 to 151 ms, but the p99 went from 347 to 395 ms. In a block benchmark with 8M accounts and about 18 MB of WAL per block, where a snapshot runs beside about 70% of the blocks, the p99 went from 398 to 628 ms and the max from 697 to 943 ms. The extra time is in `sync`, not in the puts: in the slowest blocks the WAL thread blocks inside `sync_file_range` for 340 ms (median, up to 510 ms) while the snapshot fills the device queue, and the commit waits behind it. With writeback off, the same blocks spend about 350 ms in `fdatasync` alone. On `md0` both benchmarks were the same or better with writeback on.
+- **Why it is off by default.** See [block commits beside snapshots](#block-commits-beside-snapshots): on the PLP NVMe, the slowest blocks that commit beside a full snapshot are still a little slower with writeback on.
+
+#### Block commits beside snapshots
+
+hogd commits one block per epoch and calls `sync_and_snapshot()` when `snapshot_recommended()` says so, so a full snapshot writes beside many blocks. Off → on (1 MiB), with `sync_file_range` on its own thread. Same build and host, 2026-12-19, off and on interleaved, 3 runs each, every run under 2 co-tenant cores. Each cell is the median of the 3 runs, with the range. Block = apply (or put) + sync.
+
+| Benchmark | Mount | Block p50 | Block p99 | Block max |
+| --- | --- | --- | --- | --- |
+| hogd `hog_db_bench`, Rust engine, 1M payments × 100 blocks | PLP NVMe | 231 → 151 ms | 356 (353–360) → 381 (379–392) ms | 371 (356–443) → 395 (388–409) ms |
+| same | `md0` | 68 → 60 ms | 104 → 74 ms | 124 → 86 ms |
+| hogd `hog_db_bench`, 100k payments × 300 blocks | PLP NVMe | 23.4 → 15.0 ms | 40.3 → 32.9 ms | 52.2 → 41.8 ms |
+| same | `md0` | 15.4 → 13.7 ms | 20.7 → 16.9 ms | 23.5 → 22.0 ms |
+| 8M accounts, 18 MB WAL per block, 600 blocks | PLP NVMe | 47 → 28 ms | 386 (382–427) → 413 (392–523) ms | 673 (656–814) → 693 (688–741) ms |
+| same | `md0` | 29 → 25 ms | 92 → 97 ms | 107 → 107 ms |
+| 8M accounts, 2.3 MB WAL per block, 600 blocks | PLP NVMe | 5.5 → 4.6 ms | 239 (114–241) → 254 (246–272) ms | 299 (275–642) → 309 (288–327) ms |
+| same | `md0` | 8.6 → 7.6 ms | 16.2 → 15.8 ms | 48.2 → 39.2 ms |
+
+- The median block drops on both disks, by up to 40% on the PLP NVMe.
+- On `md0` the tail is the same or better.
+- On the PLP NVMe the p99 of the 1M-payment and 2.3 MB-per-block runs is 6–7% higher, above every off run. The slow blocks are the ones beside a snapshot. A likely cause, not measured: the commit's `fdatasync` waits on WAL pages that writeback queued behind the snapshot's I/O.
+- With the earlier version, where the WAL thread made the call, the same 18 MB-per-block run had a p99 of 587–652 ms and a max up to 918 ms: the WAL thread waited inside `sync_file_range` for up to 510 ms while the snapshot filled the queue.
+- In the same runs, `qualify` and `churn` were the same or better on all three mounts, as in the first table.
 
 ### Tuning for your disk
 
@@ -254,10 +277,10 @@ Caveats:
 `qualify`, `churn`, `hotread`, and `storage_probe` require a fresh directory path (remove `/tmp/ramdb-*` before re-running). On many Linux hosts `/tmp` is tmpfs: to measure a disk, give a path on that disk.
 
 ```bash
-# qualify: NEW_DIR 0|16384 [WORKERS] (default 8)
+# qualify: NEW_DIR 0|16384 [WORKERS] (default 8) [--writeback-bytes N]
 cargo run --release -p ramdb-tools --bin qualify -- /tmp/ramdb-qualify 16384 8
 
-# churn: NEW_DIR 0|16384 ROUNDS
+# churn: NEW_DIR 0|16384 ROUNDS [--writeback-bytes N]
 cargo run --release -p ramdb-tools --bin churn -- /tmp/ramdb-churn 16384 200
 
 # hotread: NEW_DIR [SECONDS_PER_STEP]

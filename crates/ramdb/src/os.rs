@@ -278,6 +278,12 @@ impl DirLock {
         }
         Ok(Self { file })
     }
+
+    /// Makes one early-writeback call on the lock file, so a sandbox that denies
+    /// `sync_file_range` fails `open` before recovery changes any file.
+    pub fn check_writeback(&self) -> Result<()> {
+        start_writeback(&self.file, 0, 1).map_err(Error::Io)
+    }
 }
 
 impl Drop for DirLock {
@@ -487,9 +493,9 @@ pub(crate) mod fault {
     static ACTIVE: Mutex<FaultState> = Mutex::new(FaultState::empty());
 
     thread_local! {
-        /// Marks the two audited best-effort background cleanup paths (`cleanup_and_refresh_oldest`
-        /// and `background_loop`'s `total_wal_bytes` check) whose I/O errors are intentionally
-        /// absorbed rather than surfaced to foreground writers.
+        /// Marks the audited best-effort paths (`cleanup_and_refresh_oldest`, `background_loop`'s
+        /// `total_wal_bytes` check and the `ramdb-wal-wb` thread) whose I/O errors are
+        /// intentionally absorbed rather than surfaced to foreground writers.
         static IN_BEST_EFFORT_CLEANUP: Cell<bool> = const { Cell::new(false) };
     }
 

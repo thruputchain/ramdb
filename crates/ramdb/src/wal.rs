@@ -48,11 +48,15 @@ pub struct SyncStats {
     pub write: Duration,
     /// Time spent in `fdatasync` / `fsync` / `F_FULLFSYNC`.
     pub fdatasync: Duration,
-    /// Time the WAL thread spent starting early writeback
-    /// ([`crate::Config::wal_writeback_bytes`]) since the previous commit.
+    /// Time the writeback thread spent in early-writeback calls
+    /// ([`crate::Config::wal_writeback_bytes`]) that returned since the previous commit. A
+    /// call that spans a commit counts toward the next one.
     pub writeback: Duration,
-    /// WAL file bytes of this epoch (frame headers included) submitted for early writeback
-    /// before `sync()` began.
+    /// WAL file bytes of this epoch (frame headers included) in early-writeback calls that
+    /// succeeded and returned before `sync()` began. A failed call counts toward `writeback`
+    /// but adds no bytes. Bytes queued for the writeback thread but not yet
+    /// submitted do not count. A call that returns just as the commit completes can be left
+    /// out, so this can undercount slightly; the commit never waits for the call.
     pub writeback_bytes: usize,
     /// End-to-end wall-clock duration of `sync()`.
     pub total: Duration,
@@ -131,6 +135,7 @@ struct Shared {
     /// Pending bytes that trigger early writeback; 0 disables it (always 0 off Linux).
     writeback_bytes: u64,
     page_size: u64,
+    writeback: WritebackShared,
 
     queue_mu: Mutex<QueueState>,
     worker_cv: Condvar,
@@ -144,6 +149,8 @@ struct Shared {
     disk_bytes_out: AtomicU64,
     synced_disk_bytes: AtomicU64,
     poisoned: AtomicBool,
+    /// Early-writeback calls that failed (see `writeback_worker`).
+    writeback_errors: AtomicU64,
     sync_begin_ns: AtomicU64,
     epoch_origin: Instant,
 
@@ -224,6 +231,7 @@ pub struct WalWriter {
     heads: Vec<CachePadded<Mutex<WriteHead>>>,
     cur_lsn: AtomicU64,
     worker: Mutex<Option<JoinHandle<()>>>,
+    writeback_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Guard holding one write head lock while appending a record and handing off
@@ -295,6 +303,11 @@ impl WalWriter {
 
         // Synchronously create & sync the initial WAL file so open-time disk errors surface immediately.
         let (initial_file, initial_salt) = create_wal_file(dir, start_lsn, full_fsync)?;
+        let writeback_bytes = if cfg!(target_os = "linux") {
+            writeback_bytes as u64
+        } else {
+            0
+        };
 
         let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
@@ -302,12 +315,9 @@ impl WalWriter {
             full_fsync,
             collect_sync_stats,
             chunk_seal_bytes,
-            writeback_bytes: if cfg!(target_os = "linux") {
-                writeback_bytes as u64
-            } else {
-                0
-            },
+            writeback_bytes,
             page_size: page_size(),
+            writeback: WritebackShared::new(),
             queue_mu: Mutex::new(QueueState {
                 queue: VecDeque::with_capacity(write_heads * 2 + 4),
                 queued_bytes: 0,
@@ -333,6 +343,7 @@ impl WalWriter {
             disk_bytes_out: AtomicU64::new(0),
             synced_disk_bytes: AtomicU64::new(0),
             poisoned: AtomicBool::new(false),
+            writeback_errors: AtomicU64::new(0),
             sync_begin_ns: AtomicU64::new(0),
             epoch_origin: Instant::now(),
             wal_grew_cb,
@@ -345,17 +356,38 @@ impl WalWriter {
             })));
         }
 
+        let writeback_worker = if shared.writeback_bytes != 0 {
+            let wb_shared = Arc::clone(&shared);
+            Some(
+                thread::Builder::new()
+                    .name("ramdb-wal-wb".into())
+                    .spawn(move || writeback_worker(wb_shared))
+                    .map_err(Error::Io)?,
+            )
+        } else {
+            None
+        };
         let worker_shared = Arc::clone(&shared);
-        let worker = thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name("ramdb-wal".into())
             .spawn(move || write_worker(worker_shared, initial_file, initial_salt))
-            .map_err(Error::Io)?;
+        {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(h) = writeback_worker {
+                    shared.writeback.stop();
+                    let _ = h.join();
+                }
+                return Err(Error::Io(e));
+            }
+        };
 
         Ok(Self {
             shared,
             heads,
             cur_lsn: AtomicU64::new(start_lsn),
             worker: Mutex::new(Some(worker)),
+            writeback_worker: Mutex::new(writeback_worker),
         })
     }
 
@@ -367,6 +399,10 @@ impl WalWriter {
     #[inline]
     pub fn bytes_out(&self) -> u64 {
         self.shared.bytes_out.load(Ordering::Relaxed)
+    }
+
+    pub fn writeback_errors(&self) -> u64 {
+        self.shared.writeback_errors.load(Ordering::Relaxed)
     }
 
     /// Total on-disk WAL bytes written by this writer since open (including frame headers,
@@ -413,12 +449,23 @@ impl WalWriter {
         )
     }
 
+    /// Waits until the WAL worker has written every queued chunk and the writeback thread has
+    /// handled every range posted so far.
     #[cfg(test)]
     pub(crate) fn wait_for_idle(&self) {
+        self.wait_for_worker_idle();
+        self.shared.writeback.wait_idle();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_worker_idle(&self) {
+        let deadline = Instant::now() + TestGate::MAX_HOLD;
         let mut st = self.shared.queue_mu.lock().unwrap();
         while (!st.queue.is_empty() || st.worker_busy) && st.io_error.is_none() && !st.worker_exited
         {
-            st = self.shared.commit_cv.wait(st).unwrap();
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "ramdb-wal never went idle");
+            st = self.shared.commit_cv.wait_timeout(st, left).unwrap().0;
         }
         assert!(
             !st.worker_exited || st.io_error.is_some(),
@@ -430,6 +477,13 @@ impl WalWriter {
     #[inline]
     pub(crate) fn is_poisoned(&self) -> bool {
         self.shared.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Makes the writeback thread wait on `gate` before each call (see [`TestGate`]).
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn set_writeback_gate(&self, gate: Option<Arc<TestGate>>) {
+        *self.shared.writeback.gate.lock().unwrap() = gate;
     }
 
     /// Returns `Err(Error::Io)` with the original OS error if the background WAL writer is poisoned.
@@ -560,6 +614,12 @@ impl WalWriter {
         if let Some(h) = handle {
             let _ = h.join();
         }
+        // After the WAL worker, the only poster, has exited.
+        let wb_handle = self.writeback_worker.lock().unwrap().take();
+        if let Some(h) = wb_handle {
+            self.shared.writeback.stop();
+            let _ = h.join();
+        }
     }
 }
 
@@ -595,7 +655,7 @@ fn create_wal_file(dir: &Path, begin_lsn: u64, full_fsync: bool) -> Result<(File
     Ok((file, file_salt))
 }
 
-fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
+fn write_worker(shared: Arc<Shared>, file: File, mut file_salt: u64) {
     struct WorkerExitGuard<'a> {
         shared: &'a Shared,
         clean_shutdown: bool,
@@ -634,6 +694,9 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
     let mut pending_chunks: Vec<SealedChunk> = Vec::with_capacity(64);
     let mut pending_headers: Vec<[u8; FRAME_HEADER_SIZE]> = Vec::with_capacity(64);
     let mut st_stats = SyncStats::default();
+    // Shared with the writeback thread, which may still hold a range of a rolled-over file.
+    let mut file = Arc::new(file);
+    let mut file_gen: u64 = 0;
     let mut writeback = WritebackState::new();
 
     loop {
@@ -679,17 +742,8 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
                         shared.signal_io_error(&err);
                         return;
                     }
-                    if should_flush
-                        && let Err(err) = start_writeback_if_due(
-                            &shared,
-                            &file,
-                            file_bytes,
-                            &mut writeback,
-                            &mut st_stats,
-                        )
-                    {
-                        shared.signal_io_error(&err);
-                        return;
+                    if should_flush {
+                        post_writeback_if_due(&shared, &file, file_gen, file_bytes, &mut writeback);
                     }
                 }
                 WorkItem::Commit { lsn } => {
@@ -752,6 +806,11 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
                     if let Some(s0) = s0 {
                         st_stats.fdatasync = s0.elapsed();
                     }
+                    if shared.writeback_bytes != 0 {
+                        shared
+                            .writeback
+                            .start_epoch(file_gen, file_bytes, &mut st_stats);
+                    }
 
                     let synced_lsn = lsn + 1;
                     // Publish before waking `sync()` and before post-commit rollover adds
@@ -775,11 +834,15 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
                     if file_bytes >= shared.file_size_threshold {
                         match create_wal_file(&shared.dir, synced_lsn, shared.full_fsync) {
                             Ok((next_file, next_salt)) => {
-                                file = next_file;
+                                file = Arc::new(next_file);
+                                file_gen += 1;
                                 file_salt = next_salt;
                                 file_bytes = FILE_HEADER_SIZE as u64;
                                 last_synced_file_bytes = FILE_HEADER_SIZE as u64;
                                 writeback = WritebackState::new();
+                                if shared.writeback_bytes != 0 {
+                                    shared.writeback.start_file(file_gen);
+                                }
                                 shared
                                     .disk_bytes_out
                                     .fetch_add(FILE_HEADER_SIZE as u64, Ordering::Release);
@@ -827,62 +890,301 @@ fn write_worker(shared: Arc<Shared>, mut file: File, mut file_salt: u64) {
     }
 }
 
-/// Early-writeback position in the active WAL file.
+/// Early-writeback position in the active WAL file, owned by the WAL worker.
 struct WritebackState {
-    /// Offset up to which writeback has been started (page-aligned).
+    /// Offset up to which writeback has been posted (page-aligned).
     off: u64,
-    /// Offset where the current epoch's bytes begin.
-    epoch_start: u64,
 }
 
 impl WritebackState {
     /// State for a new WAL file, whose header was synced at creation.
     fn new() -> Self {
-        Self {
-            off: 0,
-            epoch_start: FILE_HEADER_SIZE as u64,
-        }
+        Self { off: 0 }
     }
 
     fn after_commit(&mut self, file_bytes: u64, page_size: u64) {
         self.off = file_bytes & !(page_size - 1);
-        self.epoch_start = file_bytes;
     }
 }
 
-/// Starts writeback of the whole pages in `[wb.off, file_bytes)` once at least
+/// Posts the whole pages in `[wb.off, file_bytes)` to the writeback thread once at least
 /// `shared.writeback_bytes` are pending. The page still being appended stays out of the range,
 /// so the next `writev` does not wait on a page under writeback.
-fn start_writeback_if_due(
+fn post_writeback_if_due(
     shared: &Shared,
-    file: &File,
+    file: &Arc<File>,
+    file_gen: u64,
     file_bytes: u64,
     wb: &mut WritebackState,
-    st_stats: &mut SyncStats,
-) -> std::io::Result<()> {
+) {
     if shared.writeback_bytes == 0 {
-        return Ok(());
+        return;
     }
     let end = file_bytes & !(shared.page_size - 1);
-    let len = end - wb.off;
-    if len < shared.writeback_bytes {
-        return Ok(());
+    if end - wb.off < shared.writeback_bytes {
+        return;
     }
-    let t0 = shared
-        .collect_sync_stats
-        .then(|| (Instant::now(), shared.now_ns()));
-    start_writeback(file, wb.off, len)?;
-    if let Some((t0, t0_ns)) = t0 {
-        st_stats.writeback += t0.elapsed();
-        // Count only this epoch's bytes, submitted before `sync()` began: the transfer that can
-        // overlap the put phase.
-        let begin_ns = shared.sync_begin_ns.load(Ordering::Relaxed);
-        if begin_ns == 0 || t0_ns < begin_ns {
-            st_stats.writeback_bytes += end.saturating_sub(wb.off.max(wb.epoch_start)) as usize;
+    shared.writeback.post(WritebackRange {
+        file: Arc::clone(file),
+        file_gen,
+        off: wb.off,
+        end,
+    });
+    wb.off = end;
+}
+
+/// A page-aligned range of a WAL file to start writeback on.
+struct WritebackRange {
+    file: Arc<File>,
+    /// Rollover count of `file`, to tell its ranges from those of a later file.
+    file_gen: u64,
+    off: u64,
+    end: u64,
+}
+
+/// One-slot mailbox between the WAL worker and the `ramdb-wal-wb` thread.
+///
+/// `mu` is a leaf lock: it is never held together with `queue_mu`, across a syscall, or
+/// across a join. A `WritebackRange` taken out of the slot is dropped after the unlock, so a
+/// file `close` never runs under `mu`.
+struct WritebackShared {
+    mu: Mutex<WritebackMailbox>,
+    cv: Condvar,
+    #[cfg(test)]
+    gate: Mutex<Option<Arc<TestGate>>>,
+}
+
+struct WritebackMailbox {
+    req: Option<WritebackRange>,
+    /// A call is in progress.
+    #[cfg(test)]
+    busy: bool,
+    /// Shutdown: the thread exits and posts are dropped.
+    stopped: bool,
+    /// Rollover count of the active WAL file.
+    file_gen: u64,
+    /// Offset where the current epoch's bytes begin in the active WAL file.
+    epoch_start: u64,
+    /// `SyncStats::writeback_bytes` of the current epoch.
+    epoch_bytes: u64,
+    /// `SyncStats::writeback` of the current epoch, in nanoseconds.
+    epoch_call_ns: u64,
+}
+
+impl WritebackShared {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(WritebackMailbox {
+                req: None,
+                #[cfg(test)]
+                busy: false,
+                stopped: false,
+                file_gen: 0,
+                epoch_start: FILE_HEADER_SIZE as u64,
+                epoch_bytes: 0,
+                epoch_call_ns: 0,
+            }),
+            cv: Condvar::new(),
+            #[cfg(test)]
+            gate: Mutex::new(None),
         }
     }
-    wb.off = end;
-    Ok(())
+
+    /// Puts `range` in the slot, or extends the pending range to its end. The slot only holds
+    /// ranges of the current epoch, which are all in the active file.
+    fn post(&self, range: WritebackRange) {
+        let mut st = self.mu.lock().unwrap();
+        if st.stopped {
+            drop(st);
+            return;
+        }
+        let extra = match st.req.as_mut() {
+            Some(r) => {
+                debug_assert!(r.file_gen == range.file_gen && r.end <= range.off);
+                r.end = range.end;
+                Some(range)
+            }
+            None => {
+                st.req = Some(range);
+                None
+            }
+        };
+        self.cv.notify_all();
+        drop(st);
+        drop(extra);
+    }
+
+    /// Called by the WAL worker after a commit's sync: drops the pending range, whose pages
+    /// that sync made durable, moves this epoch's counters into `stats`, and starts the next
+    /// epoch at `file_bytes`.
+    fn start_epoch(&self, file_gen: u64, file_bytes: u64, stats: &mut SyncStats) {
+        let synced = {
+            let mut st = self.mu.lock().unwrap();
+            debug_assert_eq!(st.file_gen, file_gen);
+            stats.writeback_bytes = std::mem::take(&mut st.epoch_bytes) as usize;
+            stats.writeback = Duration::from_nanos(std::mem::take(&mut st.epoch_call_ns));
+            st.epoch_start = file_bytes;
+            let synced = st.req.take();
+            // Only `wait_idle` waits for an empty slot.
+            #[cfg(test)]
+            if synced.is_some() {
+                self.cv.notify_all();
+            }
+            synced
+        };
+        drop(synced);
+    }
+
+    /// Called by the WAL worker after rollover to `file_gen`.
+    fn start_file(&self, file_gen: u64) {
+        let mut st = self.mu.lock().unwrap();
+        st.file_gen = file_gen;
+        st.epoch_start = FILE_HEADER_SIZE as u64;
+    }
+
+    fn stop(&self) {
+        let displaced = {
+            let mut st = self.mu.lock().unwrap();
+            st.stopped = true;
+            self.cv.notify_all();
+            st.req.take()
+        };
+        drop(displaced);
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let deadline = Instant::now() + TestGate::MAX_HOLD;
+        let mut st = self.mu.lock().unwrap();
+        while (st.req.is_some() || st.busy) && !st.stopped {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "ramdb-wal-wb never went idle");
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+    }
+}
+
+/// Body of the `ramdb-wal-wb` thread: starts writeback on posted ranges so that a call that
+/// blocks on a full device queue does not hold up the WAL worker.
+///
+/// A failed call is counted and skipped. It only loses the head start: the commit's
+/// `fdatasync` writes the same pages and reports any writeback error the filesystem
+/// recorded. Opening the database already checked that the call is allowed.
+fn writeback_worker(shared: Arc<Shared>) {
+    // Faults injected here need not surface to a caller.
+    #[cfg(test)]
+    let _best_effort = crate::os::fault::enter_best_effort_cleanup();
+    let wb = &shared.writeback;
+    loop {
+        let range = {
+            let mut st = wb.mu.lock().unwrap();
+            while st.req.is_none() && !st.stopped {
+                st = wb.cv.wait(st).unwrap();
+            }
+            if st.stopped {
+                return;
+            }
+            #[cfg(test)]
+            {
+                st.busy = true;
+            }
+            st.req.take().unwrap()
+        };
+        #[cfg(test)]
+        {
+            let gate = wb.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.pass();
+            }
+        }
+        let t0 = shared.collect_sync_stats.then(Instant::now);
+        let res = start_writeback(&range.file, range.off, range.end - range.off);
+        let done = t0.map(|t0| (t0.elapsed(), shared.now_ns()));
+        if res.is_err() {
+            shared.writeback_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        {
+            let mut st = wb.mu.lock().unwrap();
+            if let Some((call, done_ns)) = done {
+                st.epoch_call_ns += call.as_nanos() as u64;
+                // Count only this epoch's bytes, in calls that returned before `sync()` began:
+                // the transfer that overlapped the put phase. The WAL worker moves the counters
+                // out under `mu` after the commit's sync and before `sync()` clears
+                // `sync_begin_ns`; after that, `epoch_start` is past every range already posted.
+                let begin_ns = shared.sync_begin_ns.load(Ordering::Relaxed);
+                if res.is_ok()
+                    && range.file_gen == st.file_gen
+                    && (begin_ns == 0 || done_ns < begin_ns)
+                {
+                    st.epoch_bytes += range.end.saturating_sub(range.off.max(st.epoch_start));
+                }
+            }
+            #[cfg(test)]
+            {
+                st.busy = false;
+                wb.cv.notify_all();
+            }
+        }
+    }
+}
+
+/// Test hook that holds a thread at a fixed point until released.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestGate {
+    mu: Mutex<GateState>,
+    cv: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct GateState {
+    entered: bool,
+    released: bool,
+    timed_out: bool,
+}
+
+#[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl TestGate {
+    /// Bounded so that a failing test cannot hang the run.
+    const MAX_HOLD: Duration = Duration::from_secs(30);
+
+    fn pass(&self) {
+        let mut st = self.mu.lock().unwrap();
+        st.entered = true;
+        self.cv.notify_all();
+        let deadline = Instant::now() + Self::MAX_HOLD;
+        while !st.released {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                st.timed_out = true;
+                return;
+            }
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+    }
+
+    pub(crate) fn wait_entered(&self) {
+        let mut st = self.mu.lock().unwrap();
+        let deadline = Instant::now() + Self::MAX_HOLD;
+        while !st.entered {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the gated thread never reached the gate");
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+    }
+
+    /// A thread is waiting in the gate now.
+    pub(crate) fn is_holding(&self) -> bool {
+        let st = self.mu.lock().unwrap();
+        st.entered && !st.released && !st.timed_out
+    }
+
+    pub(crate) fn release(&self) {
+        self.mu.lock().unwrap().released = true;
+        self.cv.notify_all();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -987,6 +1289,11 @@ mod tests {
     use crate::error::Error;
     use crate::os::fault::{FaultGuard, FaultSpec};
     use crate::{Config, Database};
+    use std::sync::Arc;
+
+    #[cfg(target_os = "linux")]
+    use super::TestGate;
+    use super::{WritebackRange, WritebackShared};
 
     fn fresh_dir(name: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1076,12 +1383,13 @@ mod tests {
     fn early_writeback_off_or_unreachable_makes_no_call() {
         for writeback_bytes in [0, usize::MAX] {
             let dir = fresh_dir("writeback-off");
-            // Any writeback call would fail the epoch.
-            let guard = FaultGuard::install(FaultSpec::FailWriteback {
+            let guard = FaultGuard::disarmed();
+            let mut db = Database::open(&dir, writeback_cfg(writeback_bytes)).unwrap();
+            // Counts any call after the open-time check.
+            guard.set(Some(FaultSpec::FailWriteback {
                 skip: 0,
                 raw_os_error: libc::EIO,
-            });
-            let mut db = Database::open(&dir, writeback_cfg(writeback_bytes)).unwrap();
+            }));
             // Two epochs: the second starts from a non-zero writeback offset.
             for lsn in 1..=2u64 {
                 let epoch = db.begin_epoch();
@@ -1098,40 +1406,169 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn eio_on_early_writeback_poisons_and_reopens_to_prior_lsn() {
+    fn failed_early_writeback_is_counted_and_the_commit_completes() {
         let page = crate::os::page_size() as usize;
         let dir = fresh_dir("writeback-eio");
         let guard = FaultGuard::disarmed();
         let mut db = Database::open(&dir, writeback_cfg(page)).unwrap();
-        {
-            let epoch = db.begin_epoch();
-            epoch.writer().put(b"k0", b"v0").unwrap();
-            assert_eq!(epoch.sync().unwrap(), 1);
-        }
         guard.set(Some(FaultSpec::FailWriteback {
             skip: 0,
             raw_os_error: libc::EIO,
         }));
-        {
-            let epoch = db.begin_epoch();
-            assert!(matches!(
-                put_chunks(&epoch, 100, chunks_for_pages(3)),
-                Err(Error::Io(_))
-            ));
-            assert!(epoch.is_wal_poisoned());
-            assert!(matches!(epoch.sync(), Err(Error::Io(_))));
-        }
+        let epoch = db.begin_epoch();
+        put_chunks(&epoch, 100, chunks_for_pages(3)).unwrap();
+        assert_eq!(epoch.sync().unwrap(), 1);
+        // The fault fails the first call only; the thread goes on with the later ones.
         assert_eq!(guard.fired_count(), 1);
+        assert_eq!(db.stats().wal_writeback_errors, 1);
+        assert!(db.last_sync_stats().unwrap().writeback_bytes > 0);
         guard.set(None);
         drop(db);
 
         let reopened = Database::open(&dir, writeback_cfg(page)).unwrap();
         assert_eq!(reopened.stats().current_lsn, 1);
-        assert_eq!(reopened.get(b"k0").as_deref(), Some(&b"v0"[..]));
-        assert_eq!(reopened.get(&100u64.to_le_bytes()), None);
+        assert_eq!(reopened.stats().wal_writeback_errors, 0);
+        assert!(reopened.get(&100u64.to_le_bytes()).is_some());
         drop(reopened);
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_fails_when_early_writeback_is_denied() {
+        let page = crate::os::page_size() as usize;
+        let dir = fresh_dir("writeback-denied");
+        let guard = FaultGuard::disarmed();
+        let deny = || {
+            guard.set(Some(FaultSpec::FailWriteback {
+                skip: 0,
+                raw_os_error: libc::EPERM,
+            }))
+        };
+        let assert_denied = |res: crate::error::Result<Database>| match res {
+            Err(Error::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EPERM)),
+            Err(e) => panic!("unexpected error: {e:?}"),
+            Ok(_) => panic!("open succeeded although writeback is denied"),
+        };
+
+        deny();
+        assert_denied(Database::open(&dir, writeback_cfg(page)));
+        assert_eq!(guard.fired_count(), 1);
+        let has_log = fs::read_dir(&dir)
+            .unwrap()
+            .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "log"));
+        assert!(!has_log, "a denied open created a WAL file");
+
+        // Writeback 0 makes no call.
+        deny();
+        let mut db = Database::open(&dir, writeback_cfg(0)).unwrap();
+        assert_eq!(guard.fired_count(), 0);
+        for lsn in 1..=2u64 {
+            let epoch = db.begin_epoch();
+            epoch.writer().put(&lsn.to_le_bytes(), b"v").unwrap();
+            assert_eq!(epoch.sync().unwrap(), lsn);
+        }
+        drop(db);
+
+        // The check runs before `open_truncate` discards any history.
+        deny();
+        assert_denied(Database::open_truncate(&dir, 1, writeback_cfg(page)));
+        guard.set(None);
+        let db = Database::open(&dir, writeback_cfg(0)).unwrap();
+        assert_eq!(db.stats().current_lsn, 2);
+        assert!(db.get(&2u64.to_le_bytes()).is_some());
+        drop(db);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Puts `n` 4 KiB-chunk records like `put_chunks`, but waits only for the WAL worker, not
+    /// the writeback thread.
+    #[cfg(target_os = "linux")]
+    fn put_chunks_worker_only(epoch: &crate::Epoch<'_>, first_key: u64, n: u64) {
+        let mut w = epoch.writer();
+        for k in first_key..first_key + n {
+            w.put(&k.to_le_bytes(), &[0xA5; 4096 - 16]).unwrap();
+            epoch.db.inner.wal.wait_for_worker_idle();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocked_writeback_call_does_not_delay_commit() {
+        let page = crate::os::page_size();
+        let dir = fresh_dir("writeback-blocked");
+        let guard = FaultGuard::disarmed();
+        let mut db = Database::open(&dir, writeback_cfg(page as usize)).unwrap();
+        let gate = Arc::new(TestGate::default());
+        db.inner.wal.set_writeback_gate(Some(Arc::clone(&gate)));
+        let epoch = db.begin_epoch();
+        put_chunks_worker_only(&epoch, 0, chunks_for_pages(2));
+        gate.wait_entered();
+        // More ranges while the call is held: they merge into the one slot.
+        put_chunks_worker_only(&epoch, 1000, chunks_for_pages(4));
+        assert_eq!(epoch.sync().unwrap(), 1);
+        assert!(gate.is_holding(), "sync() waited for the writeback call");
+        // No call returned before `sync()` began; queued ranges do not count.
+        assert_eq!(db.last_sync_stats().unwrap().writeback_bytes, 0);
+        // Shutdown stops the mailbox while the call is held, then waits for the call and joins
+        // the writeback thread.
+        let inner = Arc::clone(&db.inner);
+        let released = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !inner.wal.shared.writeback.mu.lock().unwrap().stopped {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "shutdown never stopped"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(gate.is_holding());
+                released.store(true, Ordering::SeqCst);
+                gate.release();
+            });
+            drop(db);
+            assert!(
+                released.load(Ordering::SeqCst),
+                "shutdown returned before the call"
+            );
+        });
+        drop(inner);
+        let reopened = Database::open(&dir, writeback_cfg(page as usize)).unwrap();
+        assert_eq!(reopened.stats().current_lsn, 1);
+        drop(reopened);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writeback_mailbox_merges_ranges_and_drops_them_at_commit() {
+        let range = |off, end| WritebackRange {
+            file: Arc::new(fs::File::open("/dev/null").unwrap()),
+            file_gen: 0,
+            off,
+            end,
+        };
+        let wb = WritebackShared::new();
+        let slot = |wb: &WritebackShared| {
+            let st = wb.mu.lock().unwrap();
+            st.req.as_ref().map(|r| (r.off, r.end))
+        };
+        wb.post(range(0, 4096));
+        wb.post(range(4096, 12288));
+        assert_eq!(slot(&wb), Some((0, 12288)));
+        // The commit's sync made the pending pages durable.
+        wb.start_epoch(0, 12300, &mut super::SyncStats::default());
+        assert_eq!(slot(&wb), None);
+        wb.post(range(12288, 16384));
+        assert_eq!(slot(&wb), Some((12288, 16384)));
+        wb.stop();
+        assert_eq!(slot(&wb), None);
+        wb.post(range(16384, 20480));
+        assert_eq!(slot(&wb), None);
     }
 
     #[cfg(target_os = "linux")]
