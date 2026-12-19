@@ -1303,14 +1303,7 @@ fn load_wal_file(
                 tail_reason = Some(TornTailReason::ZeroFilledTail);
                 break;
             }
-            if can_tolerate_tail
-                && !contains_valid_commit_after(
-                    &mut reader,
-                    pos + 1,
-                    expected_file_lsn.saturating_add(1),
-                    file_salt,
-                )?
-            {
+            if can_tolerate_tail {
                 uncommitted = true;
                 tail_reason = Some(TornTailReason::CorruptZeroHeaderTail);
                 break;
@@ -1329,14 +1322,7 @@ fn load_wal_file(
         let frame_hdr = match FrameHeader::decode(&raw_hdr, file_salt) {
             Ok(h) => h,
             Err(err) => {
-                if can_tolerate_tail
-                    && !contains_valid_commit_after(
-                        &mut reader,
-                        pos + 1,
-                        expected_file_lsn.saturating_add(1),
-                        file_salt,
-                    )?
-                {
+                if can_tolerate_tail {
                     uncommitted = true;
                     tail_reason = Some(TornTailReason::CorruptFrameHeader);
                     break;
@@ -1443,15 +1429,7 @@ fn load_wal_file(
                                 &wal.name,
                             )
                         {
-                            if can_tolerate_tail
-                                && matches!(err, Error::Corruption { .. })
-                                && !contains_valid_commit_after(
-                                    &mut reader,
-                                    pos,
-                                    expected_file_lsn.saturating_add(1),
-                                    file_salt,
-                                )?
-                            {
+                            if can_tolerate_tail && matches!(err, Error::Corruption { .. }) {
                                 arena.clear();
                                 wave.clear();
                                 pending_start_chunk = 0;
@@ -1472,14 +1450,7 @@ fn load_wal_file(
                         spilled = true;
                     }
                     if crc32c(&spilled_scratch) != frame_hdr.payload_crc {
-                        if can_tolerate_tail
-                            && !contains_valid_commit_after(
-                                &mut reader,
-                                pos,
-                                expected_file_lsn.saturating_add(1),
-                                file_salt,
-                            )?
-                        {
+                        if can_tolerate_tail {
                             uncommitted = true;
                             tail_reason = Some(TornTailReason::DataChunkPayloadCrcMismatch);
                             break;
@@ -1517,14 +1488,7 @@ fn load_wal_file(
                 }
                 let actual_crc = commit_payload_crc(&raw_commit, file_salt);
                 if actual_crc != frame_hdr.payload_crc {
-                    if can_tolerate_tail
-                        && !contains_valid_commit_after(
-                            &mut reader,
-                            pos + 1,
-                            expected_file_lsn.saturating_add(1),
-                            file_salt,
-                        )?
-                    {
+                    if can_tolerate_tail {
                         uncommitted = true;
                         tail_reason = Some(TornTailReason::CommitPayloadCrcMismatch);
                         break;
@@ -1561,14 +1525,7 @@ fn load_wal_file(
                 }
 
                 if u64::from(commit.chunk_count) != pending.count {
-                    if can_tolerate_tail
-                        && !contains_valid_commit_after(
-                            &mut reader,
-                            pos,
-                            expected_file_lsn.saturating_add(1),
-                            file_salt,
-                        )?
-                    {
+                    if can_tolerate_tail {
                         uncommitted = true;
                         tail_reason = Some(TornTailReason::CommitChunkCountMismatch);
                         break;
@@ -1584,14 +1541,7 @@ fn load_wal_file(
                     ));
                 }
                 if commit.chunks_crc != pending.crc {
-                    if can_tolerate_tail
-                        && !contains_valid_commit_after(
-                            &mut reader,
-                            pos,
-                            expected_file_lsn.saturating_add(1),
-                            file_salt,
-                        )?
-                    {
+                    if can_tolerate_tail {
                         uncommitted = true;
                         tail_reason = Some(TornTailReason::CommitChunksCrcMismatch);
                         break;
@@ -1765,14 +1715,7 @@ fn load_wal_file(
                                 }
                             }
                             Err(err) => {
-                                if matches!(err, Error::Corruption { .. })
-                                    && !contains_valid_commit_after(
-                                        &mut reader,
-                                        pos,
-                                        commit.lsn.saturating_add(1),
-                                        file_salt,
-                                    )?
-                                {
+                                if matches!(err, Error::Corruption { .. }) {
                                     expected_file_lsn = commit.lsn;
                                     uncommitted = true;
                                     tail_reason = Some(TornTailReason::DataChunkPayloadCrcMismatch);
@@ -1828,6 +1771,30 @@ fn load_wal_file(
             Error::corruption(format!(
                 "uncommitted trailing records in non-last WAL file {}",
                 wal.name
+            )),
+            &arena,
+            &wave[..pending_start_chunk],
+            expected_file_lsn,
+        ));
+    }
+
+    // A deletion can shift a later commit into an earlier chunk's declared
+    // payload. Scan the entire candidate tail, including bytes already read,
+    // before accepting even an apparent clean EOF truncation.
+    if uncommitted
+        && contains_valid_commit_after(
+            &mut reader,
+            last_commit_off,
+            expected_file_lsn.saturating_add(1),
+            file_salt,
+        )?
+    {
+        return Err(fail_wal(
+            Error::corruption(format!(
+                "WAL {} has a valid later commit in the tail starting at offset {last_commit_off} \
+                 (expected LSN {expected_file_lsn}, {})",
+                wal.name,
+                tail_reason.unwrap_or(TornTailReason::UncommittedDataChunk)
             )),
             &arena,
             &wave[..pending_start_chunk],
@@ -3079,6 +3046,87 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    fn check_hidden_wal_commit(spill: bool, short: bool) {
+        use crate::Error;
+        use crate::format::{COMMIT_PAYLOAD_SIZE, FRAME_HEADER_SIZE};
+
+        let _lock = io_test_lock();
+        let dir = fresh_dir("hidden-commit");
+        let cfg = Config {
+            lock_shards: 4,
+            write_heads: 1,
+            wal_write_ahead_bytes: 1,
+            wal_file_threshold: u64::MAX,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let path = dir.join("0.log");
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        db.put(b"safe", b"first").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        if spill {
+            for _ in 0..super::PARALLEL_WAVE_MAX_CHUNKS {
+                db.put(b"k", b"v").unwrap();
+            }
+        }
+        db.put(b"middle", &[42; 512]).unwrap();
+        assert_eq!(db.sync().unwrap(), 2);
+        let end = fs::metadata(&path).unwrap().len() as usize;
+        db.put(b"later", b"last").unwrap();
+        assert_eq!(db.sync().unwrap(), 3);
+        drop(db);
+
+        // Delete the end of the middle chunk and Commit(1). The intact next
+        // epoch now fits inside the declared payload, ending at or before its end.
+        let mut wal = fs::read(&path).unwrap();
+        if spill {
+            // Each one-byte put must seal its own chunk to reach the spill limit.
+            let chunk_len = FRAME_HEADER_SIZE + 8 + 2;
+            assert!(end > super::PARALLEL_WAVE_MAX_CHUNKS * chunk_len);
+        }
+        let later_len = wal.len() - end;
+        let cut = end - (FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE) - later_len - usize::from(short);
+        wal.drain(cut..end);
+        fs::write(&path, &wal).unwrap();
+
+        for err in [
+            Database::verify(&dir).unwrap_err(),
+            Database::verify_recoverable(&dir, &cfg).unwrap_err(),
+            Database::open(&dir, cfg.clone())
+                .err()
+                .expect("must reject interior corruption"),
+        ] {
+            assert!(matches!(err, Error::Corruption { .. }), "{err:?}");
+            assert_eq!(err.recoverable_lsn(), Some(1));
+        }
+        assert_eq!(fs::read(&path).unwrap(), wal);
+        let db = Database::open_truncate(&dir, 1, cfg).unwrap();
+        assert_eq!(db.get(b"safe").as_deref(), Some(b"first".as_slice()));
+        drop(db);
+        assert_eq!(Database::verify(&dir).unwrap(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_commit_in_short_payload() {
+        check_hidden_wal_commit(false, true);
+    }
+
+    #[test]
+    fn hidden_commit_in_full_payload() {
+        check_hidden_wal_commit(false, false);
+    }
+
+    #[test]
+    fn hidden_commit_in_short_spilled_payload() {
+        check_hidden_wal_commit(true, true);
+    }
+
+    #[test]
+    fn hidden_commit_in_full_spilled_payload() {
+        check_hidden_wal_commit(true, false);
     }
 
     #[test]

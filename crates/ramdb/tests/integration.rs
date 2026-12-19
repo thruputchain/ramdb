@@ -3418,7 +3418,7 @@ fn latest_reader_is_instance_bound_across_poison_and_reopen() {
 fn forged_commit_frame_in_value_does_not_block_torn_tail_recovery() {
     // Regression test: an untrusted value embeds valid-looking 32-byte Commit frames
     // (for salt 0 and several guessed salts, with lsn = u64::MAX and lsn = 2). When the
-    // final epoch's frame header is torn (zeroed or corrupted), open() and
+    // final epoch lacks a commit, even with a torn header or payload, open() and
     // verify_recoverable() MUST truncate cleanly instead of misclassifying the forged
     // payload bytes as a later committed epoch.
     let mut forged_val = Vec::new();
@@ -3435,12 +3435,13 @@ fn forged_commit_frame_in_value_does_not_block_torn_tail_recovery() {
         }
     }
 
-    for tear_zero in [true, false] {
-        let dir = TempDir::new(if tear_zero {
-            "forged-commit-zero-hdr"
-        } else {
-            "forged-commit-corrupt-hdr"
-        });
+    for expected_reason in [
+        TornTailReason::CorruptZeroHeaderTail,
+        TornTailReason::CorruptFrameHeader,
+        TornTailReason::UncommittedDataChunk,
+        TornTailReason::TruncatedDataChunkPayload,
+    ] {
+        let dir = TempDir::new("forged-commit");
         let cfg = test_cfg();
         let lsn1_len;
         {
@@ -3454,26 +3455,22 @@ fn forged_commit_frame_in_value_does_not_block_torn_tail_recovery() {
             assert_eq!(db.sync().unwrap(), 2);
         }
 
-        // Tear epoch 1's DataChunk header (either zero-filled or corrupted) and drop its real
-        // Commit frame so only the torn DataChunk (containing the forged Commit frames) remains.
+        // Drop the real commit, keeping the forged frames in the tail.
         let log = dir.path().join("0.log");
         let mut raw = fs::read(&log).unwrap();
-        let real_commit_len = FRAME_HEADER_SIZE + 16;
-        raw.truncate(raw.len() - real_commit_len);
-        assert!(raw.len() > lsn1_len + FRAME_HEADER_SIZE);
-        if tear_zero {
-            raw[lsn1_len..lsn1_len + FRAME_HEADER_SIZE].fill(0);
-        } else {
-            raw[lsn1_len] ^= 0xFF;
-            raw[lsn1_len + 12] ^= 0xAA;
+        raw.truncate(raw.len() - FRAME_HEADER_SIZE - 16);
+        match expected_reason {
+            TornTailReason::CorruptZeroHeaderTail => {
+                raw[lsn1_len..lsn1_len + FRAME_HEADER_SIZE].fill(0)
+            }
+            TornTailReason::CorruptFrameHeader => raw[lsn1_len] ^= 0xFF,
+            TornTailReason::UncommittedDataChunk => {}
+            TornTailReason::TruncatedDataChunkPayload => {
+                raw.pop();
+            }
+            _ => unreachable!(),
         }
         fs::write(&log, &raw).unwrap();
-
-        let expected_reason = if tear_zero {
-            TornTailReason::CorruptZeroHeaderTail
-        } else {
-            TornTailReason::CorruptFrameHeader
-        };
         let expected_torn = (raw.len() - lsn1_len) as u64;
 
         let rep = Database::verify_recoverable(dir.path(), &cfg).unwrap();
