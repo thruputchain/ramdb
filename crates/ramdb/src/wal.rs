@@ -72,7 +72,9 @@ struct SealedChunk {
 
 enum WorkItem {
     Chunk(SealedChunk),
-    Commit { lsn: u64 },
+    Commit {
+        lsn: u64,
+    },
     Shutdown,
     #[cfg(test)]
     PanicForTest,
@@ -529,10 +531,7 @@ impl WalWriter {
                 .unwrap_or_else(|e| e.into_inner());
             st.queue.push_back(WorkItem::Shutdown);
             self.shared.worker_cv.notify_one();
-            self.worker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
+            self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
         };
         if let Some(h) = handle {
             let _ = h.join();
@@ -1603,8 +1602,18 @@ mod tests {
 
         let dir = fresh_dir("worker-panic-wakeup");
         let _ = fs::create_dir_all(&dir);
-        let wal = WalWriter::start(&dir, 0, 1, 64 * 1024 * 1024, 16 * 1024, 0, false, false, None)
-            .unwrap();
+        let wal = WalWriter::start(
+            &dir,
+            0,
+            1,
+            64 * 1024 * 1024,
+            16 * 1024,
+            0,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
 
         // Queue a panic item directly ahead of `sync()` so `sync()` waits on `commit_cv` and
         // must wake up with `Error::Io` rather than hanging forever.
@@ -1614,7 +1623,10 @@ mod tests {
             wal.shared.worker_cv.notify_one();
         }
         let err = wal.sync().expect_err("sync must fail after worker panic");
-        assert!(matches!(err, Error::Io(_)), "expected Error::Io, got {err:?}");
+        assert!(
+            matches!(err, Error::Io(_)),
+            "expected Error::Io, got {err:?}"
+        );
         assert!(matches!(wal.check_poisoned(), Err(Error::Io(_))));
         drop(wal);
         let _ = fs::remove_dir_all(&dir);
@@ -1623,9 +1635,18 @@ mod tests {
         // receive `Error::Io` when the worker unwinds.
         let dir2 = fresh_dir("worker-panic-space-cv");
         let _ = fs::create_dir_all(&dir2);
-        let wal2 =
-            WalWriter::start(&dir2, 0, 1, 64 * 1024 * 1024, 16 * 1024, 0, false, false, None)
-                .unwrap();
+        let wal2 = WalWriter::start(
+            &dir2,
+            0,
+            1,
+            64 * 1024 * 1024,
+            16 * 1024,
+            0,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
 
         // Saturate `queued_bytes` so a producer thread enters `space_cv.wait()`, then trigger
         // a worker unwind once the producer is parked.

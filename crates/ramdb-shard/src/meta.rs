@@ -552,7 +552,9 @@ pub(crate) mod meta_io_hook {
             st.ops.push(op);
         }
         if st.fail_on == Some(op) {
-            return Err(io::Error::other(format!("injected SHARD_META {op:?} failure")));
+            return Err(io::Error::other(format!(
+                "injected SHARD_META {op:?} failure"
+            )));
         }
         Ok(())
     }

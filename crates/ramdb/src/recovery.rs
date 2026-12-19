@@ -1824,18 +1824,18 @@ fn load_wal_file(
         });
         (truncated, (truncated > 0).then_some(reason), deferred)
     } else {
-        let deferred = if is_last_file && truncate_tail && (applied_commits || covered_prefix_off > 0)
-        {
-            // Ensure any complete commit accepted at clean EOF (e.g. crash after write
-            // before fdatasync) or any prior unsynced best-effort truncation (even when
-            // all surviving commits in this file are snapshot-covered) is durable before
-            // a new WAL file is started.
-            Some(DeferredFinalWalAction::SyncCleanEof {
-                file: reader.into_inner(),
-            })
-        } else {
-            None
-        };
+        let deferred =
+            if is_last_file && truncate_tail && (applied_commits || covered_prefix_off > 0) {
+                // Ensure any complete commit accepted at clean EOF (e.g. crash after write
+                // before fdatasync) or any prior unsynced best-effort truncation (even when
+                // all surviving commits in this file are snapshot-covered) is durable before
+                // a new WAL file is started.
+                Some(DeferredFinalWalAction::SyncCleanEof {
+                    file: reader.into_inner(),
+                })
+            } else {
+                None
+            };
         (0, None, deferred)
     };
 

@@ -1160,6 +1160,10 @@ mod tests {
 
         use ramdb_shard::{ClusterConfig, PartitionConfig, ShardMeta, ShardServer, init_shard};
 
+        // Serialize against `tc_log::tests` fault-injection tests because `tc_fault` is
+        // process-global within the `ramdb-tx` unit test binary.
+        let _tc_io_lock = tc_log::tc_fault::io_test_lock();
+
         let root = temp_unit_dir("sharded-deferral");
         let shard_dir = root.join("shard-0");
         let tc_dir = root.join("tc-wal");
@@ -1206,9 +1210,14 @@ mod tests {
         scfg.full_fsync = false;
         let engine = TxEngine::open_sharded(&tc_dir, scfg.clone(), TxConfig::default()).unwrap();
 
-        // Cap per-batch frame bytes to 256 B: each tx writes a 128 B value (~142 B encoded + 14 B
-        // header = 156 B), so 1 tx fits per batch while any 2nd tx (~298 B > 256 B) MUST defer.
-        let (_limit_lock, _limit_guard) = sharded::set_test_batch_frame_limit(256);
+        // Cap per-batch frame bytes to 256 B on this backend instance: each tx writes a 128 B
+        // value (~142 B encoded + 14 B header = 156 B), so 1 tx fits per batch while any 2nd tx
+        // (~298 B > 256 B) MUST defer.
+        if let Backend::Sharded(ref sharded) = engine.inner.backend {
+            sharded.set_test_max_batch_frame_bytes(256);
+        } else {
+            unreachable!();
+        }
 
         // Hold `leader_active` so followers f1, f2, f3 deterministically enqueue in strict FIFO
         // order before the leader batch starts draining `q.pending`.

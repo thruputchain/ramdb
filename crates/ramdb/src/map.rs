@@ -763,7 +763,11 @@ impl ShardArena {
     ///
     /// Returns `(top_victims, has_more)` where `has_more` is `true` if strictly more than
     /// `max_victims` closed segments were eligible.
-    fn collect_victim_segments(&self, background: bool, max_victims: usize) -> (Vec<(u64, u32)>, bool) {
+    fn collect_victim_segments(
+        &self,
+        background: bool,
+        max_victims: usize,
+    ) -> (Vec<(u64, u32)>, bool) {
         let active_heads =
             usize::from(self.fresh_head.is_some()) + usize::from(self.survivor_head.is_some());
         if self.seg_count <= active_heads || max_victims == 0 {
@@ -1767,8 +1771,7 @@ impl ShardTable {
         if self.dirty_hashes.is_empty() {
             if is_background {
                 self.arena.maybe_close_sparse_heads();
-                let outcome =
-                    self.clean_fragmented_segments(BG_CLEAN_MAX_VICTIMS_PER_HOLD, true);
+                let outcome = self.clean_fragmented_segments(BG_CLEAN_MAX_VICTIMS_PER_HOLD, true);
                 self.trim_pools_if_idle();
                 let more_clean_work = outcome == CleanOutcome::BudgetExhausted;
                 let clean_oom = outcome == CleanOutcome::Oom;
@@ -3484,7 +3487,10 @@ mod tests {
         }
         assert!(!last.still_dirty);
         assert!(!last.clean_oom);
-        assert!(passes >= 2, "expected multiple bounded passes, got {passes}");
+        assert!(
+            passes >= 2,
+            "expected multiple bounded passes, got {passes}"
+        );
         assert!(shard.arena.seg_count < segs_after_first);
         assert!(shard.arena.pick_victim_segment(true).is_none());
 
@@ -3673,7 +3679,10 @@ mod tests {
         }
         assert!(!res.still_dirty);
         assert!(!res.clean_oom);
-        assert!(passes >= 8, "expected >= 8 bounded passes for 64 victims, got {passes}");
+        assert!(
+            passes >= 8,
+            "expected >= 8 bounded passes for 64 victims, got {passes}"
+        );
 
         assert!(shard.arena.pick_victim_segment(true).is_none());
         assert!(

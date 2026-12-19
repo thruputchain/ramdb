@@ -1304,7 +1304,7 @@ impl TcLog {
 
 // Mirrors `ramdb::os::fault`; test-only modules cannot be shared across crates without a feature flag.
 #[cfg(test)]
-mod tc_fault {
+pub(crate) mod tc_fault {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
@@ -1364,7 +1364,7 @@ mod tc_fault {
         }
     }
 
-    pub(super) fn io_test_lock() -> MutexGuard<'static, ()> {
+    pub(crate) fn io_test_lock() -> MutexGuard<'static, ()> {
         TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 

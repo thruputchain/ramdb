@@ -962,7 +962,10 @@ fn tainted_coordinator_rejects_second_commit_after_partial_failure() {
             coordinator_id: 777,
         };
         write_request(&mut s1, &fence_req).unwrap();
-        assert!(matches!(read_response(&mut s1).unwrap(), Response::HelloOk(_)));
+        assert!(matches!(
+            read_response(&mut s1).unwrap(),
+            Response::HelloOk(_)
+        ));
     }
 
     let err = coord
@@ -2083,7 +2086,10 @@ fn coordinator_prevalidates_empty_keys_and_min_max_item_bytes_without_partial_co
         io::ErrorKind::InvalidInput
     );
     assert_eq!(
-        coord.commit_block(&bad_oversized, false).unwrap_err().kind(),
+        coord
+            .commit_block(&bad_oversized, false)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
 
@@ -2099,7 +2105,10 @@ fn coordinator_prevalidates_empty_keys_and_min_max_item_bytes_without_partial_co
         },
     ];
     assert_eq!(
-        coord.commit_block(&bad_empty_put, false).unwrap_err().kind(),
+        coord
+            .commit_block(&bad_empty_put, false)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
     let bad_empty_remove = [WriteOp::Remove { key: Vec::new() }];
@@ -2228,7 +2237,9 @@ fn poisoned_read_connection_prevents_partial_commit_on_healthy_peer() {
     let key_s1 = find_key_for_shard(1, 2, PART);
 
     // Trigger read timeout on shard 0, poisoning conn[0].
-    let err = coord.get_multi_at(0, &[key_s0.clone()]).unwrap_err();
+    let err = coord
+        .get_multi_at(0, std::slice::from_ref(&key_s0))
+        .unwrap_err();
     assert!(err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::TimedOut);
 
     // Subsequent commit_block must refuse locally before touching healthy shard 1.
