@@ -1866,6 +1866,7 @@ impl Database {
     /// If background segment cleaning hits its per-hold victim cap or OOM on any shard, this
     /// schedules `ramdb-bg` to continue sweeping remaining segments asynchronously.
     pub fn collect_garbage(&self) -> usize {
+        self.inner.map.assert_not_in_callback();
         let sweep = {
             let _sweep = self.inner.gc_sweep_mu.lock().unwrap();
             let (gc_committed, active_views) = self.inner.tracker.gc_watermark();

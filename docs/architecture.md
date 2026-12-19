@@ -86,9 +86,9 @@ Plan memory and disk around these structural formulas (assuming default `snapsho
 
 - **In-memory per-key overhead:** ~50–90 B per live key (32 B `Option<Entry>` + 1 B `ctrl` at ~7/8 max load + 12 B segment record header + 4 B alignment + closed-segment fragmentation), plus the post-churn `lock_shards × 64..=128 KiB` segment floor. Inspect live breakdowns at runtime with `Database::memory_stats()`.
 - **Snapshot pin duration & memory spike:** `write_snapshot_from_view` pins a `ReadView` across the shard scan (`≈ snapshot_bytes / snapshot_write_bandwidth`) and drops it *before* final flush, `sync_file`, `rename`, and `sync_dir`. Under overwrite-heavy workloads, retained `OldVersion` history during the pin can add up to ~+1× live state on top of staging buffers.
-- **Peak disk usage:** `old snapshot + new snapshot.tmp + retained WAL + concurrent growth`. In steady state (when a snapshot triggers after ~1× snapshot size of uncovered WAL), peak disk reaches roughly **~3× snapshot size** before post-snapshot cleanup removes the old snapshot and superseded WALs.
+- **Peak disk usage:** `old snapshot + new snapshot.tmp + retained WAL + concurrent growth`. When snapshotting on recommendation and live state exceeds the 512 MiB floor, peak disk reaches roughly **~3× snapshot size** before post-snapshot cleanup removes the old snapshot and superseded WALs; for smaller databases or delayed/failing snapshots, add the full uncovered WAL size.
 - **Disk write amplification:** Roughly **~2×** steady-state bytes written (1× WAL append + ~1× full snapshot rewrite once uncovered WAL reaches the snapshot threshold).
-- **Recovery time (RTO):** Startup reads one full snapshot plus up to one snapshot's worth of WAL (measured at ~0.95 GB/s warm on Apple Silicon; cold NVMe recovery scales with sequential read bandwidth and CPU CRC/insert throughput).
+- **Recovery time (RTO):** Startup reads one full snapshot plus all uncovered WAL written since that snapshot (up to `max(512 MiB, previous snapshot size)` when the caller snapshots on `snapshot_recommended()`, or larger if snapshots are delayed, skipped, or backing off after failures). Measured at ~0.95 GB/s warm on Apple Silicon; cold NVMe recovery scales with sequential read bandwidth and CPU CRC/insert throughput.
 
 ## Opt-In Live & Parallel Batch APIs (`crates/ramdb/src/live.rs`, `lib.rs`)
 

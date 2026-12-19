@@ -213,9 +213,7 @@ impl ShardMeta {
             #[cfg(test)]
             meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::WriteTmp)?;
             f.write_all(&raw)?;
-            #[cfg(test)]
-            meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::SyncTmp)?;
-            f.sync_all()?;
+            sync_meta_tmp(&f)?;
         }
         #[cfg(test)]
         meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::Rename)?;
@@ -274,6 +272,13 @@ pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
         // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
         retry_eintr(|| unsafe { libc::fsync(fd) })
     }
+}
+
+/// Sync a metadata staging file to durable storage before renaming it into place.
+fn sync_meta_tmp(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    meta_io_hook::record_and_check(meta_io_hook::MetaIoOp::SyncTmp)?;
+    file.sync_all()
 }
 
 /// Sync a directory entry table to durable storage (`F_FULLFSYNC` on macOS, `fsync` elsewhere,

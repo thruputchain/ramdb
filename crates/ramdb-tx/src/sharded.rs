@@ -520,14 +520,18 @@ impl ShardedBackend {
     }
 
     fn record_tc_gc_result(&self, res: &io::Result<()>) {
-        let mut gc = self.tc_gc_state.lock().unwrap_or_else(|e| e.into_inner());
-        match res {
-            Ok(_) => gc.last_error = None,
-            Err(e) => {
-                gc.failures += 1;
-                gc.last_error = Some(e.to_string());
-                log_tc_gc_error(e);
+        {
+            let mut gc = self.tc_gc_state.lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(_) => gc.last_error = None,
+                Err(e) => {
+                    gc.failures += 1;
+                    gc.last_error = Some(e.to_string());
+                }
             }
+        }
+        if let Err(e) = res {
+            log_tc_gc_error(e);
         }
     }
 

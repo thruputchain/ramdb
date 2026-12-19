@@ -2122,7 +2122,7 @@ impl ShardedMap {
     // --- Latest (uncommitted-inclusive) reads for Database, ReadOnlyDatabase, and LatestReader ---
 
     #[inline]
-    fn assert_not_in_callback(&self) {
+    pub(crate) fn assert_not_in_callback(&self) {
         #[cfg(debug_assertions)]
         reentry_guard::assert_not_in_callback(std::ptr::from_ref(self) as usize);
     }
