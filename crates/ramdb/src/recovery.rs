@@ -1295,8 +1295,9 @@ fn load_wal_file(
         // so they were fsynced before that snapshot existed and can never be a torn tail.
         let can_tolerate_tail = tolerate_corrupt_tail && expected_file_lsn >= *cur_lsn;
 
-        // All-zero frame header: torn tail on last file if rest is zero, or (when tolerating
-        // a corrupt final tail) if no valid Commit frame for a subsequent epoch follows.
+        // All-zero frame header on the final WAL: candidate torn tail when the rest is zero
+        // or corrupt tails are tolerated. The post-loop scan from `last_commit_off` still
+        // rejects it if any earlier bytes in the tail contain a valid later Commit frame.
         if raw_hdr.iter().all(|&b| b == 0) {
             if is_last_file && expected_file_lsn >= *cur_lsn && rest_is_zero(&mut reader)? {
                 uncommitted = true;
@@ -1870,8 +1871,8 @@ fn load_wal_file(
 }
 
 /// Returns `true` if any valid salted `Commit` frame with `lsn >= min_lsn` appears at or after
-/// `scan_off` in `reader`. Used on the final WAL file error path to distinguish a torn
-/// uncommitted tail from interior corruption preceding a later committed epoch.
+/// `scan_off` in `reader`. Used before accepting any uncommitted or torn final WAL tail to
+/// distinguish an interrupted tail from interior corruption preceding a later committed epoch.
 fn contains_valid_commit_after<R: Read + Seek>(
     reader: &mut R,
     scan_off: u64,
@@ -3048,7 +3049,7 @@ mod tests {
         }
     }
 
-    fn check_hidden_wal_commit(spill: bool, short: bool) {
+    fn check_hidden_wal_commit(spill: bool, short: bool, trailing: &[u8]) {
         use crate::Error;
         use crate::format::{COMMIT_PAYLOAD_SIZE, FRAME_HEADER_SIZE};
 
@@ -3089,6 +3090,7 @@ mod tests {
         let later_len = wal.len() - end;
         let cut = end - (FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE) - later_len - usize::from(short);
         wal.drain(cut..end);
+        wal.extend_from_slice(trailing);
         fs::write(&path, &wal).unwrap();
 
         for err in [
@@ -3111,22 +3113,32 @@ mod tests {
 
     #[test]
     fn hidden_commit_in_short_payload() {
-        check_hidden_wal_commit(false, true);
+        check_hidden_wal_commit(false, true, &[]);
     }
 
     #[test]
     fn hidden_commit_in_full_payload() {
-        check_hidden_wal_commit(false, false);
+        check_hidden_wal_commit(false, false, &[]);
+    }
+
+    #[test]
+    fn hidden_commit_in_full_payload_before_zero_tail() {
+        check_hidden_wal_commit(false, false, &[0u8; 32]);
+    }
+
+    #[test]
+    fn hidden_commit_in_full_payload_before_corrupt_header() {
+        check_hidden_wal_commit(false, false, &[0xffu8; 32]);
     }
 
     #[test]
     fn hidden_commit_in_short_spilled_payload() {
-        check_hidden_wal_commit(true, true);
+        check_hidden_wal_commit(true, true, &[]);
     }
 
     #[test]
     fn hidden_commit_in_full_spilled_payload() {
-        check_hidden_wal_commit(true, false);
+        check_hidden_wal_commit(true, false, &[]);
     }
 
     #[test]
