@@ -2450,6 +2450,7 @@ mod tests {
 
     #[test]
     fn background_gc_bounded_cleaner_reclaims_backlog_without_writes() {
+        let _io_lock = crate::os::fault::io_test_lock();
         let dir = temp_dir("bg_bounded_clean");
         let cfg = Config {
             lock_shards: 1,
@@ -2507,6 +2508,7 @@ mod tests {
 
     #[test]
     fn collect_garbage_schedules_bg_continuation_on_budget_exhaustion() {
+        let _io_lock = crate::os::fault::io_test_lock();
         let dir = temp_dir("collect_gc_continue");
         let cfg = Config {
             lock_shards: 1,
@@ -2568,6 +2570,7 @@ mod tests {
 
     #[test]
     fn background_gc_shutdown_during_backlog_exits_cleanly() {
+        let _io_lock = crate::os::fault::io_test_lock();
         let dir = temp_dir("bg_backlog_shutdown");
         let cfg = Config {
             lock_shards: 1,

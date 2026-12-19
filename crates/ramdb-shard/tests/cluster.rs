@@ -2209,7 +2209,10 @@ fn poisoned_read_connection_prevents_partial_commit_on_healthy_peer() {
                     })
                 }
                 Request::GetAt { .. } => {
-                    thread::sleep(Duration::from_millis(220));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while std::time::Instant::now() < deadline && !stop0_c.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                     Response::GetAtOk { values: vec![None] }
                 }
                 _ => Response::Err {
@@ -2229,7 +2232,7 @@ fn poisoned_read_connection_prevents_partial_commit_on_healthy_peer() {
         partition: PART,
         endpoints: vec![addr0, real_s1.local_addr()],
         connect_timeout: Duration::from_secs(2),
-        io_timeout: Duration::from_millis(80),
+        io_timeout: Duration::from_secs(1),
     };
     let mut coord = Coordinator::connect_and_recover(cfg).unwrap();
 

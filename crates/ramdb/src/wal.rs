@@ -1600,6 +1600,7 @@ mod tests {
 
         use super::{MAX_QUEUED_BYTES, SealedChunk, WalWriter, WorkItem};
 
+        let _io_lock = crate::os::fault::io_test_lock();
         let dir = fresh_dir("worker-panic-wakeup");
         let _ = fs::create_dir_all(&dir);
         let wal = WalWriter::start(

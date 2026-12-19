@@ -2620,37 +2620,40 @@ mod tests {
                 min_retained_lsn: Some(0),
                 ..Config::default()
             };
-            {
-                let mut db = Database::open(&dir, cfg.clone()).unwrap();
-                for i in 0..3u64 {
-                    db.put(format!("k{i}").as_bytes(), &[i as u8; 512]).unwrap();
-                    if i == 2 {
-                        let (_, h) = db.sync_and_snapshot().unwrap();
-                        h.wait().unwrap();
-                    } else {
-                        db.sync().unwrap();
+            let final_wal_path = dir.join("1.log");
+            let wal_bytes_before = {
+                let _lock = io_test_lock();
+                {
+                    let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                    for i in 0..3u64 {
+                        db.put(format!("k{i}").as_bytes(), &[i as u8; 512]).unwrap();
+                        if i == 2 {
+                            let (_, h) = db.sync_and_snapshot().unwrap();
+                            h.wait().unwrap();
+                        } else {
+                            db.sync().unwrap();
+                        }
                     }
                 }
-            }
-            // Directory has 3.snap and WALs 0.log, 1.log, 2.log, 3.log. Remove WALs >= 2 so
-            // the remaining final WAL (`1.log`, ending at LSN 2) leaves a gap below `3.snap`.
-            let (_, wals) = super::list_db_files(&dir).unwrap();
-            for w in &wals {
-                if w.begin_lsn >= 2 {
-                    fs::remove_file(dir.join(&w.name)).unwrap();
+                // Directory has 3.snap and WALs 0.log, 1.log, 2.log, 3.log. Remove WALs >= 2 so
+                // the remaining final WAL (`1.log`, ending at LSN 2) leaves a gap below `3.snap`.
+                let (_, wals) = super::list_db_files(&dir).unwrap();
+                for w in &wals {
+                    if w.begin_lsn >= 2 {
+                        fs::remove_file(dir.join(&w.name)).unwrap();
+                    }
                 }
-            }
-            let final_wal_path = dir.join("1.log");
-            if with_torn_tail {
-                // A short (< FRAME_HEADER_SIZE) trailing fragment sets `uncommitted = true`
-                // inside `load_wal_file` before the post-loop gap check runs.
-                let mut f = fs::OpenOptions::new()
-                    .append(true)
-                    .open(&final_wal_path)
-                    .unwrap();
-                f.write_all(&[0xAAu8; 5]).unwrap();
-            }
-            let wal_bytes_before = fs::read(&final_wal_path).unwrap();
+                if with_torn_tail {
+                    // A short (< FRAME_HEADER_SIZE) trailing fragment sets `uncommitted = true`
+                    // inside `load_wal_file` before the post-loop gap check runs.
+                    let mut f = fs::OpenOptions::new()
+                        .append(true)
+                        .open(&final_wal_path)
+                        .unwrap();
+                    f.write_all(&[0xAAu8; 5]).unwrap();
+                }
+                fs::read(&final_wal_path).unwrap()
+            };
 
             let trace = TraceGuard::start(&dir);
             let err = match Database::open(&dir, cfg) {
