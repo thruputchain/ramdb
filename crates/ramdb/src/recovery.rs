@@ -10,7 +10,7 @@ use std::thread;
 use crate::crc32c::crc32c;
 use crate::error::{Error, Result};
 use crate::format::{
-    COMMIT_PAYLOAD_SIZE, CommitPayload, DbFileName, FILE_HEADER_SIZE, FILE_MAGIC,
+    COMMIT_PAYLOAD_SIZE, ChunkSummary, CommitPayload, DbFileName, FILE_HEADER_SIZE, FILE_MAGIC,
     FILE_MAGIC_PREFIX, FRAME_HEADER_SIZE, FileHeader, FileKind, FrameHeader, FrameKind,
     MAX_CHUNK_BYTES, commit_payload_crc, decode_chunk_records, frame_header_crc,
 };
@@ -873,7 +873,7 @@ fn load_snapshot_file(
     let file_salt = file_hdr.file_salt;
 
     let mut pos: u64 = FILE_HEADER_SIZE as u64;
-    let mut chunk_crcs: Vec<u32> = Vec::new();
+    let mut chunks = ChunkSummary::default();
     let mut saw_commit = false;
     let mut arena: Vec<u8> = Vec::with_capacity((snap.bytes as usize).min(PARALLEL_WAVE_BYTES));
     let mut wave: Vec<WaveChunk> = Vec::new();
@@ -915,7 +915,7 @@ fn load_snapshot_file(
                         snap.name
                     )));
                 }
-                chunk_crcs.push(fhdr.payload_crc);
+                chunks.push(fhdr.payload_crc);
                 let mode = if map.is_some() {
                     ChunkMode::Apply {
                         lsn: item_lsn,
@@ -972,20 +972,13 @@ fn load_snapshot_file(
                         snap.name, commit.lsn, snap.end_lsn
                     )));
                 }
-                if commit.chunk_count as usize != chunk_crcs.len() {
+                if u64::from(commit.chunk_count) != chunks.count {
                     return Err(Error::corruption(format!(
                         "snapshot {} chunk count mismatch: commit {}, saw {}",
-                        snap.name,
-                        commit.chunk_count,
-                        chunk_crcs.len()
+                        snap.name, commit.chunk_count, chunks.count
                     )));
                 }
-                let mut crc_bytes = Vec::with_capacity(chunk_crcs.len() * 4);
-                for &c in &chunk_crcs {
-                    crc_bytes.extend_from_slice(&c.to_le_bytes());
-                }
-                let expected_chunks_crc = crc32c(&crc_bytes);
-                if commit.chunks_crc != expected_chunks_crc {
+                if commit.chunks_crc != chunks.crc {
                     return Err(Error::corruption(format!(
                         "snapshot {} chunks_crc mismatch",
                         snap.name
@@ -1159,20 +1152,12 @@ fn load_wal_file(
     }
     let file_salt = fhdr.file_salt;
 
-    /// Maximum in-memory payload bytes buffered per uncommitted WAL batch before spilling
-    /// to two-pass offset-based replay on Commit (bounds recovery RAM on huge single epochs).
-    const MAX_BUFFERED_BATCH_BYTES: usize = 32 * 1024 * 1024;
-
-    struct PendingChunkMeta {
-        payload_offset: u64,
-        payload_len: usize,
-        payload_crc: u32,
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn replay_spilled_chunks(
         reader: &mut BufReader<File>,
-        pending_meta: &[PendingChunkMeta],
+        mut offset: u64,
+        file_salt: u64,
+        commit: CommitPayload,
         mode: ChunkMode,
         resume_pos: u64,
         wal_name: &str,
@@ -1183,25 +1168,45 @@ fn load_wal_file(
         wave: &mut Vec<WaveChunk>,
     ) -> Result<()> {
         debug_assert!(arena.is_empty() && wave.is_empty());
-        arena.clear();
-        wave.clear();
-        for meta in pending_meta {
-            reader.seek(SeekFrom::Start(meta.payload_offset))?;
+        #[cfg(test)]
+        crate::sync_point::hit(crate::sync_point::SyncPoint::BeforeSpilledReplay);
+        reader.seek(SeekFrom::Start(offset))?;
+        let commit_offset = resume_pos - (FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE) as u64;
+        let mut chunks = ChunkSummary::default();
+        for _ in 0..commit.chunk_count {
+            let mut raw = [0; FRAME_HEADER_SIZE];
+            if read_exact_or_eof(reader, &mut raw)? != raw.len() {
+                return Err(Error::corruption(format!(
+                    "short header replaying {wal_name} at {offset}"
+                )));
+            }
+            let header = FrameHeader::decode(&raw, file_salt)?;
+            let len = header.payload_len as usize;
+            let next = offset + (FRAME_HEADER_SIZE + len) as u64;
+            if header.kind != FrameKind::DataChunk || next > commit_offset {
+                return Err(Error::corruption(format!(
+                    "invalid chunk replaying {wal_name} at {offset}"
+                )));
+            }
             let start = arena.len();
-            arena.resize(start + meta.payload_len, 0);
-            #[cfg(test)]
-            crate::os::fault::check_read()?;
-            reader.read_exact(&mut arena[start..start + meta.payload_len])?;
+            arena.resize(start + len, 0);
+            if read_exact_or_eof(reader, &mut arena[start..])? != len {
+                return Err(Error::corruption(format!(
+                    "short chunk replaying {wal_name} at {offset}"
+                )));
+            }
+            chunks.push(header.payload_crc);
             wave.push(WaveChunk {
                 start,
-                len: meta.payload_len,
-                file_offset: meta.payload_offset - FRAME_HEADER_SIZE as u64,
-                expected_crc: meta.payload_crc,
-                commit_lsn: 0,
+                len,
+                file_offset: offset,
+                expected_crc: header.payload_crc,
+                commit_lsn: commit.lsn,
                 mode,
                 crc_verified: false,
             });
-            if arena.len() >= MAX_BUFFERED_BATCH_BYTES || wave.len() >= PARALLEL_WAVE_MAX_CHUNKS {
+            offset = next;
+            if arena.len() >= PARALLEL_WAVE_BYTES || wave.len() >= PARALLEL_WAVE_MAX_CHUNKS {
                 process_wave(
                     map,
                     arena,
@@ -1214,6 +1219,14 @@ fn load_wal_file(
                 arena.clear();
                 wave.clear();
             }
+        }
+        // Rebind the reread headers to the original Commit. process_wave checks
+        // each reread payload against its header before recovery can succeed.
+        if offset != commit_offset || chunks.crc != commit.chunks_crc {
+            return Err(Error::corruption(format!(
+                "WAL {wal_name} changed replaying commit {}",
+                commit.lsn
+            )));
         }
         if !wave.is_empty() {
             process_wave(
@@ -1239,7 +1252,7 @@ fn load_wal_file(
     let mut applied_commits = false;
     let mut uncommitted = false;
     let mut tail_reason: Option<TornTailReason> = None;
-    let mut pending_meta: Vec<PendingChunkMeta> = Vec::new();
+    let mut pending = ChunkSummary::default();
     let mut arena: Vec<u8> = Vec::with_capacity((wal.bytes as usize).min(PARALLEL_WAVE_BYTES));
     let mut wave: Vec<WaveChunk> = Vec::new();
     let mut pending_start_chunk: usize = 0;
@@ -1336,14 +1349,14 @@ fn load_wal_file(
                 ));
             }
         };
-        let payload_offset = pos + FRAME_HEADER_SIZE as u64;
+        let frame_offset = pos;
         let plen = frame_hdr.payload_len as usize;
 
         match frame_hdr.kind {
             FrameKind::DataChunk => {
                 if !spilled
-                    && pending_bytes.saturating_add(plen) <= MAX_BUFFERED_BATCH_BYTES
-                    && pending_meta.len() < PARALLEL_WAVE_MAX_CHUNKS
+                    && pending_bytes.saturating_add(plen) <= PARALLEL_WAVE_BYTES
+                    && pending.count < PARALLEL_WAVE_MAX_CHUNKS as u64
                 {
                     let start = arena.len();
                     arena.resize(start + plen, 0);
@@ -1369,15 +1382,10 @@ fn load_wal_file(
                     uncommitted = true;
                     tail_reason = Some(TornTailReason::UncommittedDataChunk);
                     pending_bytes += plen;
-                    pending_meta.push(PendingChunkMeta {
-                        payload_offset,
-                        payload_len: plen,
-                        payload_crc: frame_hdr.payload_crc,
-                    });
                     wave.push(WaveChunk {
                         start,
                         len: plen,
-                        file_offset: payload_offset - FRAME_HEADER_SIZE as u64,
+                        file_offset: frame_offset,
                         expected_crc: frame_hdr.payload_crc,
                         commit_lsn: expected_file_lsn,
                         mode: ChunkMode::VerifyCrcOnly,
@@ -1405,11 +1413,6 @@ fn load_wal_file(
                     pos += (FRAME_HEADER_SIZE + plen) as u64;
                     uncommitted = true;
                     tail_reason = Some(TornTailReason::UncommittedDataChunk);
-                    pending_meta.push(PendingChunkMeta {
-                        payload_offset,
-                        payload_len: plen,
-                        payload_crc: frame_hdr.payload_crc,
-                    });
                     if !spilled {
                         // Flush committed prefix and verify CRCs of already-buffered pending chunks
                         // before dropping their payloads to bound RAM on huge uncommitted epochs.
@@ -1484,14 +1487,14 @@ fn load_wal_file(
                         return Err(attach_recoverable_lsn(
                             Error::corruption(format!(
                                 "payload CRC mismatch at offset {} in {}",
-                                payload_offset - FRAME_HEADER_SIZE as u64,
-                                wal.name
+                                frame_offset, wal.name
                             )),
                             expected_file_lsn,
                             oldest_recoverable_lsn,
                         ));
                     }
                 }
+                pending.push(frame_hdr.payload_crc);
             }
             FrameKind::Commit => {
                 let mut raw_commit = [0u8; COMMIT_PAYLOAD_SIZE];
@@ -1557,7 +1560,7 @@ fn load_wal_file(
                     ));
                 }
 
-                if commit.chunk_count as usize != pending_meta.len() {
+                if u64::from(commit.chunk_count) != pending.count {
                     if can_tolerate_tail
                         && !contains_valid_commit_after(
                             &mut reader,
@@ -1573,22 +1576,14 @@ fn load_wal_file(
                     return Err(fail_wal(
                         Error::corruption(format!(
                             "WAL {} commit LSN {} chunk count mismatch: expected {}, saw {}",
-                            wal.name,
-                            commit.lsn,
-                            commit.chunk_count,
-                            pending_meta.len()
+                            wal.name, commit.lsn, commit.chunk_count, pending.count
                         )),
                         &arena,
                         &wave[..pending_start_chunk],
                         expected_file_lsn,
                     ));
                 }
-                let mut crc_bytes = Vec::with_capacity(pending_meta.len() * 4);
-                for m in &pending_meta {
-                    crc_bytes.extend_from_slice(&m.payload_crc.to_le_bytes());
-                }
-                let expected_chunks_crc = crc32c(&crc_bytes);
-                if commit.chunks_crc != expected_chunks_crc {
+                if commit.chunks_crc != pending.crc {
                     if can_tolerate_tail
                         && !contains_valid_commit_after(
                             &mut reader,
@@ -1641,7 +1636,9 @@ fn load_wal_file(
                         if verify_all
                             && let Err(err) = replay_spilled_chunks(
                                 &mut reader,
-                                &pending_meta,
+                                last_commit_off,
+                                file_salt,
+                                commit,
                                 skip_mode,
                                 pos,
                                 &wal.name,
@@ -1683,7 +1680,7 @@ fn load_wal_file(
                             pending_start_chunk = 0;
                         }
                     }
-                    pending_meta.clear();
+                    pending = ChunkSummary::default();
                     pending_bytes = 0;
                     spilled = false;
                     uncommitted = false;
@@ -1698,7 +1695,6 @@ fn load_wal_file(
                     // future commit so an unsynced torn commit above `target_lsn` cannot
                     // fail historical recovery.
                     wave.truncate(pending_start_chunk);
-                    pending_meta.clear();
                     uncommitted = false;
                     tail_reason = None;
                     expected_file_lsn = commit.lsn;
@@ -1730,7 +1726,9 @@ fn load_wal_file(
                 if spilled {
                     if let Err(err) = replay_spilled_chunks(
                         &mut reader,
-                        &pending_meta,
+                        last_commit_off,
+                        file_salt,
+                        commit,
                         apply_mode,
                         pos,
                         &wal.name,
@@ -1813,7 +1811,7 @@ fn load_wal_file(
                     }
                 }
 
-                pending_meta.clear();
+                pending = ChunkSummary::default();
                 pending_bytes = 0;
                 spilled = false;
                 *cur_lsn = commit.lsn + 1;
@@ -2415,6 +2413,86 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn spilled_replay_rechecks_headers_payloads_and_commit_crc() {
+        use crate::format::{
+            COMMIT_PAYLOAD_SIZE, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FrameHeader,
+        };
+        use crate::sync_point::{self, SyncPoint};
+        use std::os::unix::fs::FileExt;
+
+        let _io = io_test_lock();
+        let dir = fresh_dir("spilled_replay");
+        let cfg = Config {
+            lock_shards: 4,
+            write_heads: 1,
+            wal_write_ahead_bytes: 1,
+            full_fsync: false,
+            ..Config::default()
+        };
+        let mut db = Database::open(&dir, cfg.clone()).unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        // Overflow the chunk limit well below the byte limit. Overwrite the same
+        // keys across the wave boundary, then resume at a third commit.
+        let n = super::PARALLEL_WAVE_MAX_CHUNKS as u32 + 17;
+        for i in 0..n {
+            db.put(&[i as u8], &i.to_le_bytes()).unwrap();
+        }
+        assert_eq!(db.sync().unwrap(), 2);
+        db.put(b"after", b"done").unwrap();
+        assert_eq!(db.sync().unwrap(), 3);
+        drop(db);
+
+        let db = Database::open_at_lsn(&dir, 3, cfg.clone()).unwrap();
+        for i in n - 256..n {
+            assert_eq!(db.get(&[i as u8]).unwrap(), i.to_le_bytes());
+        }
+        assert_eq!(db.get(b"after").unwrap(), b"done");
+        drop(db);
+
+        let path = dir.join("0.log");
+        let wal = fs::read(&path).unwrap();
+        let salt = FileHeader::decode(wal[..FILE_HEADER_SIZE].try_into().unwrap())
+            .unwrap()
+            .file_salt;
+        let start = FILE_HEADER_SIZE + FRAME_HEADER_SIZE + COMMIT_PAYLOAD_SIZE;
+        let payload = start + FRAME_HEADER_SIZE;
+        let mut hdr = FrameHeader::decode(wal[start..payload].try_into().unwrap(), salt).unwrap();
+        let original = &wal[start..payload + hdr.payload_len as usize];
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let check = |replacement: &[u8]| {
+            std::thread::scope(|scope| {
+                let gate = sync_point::arm(SyncPoint::BeforeSpilledReplay);
+                let abort = gate.abort_guard();
+                let dir = &dir;
+                let worker = scope.spawn(move || {
+                    let _abort = abort;
+                    Database::verify(dir)
+                });
+                assert!(gate.wait_arrived());
+                file.write_all_at(replacement, start as u64).unwrap();
+                gate.release();
+                assert!(matches!(
+                    worker.join().unwrap(),
+                    Err(crate::Error::Corruption { .. })
+                ));
+                file.write_all_at(original, start as u64).unwrap();
+            });
+        };
+
+        let mut changed = original.to_vec();
+        changed[0] ^= 1;
+        check(&changed);
+        changed[0] ^= 1;
+        *changed.last_mut().unwrap() ^= 1;
+        check(&changed);
+        // A locally valid replacement must still match the first pass's Commit.
+        hdr.payload_crc = crate::crc32c::crc32c(&changed[FRAME_HEADER_SIZE..]);
+        changed[..FRAME_HEADER_SIZE].copy_from_slice(&hdr.encode(salt));
+        check(&changed);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn next_u64(s: &mut u64) -> u64 {

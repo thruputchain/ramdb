@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use crate::crc32c::crc32c;
 use crate::error::{Error, Result};
 use crate::format::{
-    CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FileKind,
-    FrameHeader, FrameKind, MAX_CHUNK_BYTES, RECORD_HEADER_SIZE, encode_put, item_fits,
+    ChunkSummary, CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader,
+    FileKind, FrameHeader, FrameKind, MAX_CHUNK_BYTES, RECORD_HEADER_SIZE, encode_put, item_fits,
 };
 use crate::map::ShardedMap;
 use crate::os::{
@@ -65,7 +65,7 @@ pub struct SnapshotWriter {
     full_fsync: bool,
     bytes_written: u64,
     total_items: u64,
-    chunk_crcs: Vec<u32>,
+    chunks: ChunkSummary,
     chunk_buf: Vec<u8>,
     finished: bool,
     poisoned: bool,
@@ -185,7 +185,7 @@ impl SnapshotWriter {
             full_fsync,
             bytes_written: FILE_HEADER_SIZE as u64,
             total_items: 0,
-            chunk_crcs: Vec::with_capacity(64),
+            chunks: ChunkSummary::default(),
             chunk_buf: Vec::with_capacity(SNAP_CHUNK_BYTES),
             finished: false,
             poisoned: false,
@@ -289,20 +289,16 @@ impl SnapshotWriter {
             self.flush_chunk()?;
         }
 
-        let chunk_count = u32::try_from(self.chunk_crcs.len()).map_err(|_| {
+        let chunk_count = u32::try_from(self.chunks.count).map_err(|_| {
             self.poisoned = true;
             Error::Io(std::io::Error::other(
                 "snapshot chunk count exceeds u32::MAX",
             ))
         })?;
-        let mut crc_bytes = Vec::with_capacity(self.chunk_crcs.len() * 4);
-        for &c in &self.chunk_crcs {
-            crc_bytes.extend_from_slice(&c.to_le_bytes());
-        }
         let commit_frame = CommitPayload {
             lsn: self.end_lsn,
             chunk_count,
-            chunks_crc: crc32c(&crc_bytes),
+            chunks_crc: self.chunks.crc,
         }
         .encode_frame(self.file_salt);
 
@@ -346,7 +342,7 @@ impl SnapshotWriter {
             return Err(Error::Io(e));
         }
         self.bytes_written += (FRAME_HEADER_SIZE + self.chunk_buf.len()) as u64;
-        self.chunk_crcs.push(payload_crc);
+        self.chunks.push(payload_crc);
         self.chunk_buf.clear();
         Ok(())
     }

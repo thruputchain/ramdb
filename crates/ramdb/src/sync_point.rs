@@ -28,10 +28,11 @@ pub(crate) enum SyncPoint {
     WriteAfterHeadDropBeforeShardMutate = 8,
     SnapshotMidScan = 9,
     ShardWriteLockBeforeAcquire = 10,
+    BeforeSpilledReplay = 11,
 }
 
 impl SyncPoint {
-    const COUNT: usize = 11;
+    const COUNT: usize = 12;
 
     #[inline]
     const fn index(self) -> usize {

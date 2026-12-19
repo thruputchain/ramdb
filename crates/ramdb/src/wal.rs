@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use crate::crc32c::crc32c;
 use crate::error::{Error, Result};
 use crate::format::{
-    CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader, FileKind,
-    FrameHeader, FrameKind, MAX_CHUNK_BYTES, encode_put, encode_remove,
+    ChunkSummary, CommitPayload, DbFileName, FILE_HEADER_SIZE, FRAME_HEADER_SIZE, FileHeader,
+    FileKind, FrameHeader, FrameKind, MAX_CHUNK_BYTES, encode_put, encode_remove,
 };
 use crate::os::{
     page_size, set_len, start_writeback, sync_dir, sync_file, trace_file_created,
@@ -689,7 +689,7 @@ fn write_worker(shared: Arc<Shared>, file: File, mut file_salt: u64) {
 
     let mut file_bytes: u64 = FILE_HEADER_SIZE as u64;
     let mut last_synced_file_bytes: u64 = FILE_HEADER_SIZE as u64;
-    let mut batch_chunk_crcs: Vec<u32> = Vec::with_capacity(64);
+    let mut batch = ChunkSummary::default();
     let mut local_q: VecDeque<WorkItem> = VecDeque::with_capacity(128);
     let mut pending_chunks: Vec<SealedChunk> = Vec::with_capacity(64);
     let mut pending_headers: Vec<[u8; FRAME_HEADER_SIZE]> = Vec::with_capacity(64);
@@ -722,6 +722,7 @@ fn write_worker(shared: Arc<Shared>, file: File, mut file_salt: u64) {
         while let Some(item) = local_q.pop_front() {
             match item {
                 WorkItem::Chunk(chunk) => {
+                    batch.push(chunk.payload_crc);
                     pending_chunks.push(chunk);
                     // Flush eagerly at the end of `local_q` for write-ahead, or at 31 chunks so
                     // `31 * 2 + 1 = 63` iovecs stay within `MAX_IOV` (64) in one `writev(2)`.
@@ -733,7 +734,6 @@ fn write_worker(shared: Arc<Shared>, file: File, mut file_salt: u64) {
                             file_salt,
                             &mut pending_chunks,
                             &mut pending_headers,
-                            &mut batch_chunk_crcs,
                             None,
                             &mut file_bytes,
                             &mut st_stats,
@@ -747,36 +747,25 @@ fn write_worker(shared: Arc<Shared>, file: File, mut file_salt: u64) {
                     }
                 }
                 WorkItem::Commit { lsn } => {
-                    // Build commit frame combining all batch chunk CRCs so far (including pending_chunks).
-                    for c in &pending_chunks {
-                        batch_chunk_crcs.push(c.payload_crc);
-                    }
-                    let Ok(chunk_count) = u32::try_from(batch_chunk_crcs.len()) else {
+                    let Ok(chunk_count) = u32::try_from(batch.count) else {
                         shared.signal_io_error(&std::io::Error::other(
                             "WAL batch chunk count exceeds u32::MAX",
                         ));
                         return;
                     };
-                    let mut crc_bytes = Vec::with_capacity(batch_chunk_crcs.len() * 4);
-                    for &c in &batch_chunk_crcs {
-                        crc_bytes.extend_from_slice(&c.to_le_bytes());
-                    }
                     let commit_frame = CommitPayload {
                         lsn,
                         chunk_count,
-                        chunks_crc: crc32c(&crc_bytes),
+                        chunks_crc: batch.crc,
                     }
                     .encode_frame(file_salt);
 
-                    // Already pushed pending_chunks' CRCs above, so pass empty dummy vec for extra CRCs.
-                    let mut dummy_crcs = Vec::new();
                     if let Err(err) = flush_chunks(
                         &shared,
                         &file,
                         file_salt,
                         &mut pending_chunks,
                         &mut pending_headers,
-                        &mut dummy_crcs,
                         Some(&commit_frame),
                         &mut file_bytes,
                         &mut st_stats,
@@ -784,7 +773,7 @@ fn write_worker(shared: Arc<Shared>, file: File, mut file_salt: u64) {
                         shared.signal_io_error(&err);
                         return;
                     }
-                    batch_chunk_crcs.clear();
+                    batch = ChunkSummary::default();
 
                     let s0 = if shared.collect_sync_stats {
                         Some(Instant::now())
@@ -1194,7 +1183,6 @@ fn flush_chunks(
     file_salt: u64,
     pending_chunks: &mut Vec<SealedChunk>,
     pending_headers: &mut Vec<[u8; FRAME_HEADER_SIZE]>,
-    batch_chunk_crcs: &mut Vec<u32>,
     commit_frame: Option<&[u8; FRAME_HEADER_SIZE + crate::format::COMMIT_PAYLOAD_SIZE]>,
     file_bytes: &mut u64,
     st_stats: &mut SyncStats,
@@ -1212,7 +1200,6 @@ fn flush_chunks(
     let mut total_wire_bytes = 0usize;
 
     for chunk in pending_chunks.iter() {
-        batch_chunk_crcs.push(chunk.payload_crc);
         payload_bytes += chunk.data.len();
         total_wire_bytes += FRAME_HEADER_SIZE + chunk.data.len();
         pending_headers.push(
