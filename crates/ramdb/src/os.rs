@@ -977,17 +977,46 @@ pub(crate) mod trace {
     }
 
     impl TraceGuard {
+        /// Start recording filesystem trace events under `dir`.
+        ///
+        /// Pre-existing regular files (excluding `LOCK`) are seeded into `live_dir` and
+        /// `active_inodes` without emitting `Create` or initial-byte events, so negative
+        /// event-presence tests observe `Truncate`/`SyncFile`/`Write`/`Unlink`/`Rename` on
+        /// pre-existing inodes. Power-loss replay tests (`crash_sim`) must start from an
+        /// empty directory.
         pub(crate) fn start(dir: &Path) -> Self {
             let serial = io_test_lock();
             fs::create_dir_all(dir).expect("create trace dir");
             let canon = fs::canonicalize(dir).expect("canonicalize trace dir");
-            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TraceState {
-                dir: canon,
+            let mut st = TraceState {
+                dir: canon.clone(),
                 next_sim_ino: 1,
                 active_inodes: HashMap::new(),
                 live_dir: BTreeMap::new(),
                 events: Vec::new(),
-            });
+            };
+            let mut existing: Vec<(String, OsFileKey)> = Vec::new();
+            for entry in fs::read_dir(&canon).expect("read trace dir") {
+                let entry = entry.expect("read trace dir entry");
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if name == "LOCK" {
+                    continue;
+                }
+                let meta = entry.metadata().expect("stat trace dir entry");
+                if meta.is_file() {
+                    existing.push((name, (meta.dev(), meta.ino())));
+                }
+            }
+            existing.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, os_key) in existing {
+                let sim_ino = st.next_sim_ino;
+                st.next_sim_ino += 1;
+                st.active_inodes.insert(os_key, sim_ino);
+                st.live_dir.insert(name, (os_key, sim_ino));
+            }
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
             ACTIVE_FLAG.store(true, Ordering::Release);
             Self { _serial: serial }
         }
@@ -1386,6 +1415,46 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, TraceEvent::SyncFile { file } if *file == src_ino)),
             "sync of the renamed file was not recorded: {after:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trace_records_truncate_and_sync_on_preexisting_files() {
+        use trace::TraceEvent;
+
+        let root =
+            std::env::temp_dir().join(format!("ramdb-os-trace-existing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let db_dir = root.join("db");
+        fs::create_dir_all(&db_dir).unwrap();
+
+        let wal_path = db_dir.join("1.log");
+        fs::write(&wal_path, b"0123456789abcdef").unwrap();
+
+        let guard = trace::TraceGuard::start(&db_dir);
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wal_path)
+            .unwrap();
+        trace_file_opened(&wal_path, &f);
+        set_len(&f, 8).unwrap();
+        sync_file(&f, false).unwrap();
+        drop(f);
+        let events = guard.finish();
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TraceEvent::Truncate { new_len: 8, .. })),
+            "truncate on pre-existing file was not recorded: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TraceEvent::SyncFile { .. })),
+            "sync_file on pre-existing file was not recorded: {events:?}"
         );
         let _ = fs::remove_dir_all(&root);
     }
