@@ -228,55 +228,52 @@ impl ShardMeta {
     }
 }
 
+#[inline]
+fn retry_eintr(mut op: impl FnMut() -> libc::c_int) -> io::Result<()> {
+    loop {
+        let rc = op();
+        if rc != -1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 /// Sync a file's data to durable storage (`fdatasync` on Linux, `F_FULLFSYNC` when `full_fsync`
-/// is true or `fsync` when false on macOS, and `fsync` on other Unix platforms).
+/// is true or `fsync` when false on macOS, and `fsync` on other Unix platforms), retrying
+/// interrupted syscalls (`EINTR`).
 pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
     let fd = file.as_raw_fd();
     #[cfg(target_os = "macos")]
     {
-        let rc = if full_fsync {
+        if full_fsync {
             // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
-            unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }
-        } else {
-            // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
-            unsafe { libc::fsync(fd) }
-        };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
+            return retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) });
         }
-        Ok(())
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
+        retry_eintr(|| unsafe { libc::fsync(fd) })
     }
     #[cfg(target_os = "linux")]
     {
         let _ = full_fsync;
         // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
-        let rc = unsafe { libc::fdatasync(fd) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fdatasync(fd) })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = full_fsync;
         // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
-        let rc = unsafe { libc::fsync(fd) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fsync(fd) })
     }
 }
 
-/// Sync a directory entry table to durable storage.
+/// Sync a directory entry table to durable storage (`F_FULLFSYNC` on macOS, `fsync` elsewhere,
+/// retrying `EINTR` via `std::fs::File::sync_all`).
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    let f = File::open(dir)?;
-    // SAFETY: `f` is an open directory descriptor for the duration of this call.
-    let rc = unsafe { libc::fsync(f.as_raw_fd()) };
-    if rc == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    File::open(dir)?.sync_all()
 }
 
 /// Create `dir` (and any missing ancestors), syncing each newly created directory and its parent.

@@ -18,46 +18,44 @@ pub fn sync_file(file: &File, full_fsync: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[inline]
+fn retry_eintr(mut op: impl FnMut() -> libc::c_int) -> io::Result<()> {
+    loop {
+        let rc = op();
+        if rc != -1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 fn sync_file_raw(file: &File, full_fsync: bool) -> io::Result<()> {
     let fd = file.as_raw_fd();
     #[cfg(target_os = "macos")]
     {
         if full_fsync {
             // SAFETY: fd is a valid open file descriptor borrowed from `file`.
-            let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
-            if rc == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(());
+            return retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) });
         }
         // SAFETY: fd is a valid open file descriptor borrowed from `file`.
-        let rc = unsafe { libc::fsync(fd) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fsync(fd) })
     }
 
     #[cfg(target_os = "linux")]
     {
         let _ = full_fsync;
         // SAFETY: fd is a valid open file descriptor borrowed from `file`.
-        let rc = unsafe { libc::fdatasync(fd) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fdatasync(fd) })
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = full_fsync;
         // SAFETY: fd is a valid open file descriptor borrowed from `file`.
-        let rc = unsafe { libc::fsync(fd) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fsync(fd) })
     }
 }
 
@@ -171,28 +169,17 @@ fn sync_dir_raw(dir: &Path, full_fsync: bool) -> io::Result<()> {
         let fd = f.as_raw_fd();
         if full_fsync {
             // SAFETY: fd is a valid open directory fd borrowed from `f`.
-            let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
-            if rc == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(());
+            return retry_eintr(|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) });
         }
         // SAFETY: fd is a valid open directory fd borrowed from `f`.
-        let rc = unsafe { libc::fsync(fd) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fsync(fd) })
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = full_fsync;
+        let fd = f.as_raw_fd();
         // SAFETY: fd is a valid open directory fd borrowed from `f`.
-        let rc = unsafe { libc::fsync(f.as_raw_fd()) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_eintr(|| unsafe { libc::fsync(fd) })
     }
 }
 
