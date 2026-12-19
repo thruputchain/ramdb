@@ -1205,3 +1205,133 @@ fn durable_torn_tail_truncated_on_open_then_ack_then_power_loss_stays_recoverabl
         );
     }
 }
+
+#[test]
+fn repeated_interrupted_rollback_power_loss_never_leaves_wal_gap() {
+    let work_dir = fresh_sim_dir("repeat-rollback");
+    let cfg = Config {
+        wal_write_ahead_bytes: 0,
+        wal_file_threshold: 128,
+        min_retained_lsn: Some(0),
+        ..sim_cfg(0, 128, Some(0))
+    };
+
+    let mut oracle = VersionedOracle::new();
+    let guard = TraceGuard::start(&work_dir);
+    {
+        let mut db = Database::open(&work_dir, cfg.clone()).unwrap();
+        for lsn in 0..4u64 {
+            let key = format!("k{lsn}").into_bytes();
+            let val = vec![(lsn as u8) + 1; 256];
+            db.put(&key, &val).unwrap();
+            oracle.put(key, val);
+            assert_eq!(db.sync().unwrap(), lsn + 1);
+            assert_eq!(oracle.commit(), lsn + 1);
+        }
+    }
+    // Directory now holds 0.log..=4.log (commits 0..4 plus rolled empty 4.log).
+    guard.record_bounds(0, 4, None, None, "before_rollback_1");
+    crate::recovery::discard_from(&work_dir, 3, false).unwrap();
+    guard.record_bounds(0, 3, None, None, "between_rollbacks");
+    crate::recovery::discard_from(&work_dir, 1, false).unwrap();
+    let events = guard.finish();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    let rb1_start = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                TraceEvent::Bounds {
+                    label: "before_rollback_1",
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let between = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                TraceEvent::Bounds {
+                    label: "between_rollbacks",
+                    ..
+                }
+            )
+        })
+        .unwrap();
+
+    // Simulate Rollback #1 being killed immediately after `remove_file("3.log")` BEFORE its
+    // `sync_dir`, followed by Rollback #2 running and power failing immediately after
+    // `remove_file("2.log")` BEFORE Rollback #2's post-unlink `sync_dir`.
+    let unlink_3 = events[rb1_start..between]
+        .iter()
+        .position(|e| matches!(e, TraceEvent::Unlink { name } if name == "3.log"))
+        .map(|off| rb1_start + off)
+        .expect("rollback 1 must unlink 3.log");
+    let sync_after_3 = events[unlink_3 + 1..between]
+        .iter()
+        .position(|e| matches!(e, TraceEvent::SyncDir))
+        .map(|off| unlink_3 + 1 + off)
+        .expect("rollback 1 sync_dir after 3.log");
+    let unlink_2 = events[between..]
+        .iter()
+        .position(|e| matches!(e, TraceEvent::Unlink { name } if name == "2.log"))
+        .map(|off| between + off)
+        .expect("rollback 2 must unlink 2.log");
+
+    let mut sim = SimFs::default();
+    for (i, ev) in events[..=unlink_2].iter().enumerate() {
+        if i == sync_after_3 {
+            // Drop Rollback #1's post-unlink SyncDir to simulate process kill before sync_dir.
+            continue;
+        }
+        sim.apply(ev);
+    }
+
+    // Power loss right after Rollback #2's `remove_file("2.log")`: verify every subset of
+    // pending dir ops produces a valid, gap-free recoverable directory (including persisting
+    // only the later `Unlink("2.log")` without the earlier `Unlink("3.log")` if both were left
+    // unsynced in the same pending batch).
+    let mut states: BTreeMap<u64, UntaggedState> = BTreeMap::new();
+    for lsn in 0..=4u64 {
+        if let Some(st) = oracle.state_at(lsn) {
+            states.insert(
+                lsn,
+                st.iter()
+                    .map(|(k, (_, v))| (k.clone(), v.clone()))
+                    .collect(),
+            );
+        }
+    }
+
+    let _io_lock = crate::os::fault::io_test_lock();
+    let crash_dir = fresh_sim_dir("repeat-rollback-img");
+    let pending_len = sim.pending_dir.len();
+    assert!(
+        pending_len <= 16,
+        "unexpectedly many pending dir ops: {pending_len}"
+    );
+    // Exhaustively test persisting every subset of pending dir ops.
+    for mask in 0..(1usize << pending_len) {
+        let mut dir_map = sim.durable_dir.clone();
+        for (bit, op) in sim.pending_dir.iter().enumerate() {
+            if (mask >> bit) & 1 == 1 {
+                apply_dir_op(&mut dir_map, op);
+            }
+        }
+        let mut files = BTreeMap::new();
+        for (name, &ino) in &dir_map {
+            let bytes = sim
+                .inodes
+                .get(&ino)
+                .map(|f| f.durable.clone())
+                .unwrap_or_default();
+            files.insert(name.clone(), bytes);
+        }
+        let ctx = format!("repeated_interrupted_rollback mask={mask:#b} pending={pending_len}");
+        check_crash_image(&crash_dir, &files, &cfg, 1..=4, &states, false, &ctx);
+    }
+    let _ = fs::remove_dir_all(&crash_dir);
+}

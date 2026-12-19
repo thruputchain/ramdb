@@ -1131,7 +1131,7 @@ impl Database {
         }
 
         let mut map = ShardedMap::new(cfg.lock_shards, cfg.initial_buckets)?;
-        let info = recovery::recover(
+        let mut info = recovery::recover(
             &dir,
             target_lsn,
             !truncate,
@@ -1146,7 +1146,7 @@ impl Database {
 
         if truncate {
             let lsn = target_lsn.expect("truncate requires target_lsn");
-            recovery::discard_from(&dir, lsn, cfg.full_fsync)?;
+            info.oldest_recoverable_lsn = recovery::discard_from(&dir, lsn, cfg.full_fsync)?;
         }
         let _ = recovery::cleanup_stale_temp_files(&dir, cfg.full_fsync)?;
 

@@ -476,6 +476,31 @@ fn attach_recoverable_lsn(err: Error, verified_lsn: u64, recoverable_floor: Opti
     }
 }
 
+/// Cap any attached `recoverable_lsn` hint at `next_wal_begin_lsn` so an overlapping
+/// subsequent WAL file cannot cause `open_truncate(hint)` to reject the advertised LSN.
+fn cap_recoverable_lsn(
+    err: Error,
+    next_wal_begin_lsn: Option<u64>,
+    recoverable_floor: Option<u64>,
+) -> Error {
+    let Some(cap) = next_wal_begin_lsn else {
+        return err;
+    };
+    match err {
+        Error::Corruption {
+            message,
+            recoverable_lsn: Some(hint),
+        } if hint > cap => {
+            let capped = recoverable_floor.filter(|&floor| cap >= floor).map(|_| cap);
+            Error::Corruption {
+                message,
+                recoverable_lsn: capped,
+            }
+        }
+        other => other,
+    }
+}
+
 /// Walk buffered committed chunks in commit order to find the highest exclusive LSN whose
 /// payloads and records all verify cleanly before an error point `up_to_lsn`.
 fn highest_verified_lsn_before(
@@ -622,11 +647,16 @@ pub(crate) fn recover(
         &[]
     };
 
-    // Only attach a `recoverable_lsn` hint when every earlier WAL that `discard_from` would
-    // scan during `open_truncate` has been checked (`verify_all || first_wal_idx == 0`).
+    // Only attach a `recoverable_lsn` hint when every earlier WAL and every below-snapshot
+    // record that `discard_from` will validate during `open_truncate` has been checked.
     let recoverable_floor = if verify_all {
         Some(oldest_recoverable_lsn)
-    } else if first_wal_idx == 0 {
+    } else if first_wal_idx == 0
+        && (max_snapshot_end_lsn == 0
+            || wal_slice
+                .first()
+                .is_none_or(|w| w.begin_lsn >= max_snapshot_end_lsn))
+    {
         Some(oldest_recoverable_lsn.max(max_snapshot_end_lsn))
     } else {
         None
@@ -682,10 +712,11 @@ pub(crate) fn recover(
                 recoverable_floor,
             ));
         }
-        // In full verification mode, also check strict continuity (no gaps or overlaps) between
-        // consecutive retained WAL files even when their LSNs lie below the newest snapshot.
-        if verify_all && let Some(prev_end) = prev_wal_end_lsn {
-            if wal.begin_lsn > prev_end {
+        // Check for overlapping consecutive WALs in all modes (and strict gap-free
+        // continuity below snapshots in full verification mode) so `open()` never emits a
+        // `recoverable_lsn` hint past an earlier overlap that `discard_from` would reject.
+        if let Some(prev_end) = prev_wal_end_lsn {
+            if verify_all && wal.begin_lsn > prev_end {
                 return Err(attach_recoverable_lsn(
                     Error::corruption(format!(
                         "missing WAL coverage between LSN {prev_end} and {}",
@@ -707,6 +738,7 @@ pub(crate) fn recover(
             }
         }
         let is_last_file = i + 1 == wal_slice.len();
+        let next_wal_begin_lsn = wal_slice.get(i + 1).map(|w| w.begin_lsn);
         let wal_res = load_wal_file(
             dir,
             wal,
@@ -721,7 +753,8 @@ pub(crate) fn recover(
             max_item_bytes,
             max_threads,
             &mut map,
-        )?;
+        )
+        .map_err(|err| cap_recoverable_lsn(err, next_wal_begin_lsn, recoverable_floor))?;
         prev_wal_end_lsn = Some(wal_res.end_lsn);
         uncovered_wal_bytes = uncovered_wal_bytes.saturating_add(wal_res.uncovered_bytes);
         if wal_res.torn_tail_bytes > 0 {
@@ -1965,21 +1998,24 @@ pub(crate) fn cleanup_stale_temp_files(dir: &Path, full_fsync: bool) -> Result<u
 
 /// Durably discard every commit at or after `target_lsn` from `dir` (for `open_truncate`).
 ///
-/// Validates all truncation offsets on remaining WAL files FIRST before mutating or
-/// deleting any files, then deletes snapshots past `target_lsn` (and stale snapshots below
-/// `oldest_recoverable`) and WAL files with `begin_lsn >= target_lsn` newest-first (keeping
-/// `0.log` when `target_lsn == 0` so it is truncated in-place rather than unlinked, syncing the
-/// directory after each unlink), and truncates (if needed) and syncs every kept WAL file.
-pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Result<()> {
+/// Validates all truncation offsets and retained WAL continuity FIRST before mutating or
+/// deleting any files, flushes any prior unsynced directory ops with `sync_dir`, then deletes
+/// snapshots past `target_lsn` (and any stale snapshots not covered by surviving WALs) and WAL
+/// files with `begin_lsn >= target_lsn` newest-first (keeping `0.log` when `target_lsn == 0` so
+/// it is truncated in-place rather than unlinked, syncing the directory after each unlink), and
+/// truncates (if needed) and syncs every kept WAL file.
+pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Result<u64> {
     let (snaps, wals) = list_db_files(dir)?;
 
-    // Phase 1 (read-only): compute and validate truncation points before deleting anything.
+    // Phase 1 (read-only): compute and validate truncation points and full WAL continuity
+    // `< target_lsn` before deleting anything.
     // When rolling back to LSN 0 and `0.log` already exists, truncate `0.log` in-place to 0
     // bytes instead of unlinking and recreating it (`load_wal_file` recovers a 0-byte `0.log`
     // to LSN 0, and `WalWriter::start` rewrites the 32-byte header right after), so a crash
     // mid-`open_truncate(0)` never leaves an empty `db/` directory.
     let mut kept_wals: Vec<(std::path::PathBuf, u64, bool)> = Vec::new();
-    for (idx, wal) in wals.iter().enumerate() {
+    let mut prev_wal_end_lsn: Option<u64> = None;
+    for wal in &wals {
         if wal.begin_lsn == 0 && target_lsn == 0 {
             kept_wals.push((dir.join(&wal.name), 0, wal.bytes > 0));
             continue;
@@ -1987,31 +2023,75 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
         if wal.begin_lsn >= target_lsn {
             continue;
         }
-        let is_last_wal = idx + 1 == wals.len();
+        if let Some(prev_end) = prev_wal_end_lsn {
+            if wal.begin_lsn > prev_end {
+                return Err(Error::corruption(format!(
+                    "missing WAL coverage between LSN {prev_end} and {} during open_truncate",
+                    wal.name
+                )));
+            }
+            if wal.begin_lsn < prev_end {
+                return Err(Error::corruption(format!(
+                    "overlapping WAL coverage: previous WAL ended at LSN {prev_end}, \
+                     but {} begins at {} during open_truncate",
+                    wal.name, wal.begin_lsn
+                )));
+            }
+        }
         let path = dir.join(&wal.name);
-        let keep_bytes = bytes_below_lsn(&path, wal.begin_lsn, target_lsn, is_last_wal)?;
+        let (keep_bytes, end_lsn) = bytes_below_lsn(&path, wal.begin_lsn, target_lsn)?;
+        prev_wal_end_lsn = Some(end_lsn);
         kept_wals.push((path, keep_bytes, keep_bytes < wal.bytes));
     }
+    if target_lsn > 0
+        && let Some(last_end) = prev_wal_end_lsn
+        && last_end != target_lsn
+    {
+        return Err(Error::corruption(format!(
+            "retained WAL history ends at LSN {last_end}, leaving a gap below \
+             rollback target LSN {target_lsn}"
+        )));
+    }
 
-    // Phase 2: delete snapshots ending past target_lsn (newest first), plus any stale
-    // older snapshots strictly below `oldest_recoverable` so unlinking WALs in Phase 3
+    // Flush any prior unsynced directory mutations (for example from an earlier interrupted
+    // rollback or cleanup) before issuing new unlinks, so power loss cannot reorder a new
+    // unlink ahead of an older unsynced unlink and create a middle WAL gap.
+    sync_dir(dir, full_fsync)?;
+
+    // Phase 2: delete snapshots ending past target_lsn (newest first), plus any stale older
+    // snapshots not covered by a surviving WAL below `target_lsn` so unlinking WALs in Phase 3
     // cannot leave `{stale_snap, kept_snap}` with zero WALs across a crash window.
-    let oldest_recoverable = compute_oldest_recoverable_lsn(&snaps, &wals, None);
+    let kept_wal_first_begin = wals
+        .iter()
+        .find(|w| w.begin_lsn < target_lsn)
+        .map(|w| w.begin_lsn);
+    let mut surviving_snaps = Vec::with_capacity(snaps.len());
     for snap in snaps.iter().rev() {
-        if snap.end_lsn > target_lsn || snap.end_lsn < oldest_recoverable {
+        let remove = match kept_wal_first_begin {
+            None => snap.end_lsn != target_lsn,
+            Some(first_begin) => snap.end_lsn > target_lsn || snap.end_lsn < first_begin,
+        };
+        if remove {
             remove_file(&dir.join(&snap.name))?;
             sync_dir(dir, full_fsync)?;
+        } else {
+            surviving_snaps.push(snap.clone());
         }
     }
+    surviving_snaps.reverse();
 
     // Phase 3: delete WAL files starting at or after target_lsn (newest first), keeping `0.log`
     // when truncating to LSN 0 so it is truncated in-place in Phase 4 instead of unlinked.
+    let mut surviving_wals = Vec::with_capacity(wals.len());
     for wal in wals.iter().rev() {
         if wal.begin_lsn >= target_lsn && !(target_lsn == 0 && wal.begin_lsn == 0) {
             remove_file(&dir.join(&wal.name))?;
             sync_dir(dir, full_fsync)?;
+        } else {
+            surviving_wals.push(wal.clone());
         }
     }
+    surviving_wals.reverse();
 
     // Phase 4: truncate (if needed) and sync every kept WAL file so any commit recovered
     // before an earlier process's fdatasync is durable before new commits are accepted.
@@ -2026,18 +2106,20 @@ pub(crate) fn discard_from(dir: &Path, target_lsn: u64, full_fsync: bool) -> Res
         sync_file(&f, full_fsync)?;
     }
 
-    Ok(())
+    Ok(compute_oldest_recoverable_lsn(
+        &surviving_snaps,
+        &surviving_wals,
+        None,
+    ))
 }
 
-/// Scan a WAL for the byte offset immediately after the last commit `< target_lsn`.
-/// Tolerates torn/corrupt trailing frames on `is_last_wal` because `open_truncate` validates
-/// `< target_lsn` via `recover` first and truncates past `keep_off`.
-fn bytes_below_lsn(
-    path: &Path,
-    expected_begin_lsn: u64,
-    target_lsn: u64,
-    is_last_wal: bool,
-) -> Result<u64> {
+/// Scan and validate a retained WAL file up to `target_lsn`, returning `(keep_off, end_lsn)`.
+///
+/// Validates frame headers, payload CRCs, record encoding, commit contiguity, `chunk_count`,
+/// and `chunks_crc` strictly for every commit `< target_lsn`, and stops immediately once
+/// `commit.lsn + 1 == target_lsn` so torn or corrupt frames at or above `target_lsn` never
+/// block rollback.
+fn bytes_below_lsn(path: &Path, expected_begin_lsn: u64, target_lsn: u64) -> Result<(u64, u64)> {
     #[cfg(test)]
     crate::os::fault::check_open()?;
     let file = File::open(path)?;
@@ -2065,44 +2147,43 @@ fn bytes_below_lsn(
 
     let mut pos: u64 = FILE_HEADER_SIZE as u64;
     let mut keep_off: u64 = FILE_HEADER_SIZE as u64;
+    let mut expected_file_lsn = expected_begin_lsn;
+    let mut pending_chunk_count = 0u32;
+    let mut pending_chunks_crc = 0u32;
     let mut payload = Vec::new();
 
     loop {
         let mut raw_hdr = [0u8; FRAME_HEADER_SIZE];
         let got = read_exact_or_eof(&mut reader, &mut raw_hdr)?;
         if got == 0 {
-            return Ok(keep_off);
+            if pending_chunk_count > 0 {
+                return Err(Error::corruption(format!(
+                    "uncommitted data chunks before EOF in {} during open_truncate",
+                    path.display()
+                )));
+            }
+            return Ok((keep_off, expected_file_lsn));
         }
         if got < FRAME_HEADER_SIZE {
-            if is_last_wal {
-                return Ok(keep_off);
-            }
-            return Err(Error::corruption(
-                "truncated frame header in non-final WAL during open_truncate",
-            ));
+            return Err(Error::corruption(format!(
+                "truncated frame header in {} during open_truncate",
+                path.display()
+            )));
         }
         if raw_hdr.iter().all(|&b| b == 0) {
-            if is_last_wal {
-                return Ok(keep_off);
-            }
-            return Err(Error::corruption(
-                "interior zero bytes in non-final WAL during open_truncate",
-            ));
+            return Err(Error::corruption(format!(
+                "interior zero bytes in {} during open_truncate",
+                path.display()
+            )));
         }
-        let frame_hdr = match FrameHeader::decode(&raw_hdr, file_salt) {
-            Ok(h) => h,
-            Err(_) if is_last_wal => return Ok(keep_off),
-            Err(e) => return Err(e),
-        };
+        let frame_hdr = FrameHeader::decode(&raw_hdr, file_salt)?;
         payload.resize(frame_hdr.payload_len as usize, 0);
         let pgot = read_exact_or_eof(&mut reader, &mut payload)?;
         if pgot < payload.len() {
-            if is_last_wal {
-                return Ok(keep_off);
-            }
-            return Err(Error::corruption(
-                "truncated frame payload in non-final WAL during open_truncate",
-            ));
+            return Err(Error::corruption(format!(
+                "truncated frame payload in {} during open_truncate",
+                path.display()
+            )));
         }
         let crc_ok = match frame_hdr.kind {
             FrameKind::DataChunk => crc32c(&payload) == frame_hdr.payload_crc,
@@ -2113,25 +2194,66 @@ fn bytes_below_lsn(
             }
         };
         if !crc_ok {
-            if is_last_wal {
-                return Ok(keep_off);
-            }
-            return Err(Error::corruption("CRC mismatch during open_truncate scan"));
+            return Err(Error::corruption(format!(
+                "CRC mismatch in {} during open_truncate scan",
+                path.display()
+            )));
         }
         pos += (FRAME_HEADER_SIZE + payload.len()) as u64;
 
-        if frame_hdr.kind == FrameKind::Commit {
-            let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] =
-                payload[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();
-            let commit = CommitPayload::decode(&raw_commit);
-            if commit.lsn >= target_lsn {
-                return Ok(keep_off);
+        match frame_hdr.kind {
+            FrameKind::DataChunk => {
+                decode_chunk_records(&payload, MAX_CHUNK_BYTES, true, |_| Ok(()))?;
+                pending_chunk_count = pending_chunk_count.checked_add(1).ok_or_else(|| {
+                    Error::corruption(format!(
+                        "chunk count overflow in {} during open_truncate",
+                        path.display()
+                    ))
+                })?;
+                pending_chunks_crc = crate::crc32c::crc32c_append(
+                    pending_chunks_crc,
+                    &frame_hdr.payload_crc.to_le_bytes(),
+                );
             }
-            keep_off = pos;
-            // Stop immediately after keeping `target_lsn - 1` so corrupt/torn frames
-            // at or above `target_lsn` never block rollback.
-            if commit.lsn + 1 == target_lsn {
-                return Ok(keep_off);
+            FrameKind::Commit => {
+                let raw_commit: [u8; COMMIT_PAYLOAD_SIZE] =
+                    payload[..COMMIT_PAYLOAD_SIZE].try_into().unwrap();
+                let commit = CommitPayload::decode(&raw_commit);
+                if commit.lsn != expected_file_lsn {
+                    return Err(Error::corruption(format!(
+                        "non-contiguous commit LSN in {} during open_truncate: expected {}, saw {}",
+                        path.display(),
+                        expected_file_lsn,
+                        commit.lsn
+                    )));
+                }
+                if commit.chunk_count != pending_chunk_count {
+                    return Err(Error::corruption(format!(
+                        "commit LSN {} chunk count mismatch in {} during open_truncate: expected {}, saw {}",
+                        commit.lsn,
+                        path.display(),
+                        commit.chunk_count,
+                        pending_chunk_count
+                    )));
+                }
+                if commit.chunks_crc != pending_chunks_crc {
+                    return Err(Error::corruption(format!(
+                        "commit LSN {} chunks_crc mismatch in {} during open_truncate",
+                        commit.lsn,
+                        path.display()
+                    )));
+                }
+                pending_chunk_count = 0;
+                pending_chunks_crc = 0;
+                expected_file_lsn = expected_file_lsn
+                    .checked_add(1)
+                    .ok_or_else(|| Error::corruption("LSN overflow"))?;
+                keep_off = pos;
+                // Stop immediately after keeping `target_lsn - 1` so corrupt/torn frames
+                // at or above `target_lsn` never block rollback.
+                if expected_file_lsn == target_lsn {
+                    return Ok((keep_off, expected_file_lsn));
+                }
             }
         }
     }
@@ -3003,5 +3125,355 @@ mod tests {
         };
         assert!(super::contains_valid_commit_after(&mut reader, 0, 7, file_salt).unwrap());
         assert_eq!(reader.interrupts_left, 0);
+    }
+
+    #[test]
+    fn open_truncate_at_snapshot_lsn_rejects_gapped_or_corrupt_retained_wals() {
+        use std::io::Write;
+
+        use crate::Error;
+
+        let _lock = io_test_lock();
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 1,
+            wal_file_threshold: 256,
+            wal_write_ahead_bytes: 0,
+            min_retained_lsn: Some(0),
+            full_fsync: false,
+            ..Config::default()
+        };
+
+        // Case A: WAL gap below snapshot (`3.snap` + `0.log` ending cleanly at LSN 1).
+        {
+            let dir = fresh_dir("open-truncate-snap-gap");
+            {
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                for i in 0..3u64 {
+                    db.put(format!("g{i}").as_bytes(), &[i as u8; 512]).unwrap();
+                    if i == 2 {
+                        let (_, h) = db.sync_and_snapshot().unwrap();
+                        h.wait().unwrap();
+                    } else {
+                        db.sync().unwrap();
+                    }
+                }
+            }
+            // Keep only `3.snap` and `0.log` (commits 0..1); remove `1.log`, `2.log`, `3.log`.
+            for w in super::list_db_files(&dir).unwrap().1 {
+                if w.begin_lsn >= 1 {
+                    fs::remove_file(dir.join(&w.name)).unwrap();
+                }
+            }
+            let err = match Database::open_truncate(&dir, 3, cfg.clone()) {
+                Ok(_) => panic!("open_truncate(3) must reject WAL gap below 3.snap"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, Error::Corruption { .. }),
+                "expected Corruption for WAL gap below snapshot, got {err:?}"
+            );
+            assert!(
+                !dir.join("3.log").exists(),
+                "rejected open_truncate must not create 3.log"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case B: full WAL coverage (`0.log`, `1.log`, `2.log`) below `3.snap`, with isolated
+        // corruptions inside `1.log` so each `bytes_below_lsn` check is tested independently
+        // (bad frame header, CRC-valid malformed record, bad commit LSN, bad chunk_count, bad
+        // chunks_crc).
+        for kind in [
+            "bad-header",
+            "bad-record",
+            "bad-commit-lsn",
+            "bad-chunk-count",
+            "bad-chunks-crc",
+        ] {
+            use crate::format::{
+                COMMIT_PAYLOAD_SIZE, CommitPayload, FILE_HEADER_SIZE, FRAME_HEADER_SIZE,
+                FileHeader, FrameHeader, FrameKind, commit_payload_crc,
+            };
+
+            let dir = fresh_dir(&format!("open-truncate-snap-{kind}"));
+            {
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                for i in 0..3u64 {
+                    db.put(format!("c{i}").as_bytes(), &[i as u8; 512]).unwrap();
+                    if i == 2 {
+                        let (_, h) = db.sync_and_snapshot().unwrap();
+                        h.wait().unwrap();
+                    } else {
+                        db.sync().unwrap();
+                    }
+                }
+            }
+            // Keep `3.snap`, `0.log`, `1.log`, and `2.log` intact (full 0..3 coverage).
+            let wal1 = dir.join("1.log");
+            let mut bytes = fs::read(&wal1).unwrap();
+            let fhdr = FileHeader::decode(bytes[..FILE_HEADER_SIZE].try_into().unwrap()).unwrap();
+            let salt = fhdr.file_salt;
+            let chunk_hdr = FrameHeader::decode(
+                bytes[FILE_HEADER_SIZE..FILE_HEADER_SIZE + FRAME_HEADER_SIZE]
+                    .try_into()
+                    .unwrap(),
+                salt,
+            )
+            .unwrap();
+            assert_eq!(chunk_hdr.kind, FrameKind::DataChunk);
+            let chunk_pay_start = FILE_HEADER_SIZE + FRAME_HEADER_SIZE;
+            let commit_off = chunk_pay_start + chunk_hdr.payload_len as usize;
+            let commit_pay_start = commit_off + FRAME_HEADER_SIZE;
+            let mut commit = CommitPayload::decode(
+                bytes[commit_pay_start..commit_pay_start + COMMIT_PAYLOAD_SIZE]
+                    .try_into()
+                    .unwrap(),
+            );
+
+            match kind {
+                "bad-header" => {
+                    bytes[FILE_HEADER_SIZE] ^= 0xFF;
+                }
+                "bad-record" => {
+                    // Rewrite DataChunk payload to an invalid record kind (0xFF) with valid
+                    // frame/payload CRCs and updated commit chunks_crc so only record decoding
+                    // can catch it.
+                    bytes[chunk_pay_start] = 0xFF;
+                    let new_crc = crate::crc32c::crc32c(&bytes[chunk_pay_start..commit_off]);
+                    let new_hdr = FrameHeader {
+                        kind: FrameKind::DataChunk,
+                        payload_len: chunk_hdr.payload_len,
+                        payload_crc: new_crc,
+                    }
+                    .encode(salt);
+                    bytes[FILE_HEADER_SIZE..FILE_HEADER_SIZE + FRAME_HEADER_SIZE]
+                        .copy_from_slice(&new_hdr);
+                    commit.chunks_crc = crate::crc32c::crc32c(&new_crc.to_le_bytes());
+                    let raw_c = commit.encode();
+                    let new_chdr = FrameHeader {
+                        kind: FrameKind::Commit,
+                        payload_len: COMMIT_PAYLOAD_SIZE as u32,
+                        payload_crc: commit_payload_crc(&raw_c, salt),
+                    }
+                    .encode(salt);
+                    bytes[commit_off..commit_pay_start].copy_from_slice(&new_chdr);
+                    bytes[commit_pay_start..commit_pay_start + COMMIT_PAYLOAD_SIZE]
+                        .copy_from_slice(&raw_c);
+                }
+                "bad-commit-lsn" | "bad-chunk-count" | "bad-chunks-crc" => {
+                    match kind {
+                        "bad-commit-lsn" => commit.lsn += 1,
+                        "bad-chunk-count" => commit.chunk_count += 1,
+                        "bad-chunks-crc" => commit.chunks_crc ^= 1,
+                        _ => unreachable!(),
+                    }
+                    let raw_c = commit.encode();
+                    let new_chdr = FrameHeader {
+                        kind: FrameKind::Commit,
+                        payload_len: COMMIT_PAYLOAD_SIZE as u32,
+                        payload_crc: commit_payload_crc(&raw_c, salt),
+                    }
+                    .encode(salt);
+                    bytes[commit_off..commit_pay_start].copy_from_slice(&new_chdr);
+                    bytes[commit_pay_start..commit_pay_start + COMMIT_PAYLOAD_SIZE]
+                        .copy_from_slice(&raw_c);
+                }
+                _ => unreachable!(),
+            }
+            fs::write(&wal1, &bytes).unwrap();
+
+            let err = match Database::open_truncate(&dir, 3, cfg.clone()) {
+                Ok(_) => panic!("open_truncate(3) must reject {kind} in retained 1.log"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, Error::Corruption { .. }),
+                "expected Corruption for {kind}, got {err:?}"
+            );
+            assert_eq!(
+                fs::read(&wal1).unwrap(),
+                bytes,
+                "rejected open_truncate ({kind}) must not mutate 1.log"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case C: valid retained WALs reaching LSN 3 with a torn tail AT LSN 3 still succeed
+        // and leave a directory that passes strict `Database::verify`.
+        {
+            let dir = fresh_dir("open-truncate-snap-torn-above-target");
+            {
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                for i in 0..3u64 {
+                    db.put(format!("v{i}").as_bytes(), &[i as u8; 512]).unwrap();
+                    if i == 2 {
+                        let (_, h) = db.sync_and_snapshot().unwrap();
+                        h.wait().unwrap();
+                    } else {
+                        db.sync().unwrap();
+                    }
+                }
+            }
+            // Remove `3.log` and append torn garbage past commit 2 in `2.log`.
+            let _ = fs::remove_file(dir.join("3.log"));
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("2.log"))
+                .unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x42]).unwrap();
+            drop(f);
+
+            let db = Database::open_truncate(&dir, 3, cfg.clone()).unwrap();
+            assert_eq!(db.stats().current_lsn, 3);
+            drop(db);
+            assert_eq!(Database::verify(&dir).unwrap(), 3);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn discard_from_removes_stale_snapshot_before_unlinking_post_gap_wal() {
+        use crate::os::trace::{TraceEvent, TraceGuard};
+
+        let dir = fresh_dir("discard-stale-snap-post-gap");
+        let cfg = Config {
+            lock_shards: 16,
+            write_heads: 1,
+            wal_file_threshold: 256,
+            wal_write_ahead_bytes: 0,
+            min_retained_lsn: Some(0),
+            full_fsync: false,
+            ..Config::default()
+        };
+        {
+            let _lock = io_test_lock();
+            {
+                let mut db = Database::open(&dir, cfg.clone()).unwrap();
+                for i in 0..6u64 {
+                    db.put(format!("s{i}").as_bytes(), &[i as u8; 512]).unwrap();
+                    if i == 1 || i == 3 {
+                        let (_, h) = db.sync_and_snapshot().unwrap();
+                        h.wait().unwrap();
+                    } else {
+                        db.sync().unwrap();
+                    }
+                }
+            }
+            // Construct `{2.snap, 4.snap, 5.log}` (post-snapshot WAL gap): `verify_recoverable`
+            // hints `recoverable_lsn = Some(4)`.
+            for w in super::list_db_files(&dir).unwrap().1 {
+                if w.begin_lsn != 5 {
+                    fs::remove_file(dir.join(&w.name)).unwrap();
+                }
+            }
+            let err = Database::verify_recoverable(&dir, &cfg).unwrap_err();
+            assert_eq!(err.recoverable_lsn(), Some(4));
+        }
+
+        // Exercise the full `Database::open_truncate` path on the original `{2.snap, 4.snap, 5.log}`
+        // fixture under `TraceGuard` so both the Phase 2/3 ordering and `open_internal`'s updated
+        // `oldest_recoverable_lsn` are verified directly.
+        let trace = TraceGuard::start(&dir);
+        let db = Database::open_truncate(&dir, 4, cfg.clone()).unwrap();
+        let events = trace.finish();
+
+        assert_eq!(db.stats().current_lsn, 4);
+        assert_eq!(
+            db.stats().oldest_recoverable_lsn,
+            4,
+            "open_truncate must update oldest_recoverable_lsn after deleting stale 2.snap"
+        );
+        drop(db);
+
+        // Phase 2 must durably unlink stale `2.snap` BEFORE Phase 3 unlinks `5.log`, so a crash
+        // right after `Unlink("5.log")` cannot leave `{2.snap, 4.snap}` with zero WALs.
+        assert!(
+            !dir.join("2.snap").exists(),
+            "stale 2.snap must be deleted when no WAL below LSN 4 survives"
+        );
+        let unlink_snap2 = events
+            .iter()
+            .position(|e| matches!(e, TraceEvent::Unlink { name } if name == "2.snap"))
+            .expect("2.snap unlink must be recorded");
+        let unlink_wal5 = events
+            .iter()
+            .position(|e| matches!(e, TraceEvent::Unlink { name } if name == "5.log"))
+            .expect("5.log unlink must be recorded");
+        assert!(
+            unlink_snap2 < unlink_wal5,
+            "2.snap must be unlinked before 5.log: {events:?}"
+        );
+        assert!(
+            events[unlink_snap2 + 1..unlink_wal5]
+                .iter()
+                .any(|e| matches!(e, TraceEvent::SyncDir)),
+            "SyncDir must separate Unlink(2.snap) from Unlink(5.log): {events:?}"
+        );
+        {
+            let _lock = io_test_lock();
+            assert_eq!(Database::verify(&dir).unwrap(), 4);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recoverable_lsn_hint_is_capped_by_overlapping_next_wal() {
+        use std::io::Write;
+
+        use crate::format::{FileHeader, FileKind};
+
+        let _lock = io_test_lock();
+        let dir = fresh_dir("hint-capped-by-overlap");
+        let cfg = Config {
+            lock_shards: 4,
+            write_heads: 1,
+            wal_file_threshold: u64::MAX,
+            wal_write_ahead_bytes: 0,
+            full_fsync: false,
+            ..Config::default()
+        };
+        {
+            let mut db = Database::open(&dir, cfg.clone()).unwrap();
+            for i in 0..2u64 {
+                db.put(format!("k{i}").as_bytes(), b"v").unwrap();
+                assert_eq!(db.sync().unwrap(), i + 1);
+            }
+        }
+        // Append a truncated frame header to `0.log` (after commits 0 and 1) and add an
+        // overlapping `1.log` so `0.log` fails at LSN 2 while `1.log` starts at LSN 1.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("0.log"))
+            .unwrap()
+            .write_all(&[1])
+            .unwrap();
+        fs::write(
+            dir.join("1.log"),
+            FileHeader {
+                kind: FileKind::Wal,
+                begin_lsn: 1,
+                file_salt: 88,
+            }
+            .encode(),
+        )
+        .unwrap();
+
+        let err_vr = Database::verify_recoverable(&dir, &cfg).unwrap_err();
+        assert_eq!(err_vr.recoverable_lsn(), Some(1));
+        let err_open = match Database::open(&dir, cfg.clone()) {
+            Ok(_) => panic!("expected Corruption on overlapping/truncated 0.log"),
+            Err(e) => e,
+        };
+        assert_eq!(err_open.recoverable_lsn(), Some(1));
+
+        // The advertised hint must be accepted by `open_truncate` and leave a verifiable DB.
+        let db = Database::open_truncate(&dir, 1, cfg).unwrap();
+        assert_eq!(db.stats().current_lsn, 1);
+        drop(db);
+        assert_eq!(Database::verify(&dir).unwrap(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
