@@ -108,6 +108,14 @@ fn db_state(db: &Database) -> KvState {
     out
 }
 
+fn retry_interrupted_creation(dir: &Path, cfg: &Config, skip: usize, op: Option<FaultOpKind>) {
+    // The first ancestor sync can fail before mkdir. Verification requires a directory.
+    if skip == 0 && op == Some(FaultOpKind::SyncDir) {
+        assert!(!dir.try_exists().unwrap());
+        drop(Database::open(dir, cfg.clone()).unwrap());
+    }
+}
+
 fn verify_recovered_db(
     dir: &Path,
     cfg: &Config,
@@ -411,6 +419,7 @@ fn fault_sweep_write_snapshot_cleanup_one_shot_and_persistent() {
                     "{ctx}: foreground fault on {first_op:?} fired without surfacing Error::Io"
                 );
             }
+            retry_interrupted_creation(&dir.0, &cfg, skip, first_op);
             verify_recovered_db(&dir.0, &cfg, &valid_states, &ctx)
                 .unwrap_or_else(|e| panic!("{e}"));
 
@@ -587,6 +596,7 @@ fn fault_sweep_early_writeback_one_shot_and_persistent() {
                     "{ctx}: a writeback-thread fault alone failed the workload"
                 );
             }
+            retry_interrupted_creation(&dir.0, &cfg, skip, first_op);
             verify_recovered_db(&dir.0, &cfg, &valid_states, &ctx)
                 .unwrap_or_else(|e| panic!("{e}"));
 

@@ -78,7 +78,8 @@ impl SnapshotWriter {
     /// exclusive `end_lsn` (`1 <= end_lsn < u64::MAX`).
     ///
     /// Fails with [`Error::InvalidArgument`] if `end_lsn` is `0` or `u64::MAX`, `cfg` is
-    /// invalid, or `dir` already exists.
+    /// invalid, or `dir` already exists. As with [`crate::Database::open`], syncing
+    /// existing ancestors requires read access to the parent of the deepest one.
     pub fn create(dir: impl AsRef<Path>, end_lsn: u64, cfg: &Config) -> Result<Self> {
         cfg.validate()?;
         if end_lsn == 0 || end_lsn == u64::MAX {

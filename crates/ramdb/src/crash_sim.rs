@@ -842,7 +842,8 @@ fn replay_and_verify_trace(
             }
             _ => {
                 sim.apply(ev);
-                if matches!(ev, TraceEvent::SyncDir) {
+                // Opening also syncs the empty directory before creating the WAL.
+                if matches!(ev, TraceEvent::SyncDir) && sim.durable_dir.contains_key("0.log") {
                     saw_initial_sync = true;
                 }
             }
@@ -915,6 +916,7 @@ fn replay_and_verify_trace(
         }
     }
 
+    assert!(!require_non_empty_after_init || saw_initial_sync);
     let _ = fs::remove_dir_all(&crash_dir);
     images_checked
 }
