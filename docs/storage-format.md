@@ -106,6 +106,7 @@ Offset  Size  Field        Description
 3. `ReadView` is dropped before finishing and flushing to disk.
 4. `SnapshotWriter::finish()` flushes any final partial `DataChunk`, writes the `Commit` frame, and runs `sync_file` on `__{end_lsn}.snap.tmp` → atomic `rename` to `{end_lsn}.snap` → `sync_dir` on the database directory.
 5. Only after `sync_dir` succeeds does `max_snapshot_end_lsn` advance and obsolete file cleanup run (bounded by `min_retained_lsn`). Cleanup unlinks obsolete snapshots first (stopping on any error other than `NotFound`) and calls `sync_dir` before unlinking superseded WALs oldest-first with `sync_dir` after each unlink.
+   - **Single-snapshot failure boundary:** Under default retention (`min_retained_lsn = None`), once cleanup removes older snapshots and superseded WALs, the newest `{end_lsn}.snap` is a local single point of failure: if it is later corrupted on disk, recovery fails closed with `Error::Corruption` and does not fall back to an older snapshot. Rely on external replication/backups (for example consensus peers or an external block log) for media redundancy, or set `Config::min_retained_lsn` / `Database::set_min_retained_lsn` when deliberate local rollback history is required.
 
 ## Recovery and Torn-Tail Rules
 

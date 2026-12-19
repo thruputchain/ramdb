@@ -34,7 +34,9 @@ See [the examples guide](examples/README.md) for all commands.
   `reader.snapshot()` once and read both accounts through that `ReadView`.
   Drop the view promptly so the engine can reclaim old versions.
 - Keep `get_with` and `for_each` callbacks short. They run under a shard read
-  lock. Don't call back into the database from them.
+  lock. Don't call back into the same database from them — including read-only
+  calls through another handle (`Reader`, `ReadView`, `LatestReader`, `Database`)
+  — because a nested read deadlocks once a writer queues on the same shard.
 - One coordinator owns the database and calls `begin_epoch()`. Give each worker
   a `Writer`. If order matters, send all mutations for a key to the same worker
   in input order. Concurrent writes to the same key have no deterministic winner.
@@ -52,6 +54,32 @@ See [the examples guide](examples/README.md) for all commands.
   A successful return gives you the committed LSN and a handle. If
   `handle.wait()` returns `Busy` or an I/O error, the epoch still committed.
   Don't replay the batch because the snapshot failed.
+
+### Embedding with live reads
+
+Host engines (such as block executors with their own thread pool) can embed
+RamDB directly with `Database::put_tagged`, `Database::apply_parallel`,
+`Database::sync`, and `live::LatestReader`:
+
+- **`LatestReader` reads raw in-memory state** (including uncommitted writes in
+  the active epoch) and does **not** check database poison status. When
+  `apply_parallel`, `put_tagged`, or `sync` fails, check `db.is_poisoned()`: if
+  poisoned, stop serving `LatestReader` reads immediately, drop the `Database`
+  and all reader handles, and reopen from disk.
+- **Join every worker thread before `apply_parallel`'s closure returns.** Late
+  mutations after the closure exits violate WAL-vs-map ordering. If the closure
+  returns `Err` or unwinds after applying a mutation, the database is poisoned.
+- **Keep the `#[must_use]` `SnapshotHandle`** returned by
+  `sync_and_snapshot()` and reap `handle.wait()` on a subsequent tick (or check
+  `DbStats::snapshot_failures` and `last_snapshot_error`). Failed snapshots do
+  not poison the database, and `snapshot_recommended()` backs off exponentially
+  in WAL bytes after a failure.
+- **Inspect `db.memory_stats()`** for arena live/used/checked-out/mapped bytes,
+  `large_items_bytes`, table capacity/bytes, `retained_version_bytes`, and
+  `cleaner_bytes_relocated`.
+- **On `sync()` `Error::Io`, treat the commit outcome as uncertain.** Resolve
+  the storage fault, reopen, and compare `db.stats().current_lsn` with the
+  expected LSN before replaying.
 
 ### Recover or inspect a database
 

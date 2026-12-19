@@ -737,7 +737,9 @@ impl Tx {
     /// Zero-copy read of `key` via callback `f` (observing prior writes in this transaction).
     ///
     /// In local mode, `f` runs while holding a shard read lock for keys not in the local write
-    /// set; `f` must remain short and must not re-enter the engine.
+    /// set; `f` must remain short and must not call back into the same engine (including
+    /// read-only calls through another handle or transaction), because a nested read can
+    /// deadlock once a writer queues on the shard.
     pub fn get_with<R>(&mut self, key: &[u8], f: impl FnOnce(Option<&[u8]>) -> R) -> Result<R> {
         if self.poisoned {
             return Err(TxError::TxPoisoned);

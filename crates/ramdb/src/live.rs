@@ -105,14 +105,21 @@ impl LatestReader {
     }
 
     /// Read latest value via callback under the shard read lock (including uncommitted writes).
-    /// The callback must not re-enter the database.
+    ///
+    /// The callback must not call back into the same database — including read-only calls
+    /// through any handle (`LatestReader`, `Database`, `Reader`, `ReadView`) — because a nested
+    /// read deadlocks once a writer queues on the shard (caught by a debug assertion in debug
+    /// builds).
     #[inline]
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.map.get_latest_with(key, f)
     }
 
     /// Read latest 1-byte record tag and value via callback under the shard read lock
-    /// (including uncommitted writes). The callback must not re-enter the database.
+    /// (including uncommitted writes).
+    ///
+    /// The callback must not call back into the same database (including read-only calls
+    /// through any handle), because a nested read deadlocks once a writer queues on the shard.
     #[inline]
     pub fn get_tagged_with<R>(&self, key: &[u8], f: impl FnOnce(u8, &[u8]) -> R) -> Option<R> {
         self.map.get_latest_tagged_with(key, f)
@@ -125,13 +132,19 @@ impl LatestReader {
     }
 
     /// Visit all latest live items (including uncommitted writes).
-    /// The callback runs under each shard read lock and must not re-enter the database.
+    ///
+    /// Runs under each shard read lock. The callback must not call back into the same database
+    /// (including read-only calls through any handle), or it can deadlock once a writer queues
+    /// on the shard.
     pub fn for_each(&self, f: impl FnMut(&[u8], &[u8])) {
         self.map.for_each_latest(f);
     }
 
     /// Visit all latest live items with their 1-byte record tags (including uncommitted writes).
-    /// The callback runs under each shard read lock and must not re-enter the database.
+    ///
+    /// Runs under each shard read lock. The callback must not call back into the same database
+    /// (including read-only calls through any handle), or it can deadlock once a writer queues
+    /// on the shard.
     pub fn for_each_tagged(&self, f: impl FnMut(&[u8], u8, &[u8])) {
         self.map.for_each_latest_tagged(f);
     }
@@ -151,7 +164,8 @@ impl LatestReader {
     ///
     /// Scanning all partitions `0..self.scan_partition_count()` while no writes are in flight
     /// visits every live item in the database exactly once. The callback runs under a shard
-    /// read lock and must not re-enter the database.
+    /// read lock and must not call back into the same database (including read-only calls
+    /// through any handle), or it can deadlock once a writer queues on the shard.
     ///
     /// # Panics
     /// Panics if `partition >= self.scan_partition_count()`.

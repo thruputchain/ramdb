@@ -82,9 +82,10 @@ See [inventory](crates/ramdb/examples/inventory.rs) for a report that spans a co
 
 **Tradeoffs & non-goals:**
 
-- **Dataset fits in RAM, hash-indexed only:** no ordered range/prefix scans, secondary indexes, or empty keys.
-- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](crates/ramdb-shard/README.md) for zero-2PC sharding, or [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable key-value transactions.
-- **Recovery and full snapshots scale with live state size:** startup streams the latest snapshot plus WALs into RAM, and long-lived `ReadView`s retain overwritten versions until dropped.
+- **Dataset fits in RAM, hash-indexed only:** no ordered range/prefix scans, secondary indexes, or empty keys. Budget ~50–90 B/key of index/header overhead, a post-churn segment floor of `lock_shards × 64..=128 KiB` (default `lock_shards` is `(cores * 16).next_power_of_two().clamp(256, 1024)` → ~16–64 MiB single-head floor), and up to +1× live memory for overwritten versions pinned while a full snapshot scans.
+- **No built-in replication or SQL:** core `ramdb` is a single-node epoch-batched engine; compose it with consensus, [`ramdb-shard`](crates/ramdb-shard/README.md) for zero-2PC sharding, or [`ramdb-tx`](crates/ramdb-tx/README.md) for strictly serializable key-value transactions. Under default single-snapshot retention (`min_retained_lsn = None`), the newest snapshot is a local single point of failure once older WALs are reclaimed; use external replication/backups or `min_retained_lsn` for redundancy.
+- **Disk and recovery scale with live state size:** steady-state disk writes are ~2× (WAL + full snapshot), peak disk during a snapshot is ~3× snapshot size (old snapshot + new snapshot + retained WAL), and recovery streams one snapshot plus up to one snapshot's worth of WAL into RAM (~0.95 GB/s warm). See [docs/architecture.md](docs/architecture.md#capacity-recovery-time--snapshot-pin-sizing) for formulas.
+- **Embedding with live reads:** host engines with their own thread pool can use `Database::put_tagged`, `Database::apply_parallel`, `Database::sync`, and `live::LatestReader`. Check `Database::is_poisoned()` and fail-stop live reads immediately on poison, keep the `#[must_use]` `SnapshotHandle` (and monitor `DbStats::snapshot_failures` / `last_snapshot_error` and `Database::memory_stats()`), and treat `sync()` `Error::Io` as an uncertain commit until reopen. See [AGENTS.md](AGENTS.md#embedding-with-live-reads).
 
 ## Documentation & Workspace Map
 

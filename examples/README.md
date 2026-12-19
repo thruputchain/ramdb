@@ -69,3 +69,15 @@ application, persist the block in an external log before committing it to the
 shards. On restart, align the shards and replay any later blocks before serving
 reads. At LSN 10, skip the first ten blocks and replay from `log[10]` (block 11).
 For shards on separate hosts, see [ramdb-shard](../crates/ramdb-shard/README.md).
+
+## Embedding with live reads
+
+Host engines that drive their own worker pool and need uncommitted read
+visibility can use `ramdb::live` (`Database::put_tagged`,
+`Database::apply_parallel`, `Database::sync`, and `Database::latest_reader`)
+instead of `Epoch`/`Reader`. Because `LatestReader` reads raw in-memory state
+without checking poison status, stop serving reads and reopen immediately if
+`Database::is_poisoned()` becomes `true`, keep and reap `SnapshotHandle` (or
+monitor `DbStats::snapshot_failures` / `last_snapshot_error`), track memory via
+`Database::memory_stats()`, and treat `sync()` I/O errors as uncertain until
+reopen. See [AGENTS.md](../AGENTS.md#embedding-with-live-reads).
