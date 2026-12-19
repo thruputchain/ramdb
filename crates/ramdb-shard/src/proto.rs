@@ -11,6 +11,8 @@ use std::io::{self, Read, Write};
 
 use crate::meta::{PartitionConfig, ShardMeta};
 
+/// Shard TCP wire protocol version carried in `Hello` and `ShardStatus` (`ProbeOk`/`HelloOk`).
+pub const WIRE_PROTOCOL_VERSION: u8 = 1;
 /// Maximum encoded request or response frame body size (64 MiB).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum operations decoded from a single `ApplyBlock` frame (bounds decode memory amplification).
@@ -423,6 +425,7 @@ impl<'a> Cursor<'a> {
 }
 
 fn push_status(dst: &mut Vec<u8>, st: &ShardStatus) {
+    dst.push(WIRE_PROTOCOL_VERSION);
     dst.extend_from_slice(&st.meta.encode());
     dst.extend_from_slice(&st.current_lsn.to_le_bytes());
     dst.extend_from_slice(&st.oldest_recoverable_lsn.to_le_bytes());
@@ -431,6 +434,15 @@ fn push_status(dst: &mut Vec<u8>, st: &ShardStatus) {
 }
 
 fn read_status(c: &mut Cursor<'_>) -> io::Result<ShardStatus> {
+    let version = c.read_u8()?;
+    if version != WIRE_PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported shard wire protocol version {version} (expected {WIRE_PROTOCOL_VERSION})"
+            ),
+        ));
+    }
     let raw_meta: [u8; ShardMeta::ENCODED_SIZE] =
         c.read_bytes(ShardMeta::ENCODED_SIZE)?.try_into().unwrap();
     let meta = ShardMeta::decode(&raw_meta)?;
@@ -502,7 +514,7 @@ pub(crate) fn encode_request_into(buf: &mut Vec<u8>, req: &Request) -> io::Resul
     }
     let payload_len = match req {
         Request::Probe => 0usize,
-        Request::Hello { .. } => 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8 + 8,
+        Request::Hello { .. } => 1 + 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8 + 8,
         Request::Truncate { .. } => 8,
         Request::ApplyBlock { .. } | Request::GetAt { .. } | Request::GetAtFenced { .. } => {
             unreachable!()
@@ -521,6 +533,7 @@ pub(crate) fn encode_request_into(buf: &mut Vec<u8>, req: &Request) -> io::Resul
             coordinator_epoch,
             coordinator_id,
         } => {
+            buf.push(WIRE_PROTOCOL_VERSION);
             buf.extend_from_slice(&cluster_id.to_le_bytes());
             buf.extend_from_slice(&shard_id.to_le_bytes());
             buf.extend_from_slice(&num_shards.to_le_bytes());
@@ -738,7 +751,7 @@ pub(crate) fn read_borrowed_request_checked<'a, R: Read, F: FnOnce(u8, usize) ->
                     "invalid Probe frame length",
                 ));
             }
-            2 if body_len != 1 + 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8 + 8 => {
+            2 if body_len != 1 + 1 + 8 + 4 + 4 + 8 + 8 + 8 + 2 + 8 + 8 => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid Hello frame length",
@@ -790,19 +803,30 @@ fn decode_borrowed_request<'a>(ty: u8, payload: &'a [u8]) -> io::Result<Borrowed
     let mut c = Cursor::new(payload);
     let req = match ty {
         1 => BorrowedRequest::Probe,
-        2 => BorrowedRequest::Hello {
-            cluster_id: c.read_u64()?,
-            shard_id: c.read_u32()?,
-            num_shards: c.read_u32()?,
-            topology_gen: c.read_u64()?,
-            partition: PartitionConfig {
-                seed_k0: c.read_u64()?,
-                seed_k1: c.read_u64()?,
-                prefix_len: c.read_u16()?,
-            },
-            coordinator_epoch: c.read_u64()?,
-            coordinator_id: c.read_u64()?,
-        },
+        2 => {
+            let version = c.read_u8()?;
+            if version != WIRE_PROTOCOL_VERSION {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unsupported shard wire protocol version {version} (expected {WIRE_PROTOCOL_VERSION})"
+                    ),
+                ));
+            }
+            BorrowedRequest::Hello {
+                cluster_id: c.read_u64()?,
+                shard_id: c.read_u32()?,
+                num_shards: c.read_u32()?,
+                topology_gen: c.read_u64()?,
+                partition: PartitionConfig {
+                    seed_k0: c.read_u64()?,
+                    seed_k1: c.read_u64()?,
+                    prefix_len: c.read_u16()?,
+                },
+                coordinator_epoch: c.read_u64()?,
+                coordinator_id: c.read_u64()?,
+            }
+        }
         3 => {
             let expected_lsn = c.read_u64()?;
             let force_snapshot = match c.read_u8()? {
@@ -994,7 +1018,7 @@ pub(crate) fn write_response_into<W: Write>(
     resp: &Response,
 ) -> io::Result<()> {
     let payload_len = match resp {
-        Response::ProbeOk(_) | Response::HelloOk(_) => ShardMeta::ENCODED_SIZE + 8 + 8 + 8 + 4,
+        Response::ProbeOk(_) | Response::HelloOk(_) => 1 + ShardMeta::ENCODED_SIZE + 8 + 8 + 8 + 4,
         Response::ApplyOk { .. } => 8,
         Response::TruncateOk { .. } => 16,
         Response::GetAtOk { values } => {
@@ -1637,5 +1661,84 @@ mod tests {
         trim_rx_buf(&mut big_rx);
         assert_eq!(big_rx.len(), MAX_RETAINED_CONN_BUF);
         assert!(big_rx.capacity() <= MAX_RETAINED_CONN_BUF);
+    }
+
+    #[test]
+    fn wire_protocol_version_checked_in_hello_and_status() {
+        let hello = Request::Hello {
+            cluster_id: 7,
+            shard_id: 1,
+            num_shards: 4,
+            topology_gen: 2,
+            partition: PartitionConfig {
+                seed_k0: 11,
+                seed_k1: 22,
+                prefix_len: 0,
+            },
+            coordinator_epoch: 5,
+            coordinator_id: 99,
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &hello).unwrap();
+        assert_eq!(wire[4], MsgType::Hello as u8);
+        assert_eq!(wire[5], WIRE_PROTOCOL_VERSION);
+
+        for bad_ver in [0u8, WIRE_PROTOCOL_VERSION + 1, u8::MAX] {
+            let mut mutated = wire.clone();
+            mutated[5] = bad_ver;
+            let mut r = mutated.as_slice();
+            let err = read_request(&mut r).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string()
+                    .contains("unsupported shard wire protocol version")
+            );
+        }
+
+        // Legacy unversioned Hello (1 byte shorter) must fail header length validation.
+        let mut legacy = Vec::new();
+        let legacy_body_len = (wire.len() - 4 - 1) as u32;
+        legacy.extend_from_slice(&legacy_body_len.to_le_bytes());
+        legacy.push(MsgType::Hello as u8);
+        legacy.extend_from_slice(&wire[6..]);
+        let mut r = legacy.as_slice();
+        let err = read_request(&mut r).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let st = ShardStatus {
+            meta: ShardMeta {
+                cluster_id: 7,
+                shard_id: 1,
+                num_shards: 4,
+                topology_gen: 2,
+                partition: PartitionConfig {
+                    seed_k0: 11,
+                    seed_k1: 22,
+                    prefix_len: 0,
+                },
+                coordinator_epoch: 5,
+                last_writer_id: None,
+            },
+            current_lsn: 10,
+            oldest_recoverable_lsn: 3,
+            max_snapshot_end_lsn: 8,
+            max_item_bytes: 65_536,
+        };
+        for resp in [Response::ProbeOk(st), Response::HelloOk(st)] {
+            let mut rwire = Vec::new();
+            write_response(&mut rwire, &resp).unwrap();
+            assert_eq!(rwire[5], WIRE_PROTOCOL_VERSION);
+            for bad_ver in [0u8, WIRE_PROTOCOL_VERSION + 1] {
+                let mut mutated = rwire.clone();
+                mutated[5] = bad_ver;
+                let mut r = mutated.as_slice();
+                let err = read_response(&mut r).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(
+                    err.to_string()
+                        .contains("unsupported shard wire protocol version")
+                );
+            }
+        }
     }
 }
