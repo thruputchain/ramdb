@@ -2039,21 +2039,22 @@ fn background_loop(inner: Arc<Inner>) {
             } else {
                 gc_retry_delay = None;
                 gc_retry_at = None;
-            }
-            if sweep.more_clean_work {
-                // Re-arm `gc_requested` before clearing `st.busy` so idle databases keep
-                // sweeping remaining fragmented segments across bounded lock holds (and
-                // `wait_bg_idle` does not observe a premature idle gap), while still honoring
-                // `stop` and `gc_paused` at the top of the loop.
-                let stop = {
-                    let mut st = mu.lock().unwrap();
-                    if !st.stop {
-                        st.gc_requested = true;
+                if sweep.more_clean_work {
+                    // Re-arm `gc_requested` before clearing `st.busy` so idle databases keep
+                    // sweeping remaining fragmented segments across bounded lock holds (and
+                    // `wait_for_background_idle` does not observe a premature idle gap), while
+                    // still honoring `stop` and `gc_paused` at the top of the loop. Under OOM,
+                    // `gc_retry_at` backoff takes precedence and dirty shards retry on timer.
+                    let stop = {
+                        let mut st = mu.lock().unwrap();
+                        if !st.stop {
+                            st.gc_requested = true;
+                        }
+                        st.stop
+                    };
+                    if !stop {
+                        thread::yield_now();
                     }
-                    st.stop
-                };
-                if !stop {
-                    thread::yield_now();
                 }
             }
         }
