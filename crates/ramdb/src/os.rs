@@ -163,7 +163,13 @@ pub fn sync_dir(dir: &Path, full_fsync: bool) -> io::Result<()> {
 }
 
 fn sync_dir_raw(dir: &Path, full_fsync: bool) -> io::Result<()> {
-    let f = File::open(dir)?;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // An existing path supplied to open could be a FIFO. Never wait for a writer.
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(dir)?;
     #[cfg(target_os = "macos")]
     {
         let fd = f.as_raw_fd();
@@ -203,25 +209,33 @@ pub fn create_dir_all_durable(dir: &Path, full_fsync: bool) -> io::Result<PathBu
         }
     }
 
+    // A prior creator may have stopped after mkdir but before syncing its parent.
+    // Publish the deepest existing entry before creating any more descendants.
+    let existing = fs::canonicalize(cur)?;
+    if let Some(parent) = existing.parent() {
+        sync_dir(parent, full_fsync)?;
+    }
     for p in missing.iter().rev() {
-        match fs::create_dir(p) {
-            Ok(()) => {
-                if let Some(parent) = p.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    sync_dir(parent, full_fsync)?;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && p.is_dir() => {}
-            Err(e) => return Err(e),
-        }
+        create_missing_dir(p, full_fsync)?;
     }
 
-    if !missing.is_empty() {
-        sync_dir(&abs, full_fsync)?;
-    }
+    let canon = if missing.is_empty() {
+        existing
+    } else {
+        fs::canonicalize(&abs)?
+    };
+    sync_dir(&canon, full_fsync)?;
+    Ok(canon)
+}
 
-    fs::canonicalize(&abs)
+fn create_missing_dir(path: &Path, full_fsync: bool) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        Err(e) => return Err(e),
+    }
+    // A concurrent mkdir does not guarantee the other creator synced the entry.
+    sync_dir(path.parent().unwrap(), full_fsync)
 }
 
 /// Atomically create a brand-new leaf directory at `dir` (failing with `AlreadyExists` if
@@ -235,9 +249,8 @@ pub fn create_dir_exclusive_durable(dir: &Path, full_fsync: bool) -> io::Result<
     };
     if let Some(parent) = abs.parent()
         && !parent.as_os_str().is_empty()
-        && !parent.exists()
     {
-        let _ = create_dir_all_durable(parent, full_fsync)?;
+        create_dir_all_durable(parent, full_fsync)?;
     }
     fs::create_dir(&abs)?;
     if let Some(parent) = abs.parent()
@@ -1248,6 +1261,20 @@ pub(crate) mod trace {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn durable_mkdir_syncs_parent_when_another_creator_won() {
+        let root = crate::crash_sim::fresh_sim_dir("mkdir-race");
+        let trace = trace::TraceGuard::start(&root);
+        let dir = root.join("db");
+        fs::create_dir(&dir).unwrap();
+        create_missing_dir(&dir, false).unwrap();
+        assert!(matches!(
+            trace.finish().as_slice(),
+            [trace::TraceEvent::SyncDir]
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn short_write_vectored_reassembles_all_slices() {

@@ -1016,6 +1016,9 @@ impl SnapshotHandle {
 
 impl Database {
     /// Open or create a database in `dir`, recovering up to the latest committed LSN.
+    ///
+    /// Writable opens (including [`Self::open_truncate`]) sync the parent of the
+    /// deepest existing directory in the path. This requires read access to that parent.
     pub fn open(dir: impl AsRef<Path>, cfg: Config) -> Result<Self> {
         Self::open_internal(dir.as_ref(), None, false, cfg)
     }
@@ -2176,6 +2179,82 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn durable_creation_rejects_non_directory_leaf() {
+        let _io_lock = os::fault::io_test_lock();
+        let file = temp_dir("file");
+        std::fs::write(&file, b"existing").unwrap();
+        assert_eq!(
+            os::create_dir_all_durable(&file, false).unwrap_err().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn durable_reopen_syncs_parent_after_interrupted_mkdir() {
+        use crate::os::fault::{FaultGuard, FaultSpec};
+        use crate::os::trace::{TraceEvent, TraceGuard};
+
+        let root = temp_dir("interrupted_mkdir");
+        let dir = root.join("db");
+        std::fs::create_dir(&root).unwrap();
+        let cfg = Config {
+            full_fsync: false,
+            ..Config::default()
+        };
+        {
+            // Skip the existing ancestor barrier, then fail the new entry's parent sync.
+            let _fault = FaultGuard::install(FaultSpec::FailSyncDir {
+                skip: 1,
+                raw_os_error: libc::EIO,
+            });
+            assert!(matches!(
+                Database::open(&dir, cfg.clone()),
+                Err(Error::Io(_))
+            ));
+            assert!(dir.is_dir() && !dir.join("LOCK").exists());
+        }
+
+        let trace = TraceGuard::start(&root);
+        let mut db = Database::open(&dir, cfg).unwrap();
+        db.put(b"k", b"v").unwrap();
+        assert_eq!(db.sync().unwrap(), 1);
+        drop(db);
+        assert!(
+            trace
+                .finish()
+                .iter()
+                .any(|e| matches!(e, TraceEvent::SyncDir))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn durable_creation_syncs_existing_ancestor_before_descending() {
+        use crate::os::trace::{TraceEvent, TraceGuard};
+
+        for exclusive in [false, true] {
+            let root = temp_dir("interrupted_parent");
+            let parent = root.join("parent");
+            std::fs::create_dir_all(&parent).unwrap();
+            let trace = TraceGuard::start(&root);
+            let dir = parent.join("db");
+            if exclusive {
+                os::create_dir_exclusive_durable(&dir, false).unwrap();
+            } else {
+                os::create_dir_all_durable(&dir, false).unwrap();
+            }
+            assert!(
+                trace
+                    .finish()
+                    .iter()
+                    .any(|e| matches!(e, TraceEvent::SyncDir))
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
