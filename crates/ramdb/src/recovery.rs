@@ -2143,6 +2143,10 @@ pub(crate) fn cleanup(dir: &Path, cleanup_upper_bound_lsn: u64, full_fsync: bool
 /// still exist on disk (so non-mutating errors such as `EACCES`/`ENOMEM` do not falsely
 /// expire history, while disappeared or unreadable entries fail closed).
 fn entry_gone_or_unreadable(path: &Path) -> bool {
+    #[cfg(test)]
+    if crate::os::fault::check_read_dir().is_err() {
+        return true;
+    }
     fs::symlink_metadata(path).is_err()
 }
 

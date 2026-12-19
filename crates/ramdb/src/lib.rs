@@ -2789,10 +2789,31 @@ mod tests {
             assert_eq!(db.stats().oldest_recoverable_lsn, 0);
         }
 
-        // Next pass flushes the dirty sync_dir flag (op 0), unlinks 0.log, and fails its
-        // post-unlink sync_dir (op 1): the watermark advances to 3 immediately after unlink.
+        // When both unlink and metadata probe fail (ambiguous entry state), fail closed to 3;
+        // once the fault clears and LSN 0 is pinned, the next successful listing reconciles
+        // the watermark back to 0 since 0.log is still intact on disk.
+        guard.set(Some(FaultSpec::FailNth {
+            skip: 2,
+            persistent: true,
+            partial_write_bytes: None,
+            raw_os_error: libc::EIO,
+        }));
+        // Op 0 = flush dirty sync_dir, op 1 = cleanup read_dir, op 2 = remove_file("0.log") fails,
+        // op 3 = entry_gone_or_unreadable metadata check fails.
+        db.inner.cleanup_and_refresh_oldest();
+        guard.set(None);
+        assert!(dir.join("0.log").exists());
+        assert_eq!(db.stats().oldest_recoverable_lsn, 3);
+
+        db.inner.retention.lock().unwrap().min_retained_lsn = Some(0);
+        db.inner.cleanup_and_refresh_oldest();
+        assert_eq!(db.stats().oldest_recoverable_lsn, 0);
+        db.inner.retention.lock().unwrap().min_retained_lsn = None;
+
+        // Next pass unlinks 0.log and fails its post-unlink sync_dir (op 0): the watermark
+        // advances to 3 immediately after unlink without needing a post-cleanup read_dir.
         guard.set(Some(FaultSpec::FailSyncDir {
-            skip: 1,
+            skip: 0,
             raw_os_error: libc::EIO,
         }));
         db.inner.cleanup_and_refresh_oldest();
