@@ -23,6 +23,8 @@ use crate::os::{
 const DEFAULT_HEAD_CHUNK_CAP: usize = 256 * 1024;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 const SYNC_HISTORY: usize = 128;
+// One sync can finish before the writer publishes its LSN.
+const SYNC_CAPACITY: usize = SYNC_HISTORY + 1;
 
 /// Timing and byte breakdown of a completed [`crate::Database::sync`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -326,7 +328,7 @@ impl WalWriter {
                 synced_lsn: start_lsn,
                 writer_stats: SyncStats::default(),
                 recent_syncs: VecDeque::with_capacity(if collect_sync_stats {
-                    SYNC_HISTORY
+                    SYNC_CAPACITY
                 } else {
                     0
                 }),
@@ -456,10 +458,17 @@ impl WalWriter {
             .copied()
     }
 
-    pub fn recent_syncs(&self) -> Vec<SyncStats> {
+    pub fn recent_syncs(&self, tracker: &crate::version::VersionTracker) -> Vec<SyncStats> {
         let mut samples = Vec::with_capacity(SYNC_HISTORY);
         let queue = self.shared.queue_mu.lock().unwrap();
-        samples.extend(queue.recent_syncs.iter().copied());
+        let committed = tracker.committed_lsn();
+        let history = &queue.recent_syncs;
+        let end = history.partition_point(|sample| sample.lsn <= committed);
+        samples.extend(
+            history
+                .range(end.saturating_sub(SYNC_HISTORY)..end)
+                .copied(),
+        );
         samples
     }
 
@@ -621,7 +630,7 @@ impl WalWriter {
             stats.crc += crc_dur;
             stats.drain = drain_dur;
             stats.total = t_start.unwrap().elapsed();
-            if st.recent_syncs.len() == SYNC_HISTORY {
+            if st.recent_syncs.len() == SYNC_CAPACITY {
                 st.recent_syncs.pop_front();
             }
             st.recent_syncs.push_back(stats);

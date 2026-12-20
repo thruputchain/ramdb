@@ -241,7 +241,7 @@ pub struct StorageStats {
     pub memory: MemoryStats,
     /// Live item counts in shard order, including pending writes.
     pub shard_items: Vec<usize>,
-    /// Completed snapshot files in ascending end LSN order.
+    /// Snapshot files present on disk in ascending end LSN order.
     pub snapshots: Vec<recovery::SnapshotFile>,
     /// WAL files in ascending start LSN order.
     pub wals: Vec<recovery::WalFile>,
@@ -830,6 +830,11 @@ impl ReadView {
     /// # Panics
     /// Panics if `partition >= self.scan_partition_count()`.
     pub fn scan_partition_tagged(&self, partition: usize, f: impl FnMut(&[u8], u8, &[u8])) {
+        assert!(
+            partition < self.map.shard_count(),
+            "scan partition {partition} out of bounds (count {})",
+            self.map.shard_count()
+        );
         self.map
             .for_each_shard_at_tagged(partition, self.view_lsn, f);
     }
@@ -859,10 +864,7 @@ impl Reader {
         if !inner.cfg.collect_sync_stats {
             return None;
         }
-        let mut samples = inner.wal.recent_syncs();
-        let committed = self.tracker.committed_lsn();
-        samples.retain(|s| s.lsn <= committed);
-        Some(samples)
+        Some(inner.wal.recent_syncs(&self.tracker))
     }
 
     fn open_database(&self) -> Option<Arc<Inner>> {
@@ -2288,6 +2290,41 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn pending_sync_does_not_evict_a_published_timing() {
+        let _io = os::fault::io_test_lock();
+        let dir = temp_dir("pending_sync");
+        let mut db = Database::open(
+            &dir,
+            Config {
+                collect_sync_stats: true,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let reader = db.reader();
+        for _ in 0..128 {
+            db.sync().unwrap();
+        }
+        thread::scope(|scope| {
+            let gate = sync_point::arm(sync_point::SyncPoint::PublishBeforeCommitted);
+            scope.spawn(|| db.sync().unwrap());
+            assert!(gate.wait_arrived());
+            let samples = reader.recent_syncs().unwrap();
+            assert!(samples.iter().map(|s| s.lsn).eq(1..=128));
+        });
+        assert!(
+            reader
+                .recent_syncs()
+                .unwrap()
+                .iter()
+                .map(|s| s.lsn)
+                .eq(2..=129)
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
