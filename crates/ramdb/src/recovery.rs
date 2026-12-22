@@ -17,9 +17,10 @@ use crate::format::{
 use crate::map::ShardedMap;
 use crate::os::{remove_file, set_len, sync_dir, sync_file, trace_file_opened};
 
-/// Target raw payload bytes per parallel recovery wave (caps temporary recovery scratch RAM).
+/// Flush a wave at this payload size. Spill a pending WAL epoch if it exceeds this size.
 const PARALLEL_WAVE_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum chunks buffered per wave (caps `WaveChunk` metadata to ~3 MiB on tiny-commit WALs).
+/// Flush a wave at this chunk count. The pending WAL epoch can add up to this many
+/// chunks before spilling, so the buffer can hold up to 2 × 65,536 − 1 chunks.
 const PARALLEL_WAVE_MAX_CHUNKS: usize = 65_536;
 
 #[derive(Clone, Copy, Debug)]
