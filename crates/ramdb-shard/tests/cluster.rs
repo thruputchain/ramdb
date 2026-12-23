@@ -200,6 +200,52 @@ fn coordinator_fencing_persists_across_restart_and_rejects_zombie_and_equal_epoc
 }
 
 #[test]
+fn recovery_checks_epoch_jump_before_fencing_any_shard() {
+    use ramdb_shard::server::MAX_EPOCH_JUMP;
+
+    for (low, high) in [
+        (7, 7 + MAX_EPOCH_JUMP - 1),
+        (7, 7 + MAX_EPOCH_JUMP),
+        (u64::MAX - 1, u64::MAX - 1),
+        (u64::MAX, u64::MAX),
+    ] {
+        let dir = TempDir::new("epoch-preflight");
+        let dirs = init_cluster(dir.path(), 2, 0, PART);
+        for (path, epoch) in dirs.iter().zip([high, low]) {
+            let mut meta = ShardMeta::load(path).unwrap();
+            meta.coordinator_epoch = epoch;
+            meta.save_atomic(path).unwrap();
+        }
+        let servers = start_cluster(&dirs, 4);
+        let cfg = cluster_cfg(&servers, 0, PART);
+        if high - low == MAX_EPOCH_JUMP - 1 {
+            let c = Coordinator::connect_and_recover(cfg).unwrap();
+            assert_eq!(c.coordinator_epoch(), high + 1);
+            continue;
+        }
+
+        let mut hook_called = false;
+        let result = Coordinator::connect_and_recover_with_hooks(
+            cfg,
+            0,
+            |_, _| {
+                hook_called = true;
+                Ok(())
+            },
+            |_| panic!("recovery reached pre_truncate"),
+        );
+        for (path, epoch) in dirs.iter().zip([high, low]) {
+            assert_eq!(ShardMeta::load(path).unwrap().coordinator_epoch, epoch);
+        }
+        assert!(!hook_called);
+        let err = result
+            .err()
+            .expect("recovery must reject an unusable epoch");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
 fn invalid_apply_block_does_not_contaminate_subsequent_commits() {
     let dir = TempDir::new("no-contam");
     let shard_dirs = init_cluster(dir.path(), 2, 0, PART);
