@@ -52,6 +52,23 @@ fn main() -> ramdb::Result<()> {
 
 See [inventory](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb/examples/inventory.rs) for a report that spans a commit and [game server](https://github.com/thruputchain/ramdb/blob/main/crates/ramdb/examples/game_server.rs) for parallel writes in one tick.
 
+## Inspect a running database
+
+Use `db.reader()` to inspect committed records while the application writes.
+For a consistent scan, call `reader.snapshot()` once and use
+`view.scan_partition_tagged(i, callback)` for each `i` in
+`0..view.scan_partition_count()`. Order within a partition can change.
+Keep callbacks short and release the view promptly.
+
+`reader.stats()` samples runtime counters. It returns `None` after the
+database closes. Item counts can include pending writes. On demand,
+`reader.storage_stats()` lists WAL and snapshot files, shard counts and
+arena usage. Arena counters exclude the hash index and separate large allocations.
+
+Enable `Config::collect_sync_stats` to keep timings for the last 128 syncs.
+`reader.recent_syncs()` returns published samples in commit order.
+Reopening clears the samples.
+
 ## Companion Crates & Documentation
 
 - [Repository overview & benchmarks](https://github.com/thruputchain/ramdb)

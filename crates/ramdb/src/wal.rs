@@ -22,6 +22,9 @@ use crate::os::{
 
 const DEFAULT_HEAD_CHUNK_CAP: usize = 256 * 1024;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+const SYNC_HISTORY: usize = 128;
+// One sync can finish before the writer publishes its LSN.
+const SYNC_CAPACITY: usize = SYNC_HISTORY + 1;
 
 /// Timing and byte breakdown of a completed [`crate::Database::sync`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -115,7 +118,7 @@ struct QueueState {
     io_error: Option<StoredIoError>,
     synced_lsn: u64,
     writer_stats: SyncStats,
-    last_sync_stats: Option<SyncStats>,
+    recent_syncs: VecDeque<SyncStats>,
     #[cfg(test)]
     worker_busy: bool,
     #[cfg(test)]
@@ -324,7 +327,11 @@ impl WalWriter {
                 io_error: None,
                 synced_lsn: start_lsn,
                 writer_stats: SyncStats::default(),
-                last_sync_stats: None,
+                recent_syncs: VecDeque::with_capacity(if collect_sync_stats {
+                    SYNC_CAPACITY
+                } else {
+                    0
+                }),
                 #[cfg(test)]
                 worker_busy: false,
                 #[cfg(test)]
@@ -442,7 +449,27 @@ impl WalWriter {
     }
 
     pub fn last_sync_stats(&self) -> Option<SyncStats> {
-        self.shared.queue_mu.lock().unwrap().last_sync_stats
+        self.shared
+            .queue_mu
+            .lock()
+            .unwrap()
+            .recent_syncs
+            .back()
+            .copied()
+    }
+
+    pub fn recent_syncs(&self, tracker: &crate::version::VersionTracker) -> Vec<SyncStats> {
+        let mut samples = Vec::with_capacity(SYNC_HISTORY);
+        let queue = self.shared.queue_mu.lock().unwrap();
+        let committed = tracker.committed_lsn();
+        let history = &queue.recent_syncs;
+        let end = history.partition_point(|sample| sample.lsn <= committed);
+        samples.extend(
+            history
+                .range(end.saturating_sub(SYNC_HISTORY)..end)
+                .copied(),
+        );
+        samples
     }
 
     #[inline]
@@ -603,7 +630,10 @@ impl WalWriter {
             stats.crc += crc_dur;
             stats.drain = drain_dur;
             stats.total = t_start.unwrap().elapsed();
-            st.last_sync_stats = Some(stats);
+            if st.recent_syncs.len() == SYNC_CAPACITY {
+                st.recent_syncs.pop_front();
+            }
+            st.recent_syncs.push_back(stats);
         }
 
         Ok(target_lsn)

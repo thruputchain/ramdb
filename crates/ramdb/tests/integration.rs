@@ -972,6 +972,131 @@ fn read_view_multi_epoch_isolation_and_non_oldest_pin_gc() {
 }
 
 #[test]
+fn partition_scan_keeps_the_pinned_version_across_growth_and_deletes() {
+    let dir = TempDir::new("partition-view");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+    for i in 0..512u32 {
+        db.put_tagged(&i.to_le_bytes(), i as u8, b"original")
+            .unwrap();
+    }
+    db.sync().unwrap();
+    let view = db.snapshot();
+    let mut seen = HashMap::new();
+    for part in 0..view.scan_partition_count() {
+        if part == view.scan_partition_count() / 2 {
+            for i in 0..8192u32 {
+                db.put(&i.to_le_bytes(), b"new").unwrap();
+            }
+            db.sync().unwrap();
+            for i in 0..512u32 {
+                db.remove(&i.to_le_bytes()).unwrap();
+            }
+            db.collect_garbage();
+        }
+        view.scan_partition_tagged(part, |key, tag, value| {
+            assert_eq!(value, b"original");
+            assert!(seen.insert(key.to_vec(), tag).is_none());
+        });
+    }
+    assert_eq!(seen.len(), 512);
+    for i in 0..512u32 {
+        assert_eq!(seen[&i.to_le_bytes()[..]], i as u8);
+    }
+}
+
+#[test]
+fn sync_history_tracks_published_epochs_and_resets_on_reopen() {
+    let dir = TempDir::new("sync-history");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+    let reader = db.reader();
+    assert!(reader.recent_syncs().unwrap().is_empty());
+    for i in 1..=160u64 {
+        db.put(b"key", &i.to_le_bytes()).unwrap();
+        db.sync().unwrap();
+    }
+    db.put(b"key", b"pending").unwrap();
+    let samples = reader.recent_syncs().unwrap();
+    assert_eq!(samples.first().unwrap().lsn, 33);
+    assert!(
+        samples
+            .windows(2)
+            .all(|pair| pair[0].lsn + 1 == pair[1].lsn)
+    );
+    let last = samples.last().unwrap();
+    assert_eq!(last.lsn, reader.snapshot().lsn());
+    assert_eq!(last.total, db.last_sync_stats().unwrap().total);
+    assert!(last.bytes_synced > 0);
+    drop(db);
+    assert!(reader.recent_syncs().is_none());
+    let reopened = Database::open(dir.path(), test_cfg()).unwrap();
+    assert!(reopened.reader().recent_syncs().unwrap().is_empty());
+    drop(reopened);
+    let db = Database::open(
+        dir.path(),
+        Config {
+            collect_sync_stats: false,
+            ..test_cfg()
+        },
+    )
+    .unwrap();
+    assert!(db.reader().recent_syncs().is_none());
+}
+
+#[test]
+fn storage_samples_report_files_and_arena_usage_without_pinning_views() {
+    let dir = TempDir::new("storage-sample");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+    let reader = db.reader();
+    for i in 0..512u32 {
+        db.put(&i.to_le_bytes(), &[1; 128]).unwrap();
+    }
+    let (lsn, handle) = db.sync_and_snapshot().unwrap();
+    handle.wait().unwrap();
+    let sample = reader.storage_stats().unwrap().unwrap();
+    assert_eq!(sample.shard_items.len(), test_cfg().lock_shards);
+    assert_eq!(sample.shard_items.iter().sum::<usize>(), 512);
+    assert!(sample.memory.arena_live_bytes >= 512 * 128);
+    assert!(sample.memory.arena_used_bytes >= sample.memory.arena_live_bytes);
+    assert_eq!(
+        sample.memory.table_capacity,
+        db.memory_stats().table_capacity
+    );
+    assert_eq!(sample.snapshots.last().unwrap().end_lsn, lsn);
+    assert!(!sample.wals.is_empty());
+    for wal in sample.wals {
+        assert_eq!(
+            wal.bytes,
+            fs::metadata(dir.path().join(wal.name)).unwrap().len()
+        );
+    }
+    assert_eq!(db.stats().active_read_views, 0);
+    drop(db);
+    assert!(reader.storage_stats().unwrap().is_none());
+}
+
+#[test]
+fn reader_stats_track_the_original_database_only() {
+    let dir = TempDir::new("reader-stats");
+    let mut db = Database::open(dir.path(), test_cfg()).unwrap();
+    let reader = db.reader();
+    db.put(b"k", b"v").unwrap();
+    let pending = reader.stats().unwrap();
+    assert_eq!(pending.items, 1);
+    assert_eq!(pending.current_lsn, 0);
+    assert!(reader.get(b"k").is_none());
+    let committed = db.sync().unwrap();
+    let view = reader.snapshot();
+    let stats = reader.stats().unwrap();
+    assert_eq!(stats.current_lsn, committed);
+    assert_eq!(stats.oldest_active_view_lsn, Some(view.lsn()));
+    assert!(stats.wal_bytes_written > 0);
+    drop(db);
+    let reopened = Database::open(dir.path(), test_cfg()).unwrap();
+    assert!(reader.stats().is_none());
+    assert_eq!(reader.get(b"k"), reopened.get(b"k"));
+}
+
+#[test]
 fn surviving_read_view_after_database_drop_and_reopen() {
     let dir = TempDir::new("mvcc_surviving_view");
     let view = {
