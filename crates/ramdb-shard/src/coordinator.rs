@@ -27,6 +27,7 @@ use crate::proto::{
     encode_get_at_fenced_refs, encode_get_at_refs, encode_request_into, read_response_into,
     trim_rx_buf, trim_tx_buf,
 };
+use crate::server::MAX_EPOCH_JUMP;
 
 /// Cluster topology and endpoint configuration for a [`Coordinator`].
 #[derive(Clone, Debug)]
@@ -265,6 +266,8 @@ impl Coordinator {
     /// `(probed_statuses, new_epoch)` after read-only `Probe` verification across all `N` shards
     /// and strictly BEFORE sending `Hello(new_epoch)`.
     ///
+    /// If no valid next epoch fits every probed shard's jump limit, recovery stops
+    /// before calling `pre_hello` or sending `Hello`.
     /// Returning `Err` from `pre_hello` aborts recovery without modifying any shard.
     pub fn connect_and_recover_with_hooks<F1, F2>(
         cfg: ClusterConfig,
@@ -314,6 +317,7 @@ impl Coordinator {
         );
 
         let mut probed_statuses = Vec::with_capacity(conns.len());
+        let mut min_epoch = u64::MAX;
         let mut max_epoch = 0u64;
         for (idx, res) in probed.into_iter().enumerate() {
             let st = res?;
@@ -335,6 +339,7 @@ impl Coordinator {
                     ),
                 ));
             }
+            min_epoch = min_epoch.min(st.meta.coordinator_epoch);
             max_epoch = max_epoch.max(st.meta.coordinator_epoch);
             probed_statuses.push(st);
         }
@@ -344,7 +349,19 @@ impl Coordinator {
         // returned `current_lsn` is final for every shard once all N HelloOk responses arrive.
         let new_epoch = max_epoch
             .checked_add(1)
-            .ok_or_else(|| io::Error::other("coordinator_epoch overflow"))?;
+            .filter(|&epoch| epoch != u64::MAX)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "coordinator epoch exhausted")
+            })?;
+        // A partial Hello would advance the highest epoch and widen the gap on every retry.
+        if new_epoch - min_epoch > MAX_EPOCH_JUMP {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "coordinator epoch {new_epoch} exceeds the maximum jump of {MAX_EPOCH_JUMP} from the lowest shard epoch {min_epoch}"
+                ),
+            ));
+        }
         pre_hello(&probed_statuses, new_epoch)?;
         let fenced = fanout_conns(&mut conns, vec![(); cfg.endpoints.len()], |conn, ()| {
             let req = Request::Hello {
@@ -1107,8 +1124,8 @@ impl ShardReadPool {
     }
 
     /// Create a lazy read connection pool whose reads are fenced at `coordinator_epoch`
-    /// (`GetAtFenced`), rejecting reads with [`ReadAtError::Fenced`] if any shard's active
-    /// coordinator epoch has advanced past `coordinator_epoch`.
+    /// (`GetAtFenced`). A read returns [`ReadAtError::Fenced`] if a shard it contacts
+    /// reports an active epoch greater than `coordinator_epoch`.
     pub fn new_fenced(
         cfg: ClusterConfig,
         max_conns_per_shard: usize,
